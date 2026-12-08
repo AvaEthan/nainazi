@@ -1363,6 +1363,9 @@ void main() {
 
     expect(find.byType(ToolCallRow), findsOneWidget);
     expect(find.text('read_file'), findsOneWidget);
+    // The row header only reveals the details section; the parameter payload
+    // lives in a ToolInlineDetailSurface that starts collapsed by design, so a
+    // second tap on its own header is required before the text is rendered.
     await tester.tap(find.text('read_file'));
     await tester.pumpAndSettle();
     final parameters = tester.widget<ToolInlineDetailSurface>(
