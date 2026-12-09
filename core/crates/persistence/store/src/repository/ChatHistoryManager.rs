@@ -53,6 +53,7 @@ const MESSAGES_AFTER_SUMMARY_IN_RANGE_SQL: &str = r#"
             ORDER BY messages.timestamp ASC
             "#;
 
+/// Only the newest summary checkpoint and later turns are needed for model context.
 const RUNTIME_CHAT_MESSAGES_SQL: &str = r#"
             WITH latest AS (
                 SELECT MAX(timestamp) AS timestamp FROM messages WHERE chatId = ?1 AND sender = 'summary'

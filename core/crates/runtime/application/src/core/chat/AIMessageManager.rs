@@ -708,8 +708,8 @@ impl AIMessageManager {
             && currentTokens as f64 / f64::from(maxTokens) >= tokenUsageThreshold
     }
 
-    /// Projects history using persisted participant identities and the owner's explicit history policy.
     #[allow(non_snake_case)]
+    /// Only the latest summary checkpoint is a model-context boundary.
     pub fn getMemoryFromMessages(
         messages: Vec<ChatMessage>, configuration: &ChatConfigurationResult,
     ) -> Result<Vec<PromptTurn>, AiServiceError> {

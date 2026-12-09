@@ -60,6 +60,15 @@ struct ConversationSummaryRequest {
     trigger: Option<SummaryTriggerContext>,
 }
 
+fn summaryExecutionStillRequired(trigger: SummaryTriggerContext, currentTokens: i64) -> bool {
+    AIMessageManager::shouldGenerateSummary(
+        currentTokens,
+        trigger.max_tokens,
+        trigger.token_usage_threshold,
+        true,
+    )
+}
+
 /// Separates optional history scheduling from the token guard needed during every persisted tool loop.
 struct SummarySendPolicy {
     tokenUsageThreshold: f64,
@@ -771,7 +780,7 @@ impl MessageCoordinationDelegate {
             &turnOptions,
             !isContinuation && !isAutoContinuation && !isResume,
             isBackgroundSend,
-        )?;
+        ).await?;
         let runtimeChatHistory = match chatHistoryOverride {
             Some(history) => history,
             None => self
@@ -843,7 +852,7 @@ impl MessageCoordinationDelegate {
 
     /// Starts snapshot compaction without delaying dispatch and retains the tool-round token guard.
     #[allow(clippy::too_many_arguments)]
-    fn prepareSummaryForSend(
+    async fn prepareSummaryForSend(
         &mut self,
         enhancedAiService: &EnhancedAIService,
         configuration: &ChatConfigurationResult,
@@ -889,25 +898,52 @@ impl MessageCoordinationDelegate {
                     true,
                 )
             {
-                let _summaryCompletion = self.launchSummary(
-                    enhancedAiService,
-                    messages,
-                    ConversationSummaryRequest {
-                        chatId: chatId.to_string(),
-                        configuration: configuration.clone(),
-                        participantId,
-                        promptFunctionType,
-                        chatProviderIdOverride: Some(providerId),
-                        chatModelIdOverride: Some(modelId),
-                        autoContinue: false,
-                        trigger: Some(SummaryTriggerContext {
-                            current_tokens: window,
-                            max_tokens: maxTokens,
-                            token_usage_threshold: policy.tokenUsageThreshold,
-                            trigger_point: SummaryTriggerPoint::BeforeSend,
-                        }),
-                    },
-                )?;
+                // The persisted estimate may lag behind a completed compaction. Recheck current
+                // runtime history before starting an expensive summary request.
+                let mut estimateService = enhancedAiService.clone();
+                let currentTokens = match self
+                    .recalculateStableWindowSize(
+                        &mut estimateService,
+                        chatId.to_string(),
+                        participantId.clone(),
+                        promptFunctionType.clone(),
+                        Some(providerId.clone()),
+                        Some(modelId.clone()),
+                    )
+                    .await
+                {
+                    Ok(window) => window,
+                    Err(error) => {
+                        ChainLogger::warn(
+                            SEND_CHAIN,
+                            "summary.presend.recalculate.error",
+                            &[("chatId", chatId.to_string()), ("error", error)],
+                        );
+                        chat.currentWindowSize
+                    }
+                };
+                let trigger = SummaryTriggerContext {
+                    current_tokens: currentTokens,
+                    max_tokens: maxTokens,
+                    token_usage_threshold: policy.tokenUsageThreshold,
+                    trigger_point: SummaryTriggerPoint::BeforeSend,
+                };
+                if summaryExecutionStillRequired(trigger, currentTokens) {
+                    let _summaryCompletion = self.launchSummary(
+                        enhancedAiService,
+                        messages,
+                        ConversationSummaryRequest {
+                            chatId: chatId.to_string(),
+                            configuration: configuration.clone(),
+                            participantId,
+                            promptFunctionType,
+                            chatProviderIdOverride: Some(providerId),
+                            chatModelIdOverride: Some(modelId),
+                            autoContinue: false,
+                            trigger: Some(trigger),
+                        },
+                    )?;
+                }
             }
         }
         Ok((maxTokens, policy.tokenUsageThreshold))
@@ -1162,9 +1198,7 @@ impl MessageCoordinationDelegate {
                 messages.clone(),
                 vec![request.configuration.clone()],
             ).await?;
-            if !AIMessageManager::shouldGenerateSummary(
-                window, trigger.max_tokens, trigger.token_usage_threshold, true,
-            ) {
+            if !summaryExecutionStillRequired(*trigger, window) {
                 AppLogger::v_with_level(
                     "MessageCoordinationDelegate",
                     &format!("chat.summary.skipped chatId={} snapshotWindow={window}", request.chatId),
@@ -1454,6 +1488,28 @@ mod summary_send_policy_tests {
 #[cfg(test)]
 #[path = "SummaryLifecycleTests.rs"]
 mod summary_lifecycle_tests;
+
+#[cfg(test)]
+mod summary_execution_tests {
+    use super::*;
+
+    fn automaticTrigger() -> SummaryTriggerContext {
+        SummaryTriggerContext {
+            current_tokens: 180_000,
+            max_tokens: 200_000,
+            token_usage_threshold: 0.85,
+            trigger_point: SummaryTriggerPoint::BeforeSend,
+        }
+    }
+
+    #[test]
+    fn queued_summary_skips_after_fresh_window_falls_below_threshold() {
+        let trigger = automaticTrigger();
+        assert!(!summaryExecutionStillRequired(trigger, 15_088));
+        assert!(!summaryExecutionStillRequired(trigger, 169_999));
+        assert!(summaryExecutionStillRequired(trigger, 170_000));
+    }
+}
 
 #[cfg(test)]
 mod automatic_summary_tests {
