@@ -10,9 +10,9 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering as CmpOrdering;
 
-const GITHUB_RELEASE_OWNER: &str = "AAswordman";
-const GITHUB_RELEASE_REPO: &str = "Operit2";
-const GITHUB_PATCH_REPO: &str = "Operit2-nightly";
+const GITHUB_RELEASE_OWNER: &str = "AvaEthan";
+const GITHUB_RELEASE_REPO: &str = "nainazi";
+const GITHUB_PATCH_REPO: &str = "nainazi";
 const GITHUB_RELEASE_PAGE_SIZE: usize = 30;
 const GITHUB_API_BASE: &str = "https://api.github.com";
 
@@ -1361,12 +1361,12 @@ mod tests {
     fn shared_update_source_validation_rejects_foreign_or_traversing_assets() {
         let name = "operit2-app-linux-x86_64-2.0.0.tar.gz";
         assert!(super::validateUpdatePackageSource(
-            &format!("https://github.com/AAswordman/Operit2/releases/download/v2.0.0/{name}"),
+            &format!("https://github.com/AvaEthan/nainazi/releases/download/v2.0.0/{name}"),
             name
         )
         .is_ok());
         assert!(super::validateUpdatePackageSource(
-            &format!("https://github.com/AAswordman/Operit2-nightly/releases/download/v2.0.0/{name}.update.json"),
+            &format!("https://github.com/AvaEthan/nainazi/releases/download/v2.0.0/{name}.update.json"),
             &format!("{name}.update.json")
         ).is_ok());
         assert!(super::validateUpdatePackageSource(
@@ -1376,12 +1376,12 @@ mod tests {
         .is_err());
         assert!(super::validateUpdatePackageSource("https://evil.example/install", name).is_err());
         assert!(super::validateUpdatePackageSource(
-            "https://github.com/AAswordman/Operit2/releases/download/v2/a",
+            "https://github.com/AvaEthan/nainazi/releases/download/v2/a",
             "../a"
         )
         .is_err());
         assert!(super::validateUpdatePackageSource(
-            "https://github.com/AAswordman/Operit2/releases/download/v2/wrong",
+            "https://github.com/AvaEthan/nainazi/releases/download/v2/wrong",
             name
         )
         .is_err());
@@ -1706,7 +1706,7 @@ mod tests {
         let releases = vec![GitHubRelease {
             tag_name: "v2.0.0-preview.1".to_string(),
             body: Some("CLI preview".to_string()),
-            html_url: "https://github.com/AAswordman/Operit2/releases/tag/v2.0.0-preview.1"
+            html_url: "https://github.com/AvaEthan/nainazi/releases/tag/v2.0.0-preview.1"
                 .to_string(),
             draft: false,
             prerelease: true,
@@ -1714,7 +1714,7 @@ mod tests {
                 digest: None,
                 name: "operit2-cli-windows-x86_64-2.0.0-preview.1.zip".to_string(),
                 browser_download_url:
-                    "https://github.com/AAswordman/Operit2/releases/download/v2.0.0-preview.1/operit2-cli-windows-x86_64-2.0.0-preview.1.zip"
+                    "https://github.com/AvaEthan/nainazi/releases/download/v2.0.0-preview.1/operit2-cli-windows-x86_64-2.0.0-preview.1.zip"
                         .to_string(),
             }],
         }];

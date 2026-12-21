@@ -2,7 +2,7 @@ name: Operit Nova Prerelease
 
 on:
   push:
-    branches: [fork/nova]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -201,18 +201,33 @@ jobs:
           path: tools/release/work/android-v8
           key: ${{ runner.os }}-${{ runner.arch }}-android-v8-${{ hashFiles('tools/build_scripts/prepare_android_v8.py', 'apps/flutter/native/operit-flutter-bridge/Cargo.lock') }}
 
-      - name: Build and package Android app
+      - name: Resolve Nova release version and build number
+        id: nova_version
         shell: pwsh
         run: |
           $version = (Select-String -Path apps/flutter/app/pubspec.yaml -Pattern '^version:\s*(\d+\.\d+\.\d+)\+(\d+)\s*$').Matches
           if ($version.Count -ne 1) {
             throw "apps/flutter/app/pubspec.yaml must contain exactly one release version line"
           }
-          python tools/build_scripts/build_flutter_android.py --build-name $version[0].Groups[1].Value --build-number $version[0].Groups[2].Value --enforce-lockfile --nova-release
+          $release = python -c "import sys; sys.path.insert(0, 'tools/build_scripts'); from release_artifacts import release_version; print(release_version())"
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($release)) {
+            throw "Cannot resolve the shared release version from the Cargo manifests"
+          }
+          $release = $release.Trim()
+          if ($version[0].Groups[1].Value -ne $release.Split('-')[0]) {
+            throw "pubspec build name $($version[0].Groups[1].Value) does not match release version $release"
+          }
+          "release_version=$release" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "build_name=$($version[0].Groups[1].Value)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "build_number=$($version[0].Groups[2].Value)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build and package Android app
+        shell: pwsh
+        run: python tools/build_scripts/build_flutter_android.py --build-name ${{ steps.nova_version.outputs.build_name }} --build-number ${{ steps.nova_version.outputs.build_number }} --enforce-lockfile --nova-release
 
       - name: Verify Nova package identity and save provenance
         shell: pwsh
-        run: python tools/build_scripts/verify_nova_release.py --build-number 2080
+        run: python tools/build_scripts/verify_nova_release.py --build-number ${{ steps.nova_version.outputs.build_number }}
 
       - name: Run focused Flutter regressions
         working-directory: apps/flutter/app
@@ -233,10 +248,12 @@ jobs:
       - name: Publish Nova prerelease
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: nova-${{ github.sha }}
-          name: Operit Nova 2080 (${{ github.sha }})
+          tag_name: v${{ steps.nova_version.outputs.release_version }}
+          name: Operit Nova ${{ steps.nova_version.outputs.release_version }} (${{ github.sha }})
           target_commitish: ${{ github.sha }}
-          prerelease: true
+          prerelease: ${{ contains(steps.nova_version.outputs.release_version, '-') }}
+          make_latest: 'false'
+          draft: false
           fail_on_unmatched_files: true
           body_path: tools/release/dist/nova-release-notes.md
           files: |

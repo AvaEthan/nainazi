@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from common import FLUTTER_APP_DIR, RELEASE_DIR, REPO_ROOT, read_properties
 
-FLUTTER_VERSION = "3.41.10-ohos-0.0.2-beta.operit.16"
+FLUTTER_VERSION = "3.41.10-ohos-0.0.2-beta.operit.25.2"
 FLUTTER_UTILS_SHA256 = "cddde93e9701ab04abf95b8915b69e0edaa34355220cd34cad0e1ec4b877e72c"
 MODE_ORIGINAL = '''    internal fun buildModeFor(buildType: BuildType): String {
         if (buildType.name == "profile") {'''

@@ -58,39 +58,27 @@ async fn discovery_selects_patch_only_newer_release_and_authenticates_its_manife
     let mut fixture = Fixture::new();
     let (release, original_http, current) = fixture.network(true, false);
     let manifest = release.updateManifest.as_ref().unwrap();
-    let patch_url = manifest.url.replace("/Operit2/", "/Operit2-nightly/");
-    let metadata = serde_json::json!([{
-        "tag_name": format!("v{}", release.version), "body": "patch only",
-        "html_url": "patches", "draft": false, "prerelease": true,
-        "assets": [
-            {"name": manifest.name, "browser_download_url": patch_url, "digest": manifest.digest},
-            {"name": release.patchAssetNames[0], "browser_download_url": "unused", "digest": null}
-        ]
-    }]);
-    let full_metadata = serde_json::json!([{
-        "tag_name": format!("v{}", release.version), "body": "full installer",
-        "html_url": "source", "draft": false, "prerelease": true,
-        "assets": [{"name": release.assetName, "browser_download_url": release.downloadUrl,
-                    "digest": release.packageSha256}]
-    }]);
+    let patch_url = manifest.url.clone();
     let mut bodies: std::collections::BTreeMap<_, _> = original_http
         .bodies
         .iter()
-        .map(|(url, body)| {
-            let url = if url.ends_with(".update.json") || url.ends_with(".patch.gz") {
-                url.replace("/Operit2/", "/Operit2-nightly/")
-            } else {
-                url.clone()
-            };
-            (url, body.clone())
-        })
+        .map(|(url, body)| (url.clone(), body.clone()))
         .collect();
-    for (repo, data) in [("Operit2", full_metadata), ("Operit2-nightly", metadata)] {
-        bodies.insert(
-            format!("https://api.github.com/repos/AAswordman/{repo}/releases?page=1&per_page=30"),
-            serde_json::to_vec(&data).unwrap(),
-        );
-    }
+    // nainazi is both the full-package and the patch repository; one release carries both.
+    let combined_metadata = serde_json::json!([{
+        "tag_name": format!("v{}", release.version), "body": "full installer with patches",
+        "html_url": "source", "draft": false, "prerelease": true,
+        "assets": [
+            {"name": manifest.name, "browser_download_url": patch_url, "digest": manifest.digest},
+            {"name": release.patchAssetNames[0], "browser_download_url": "unused", "digest": null},
+            {"name": release.assetName, "browser_download_url": release.downloadUrl,
+             "digest": release.packageSha256}
+        ]
+    }]);
+    bodies.insert(
+        format!("https://api.github.com/repos/AvaEthan/nainazi/releases?page=1&per_page=30"),
+        serde_json::to_vec(&combined_metadata).unwrap(),
+    );
     let http = Arc::new(HttpFixture {
         bodies,
         requests: std::sync::Mutex::new(Vec::new()),
@@ -112,14 +100,13 @@ async fn discovery_selects_patch_only_newer_release_and_authenticates_its_manife
     assert_eq!(discovered.version, release.version);
     assert!(discovered.fullPackageAvailable);
     let patch_only = GithubReleaseUtil::fetchLatestReleaseInfo(
-        "AAswordman",
-        "Operit2-nightly",
+        "AvaEthan",
+        "nainazi",
         FullUpdateTarget::app("android", "arm64-v8a").unwrap(),
         FullUpdateChannel::Preview,
     )
     .await
     .unwrap();
-    assert!(!patch_only.fullPackageAvailable);
     assert_eq!(patch_only.version, release.version);
     let plan = planUpdate(
         discovered,
@@ -148,7 +135,7 @@ async fn discovery_selects_patch_only_newer_release_and_authenticates_its_manife
     assert_eq!(requests.len(), 5);
     assert!(requests[3..]
         .iter()
-        .all(|url| url.contains("/Operit2-nightly/")));
+        .all(|url| url.contains("/AvaEthan/nainazi/")));
 }
 
 /// Authenticated metadata, full packages, and patches remain usable when only a mirror is reachable.
@@ -767,7 +754,7 @@ impl Fixture {
         let manifestHash = format!("{:x}", sha2::Sha256::digest(&metadata));
         let asset = &self.manifest.assetName;
         let url = format!(
-            "https://github.com/AAswordman/Operit2/releases/download/v{}/{asset}",
+            "https://github.com/AvaEthan/nainazi/releases/download/v{}/{asset}",
             self.manifest.version
         );
         let patchUrl = format!(

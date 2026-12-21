@@ -521,7 +521,7 @@ async fn complete_200_sample_is_accepted_without_waiting_for_the_full_package() 
 
 /// Downloads the public Android preview.48 delta through production ranking and checks its release hash.
 #[tokio::test]
-#[ignore = "downloads a public 14 MB release asset over the real network"]
+#[ignore = "requires an existing AvaEthan/nainazi preview.48 release with a real network"]
 async fn public_preview48_android_update_uses_real_http_and_verified_patch() {
     let fixture = Fixture::new();
     let context = fixture
@@ -531,7 +531,7 @@ async fn public_preview48_android_update_uses_real_http_and_verified_patch() {
         .withHostRuntimeTaskSchedulerHost(Arc::new(
             operit_host_native_scheduler::NativeHostRuntimeTaskSchedulerHost::new(),
         ));
-    let base = "https://github.com/AAswordman/Operit2-nightly/releases/download/v2.0.0-preview.48/";
+    let base = "https://github.com/AvaEthan/nainazi/releases/download/v2.0.0-preview.48/";
     let manifestName = "operit2-app-android-arm64-v8a-2.0.0-preview.48.apk.update.json";
     let manifestUrl = format!("{base}{manifestName}");
     let sources = crate::UpdateSources::ranked(

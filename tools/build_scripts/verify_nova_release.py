@@ -17,7 +17,7 @@ from build_flutter_android import ensure_android_signing, verify_android_release
 from nova_release_support import FLUTTER_VERSION, prepare_nova_flutter_sdk
 
 ANDROID = "{http://schemas.android.com/apk/res/android}"
-BASELINE = "b5b9ee9d61439addc249d92524a6c6a071cc9629"
+BASELINE = "28e7c884202e76bbf2105983ce7ddb51a96e9e85"
 
 
 def inspect_manifest(text: str | bytes, build_number: int) -> dict:
@@ -97,8 +97,8 @@ def main() -> int:
     (DIST_DIR / "nova-provenance.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     (DIST_DIR / "SHA256SUMS").write_text(f"{digest}  {apk.name}\n", encoding="utf-8")
     (DIST_DIR / "nova-release-notes.md").write_text(
-        f"自用维护分支 `fork/nova` · build {args.build_number}\n\n"
-        f"- Commit: `{sha}`\n- 上游固定基线: `{BASELINE}`\n"
+        f"自用维护仓库 `AvaEthan/nainazi` · `main` · build {args.build_number}\n\n"
+        f"- Commit: `{sha}`\n- 上游参考基线 (v2.0.0-rc.2): `{BASELINE}`\n"
         "- 身份: `app.operit.test` / Operit Nova；用户 release 签名，不使用 debug keystore。\n"
         "- 保留 DB34、Dart AOT、Rust release 及 debuggable 自救通道。仅供自用预发布。\n"
         "- 已合入与待适配功能详见源码 `docs/fork/nova-integration.md`，不宣称所有历史优化均已完成。\n"
