@@ -175,6 +175,7 @@ impl AppDatabase {
     fn openWithMigrations(&self) -> Result<(), AppDatabaseError> {
         let currentVersion = self.store.getUserVersion()?;
         if currentVersion == DATABASE_VERSION {
+            self.ensureDb34PartCompatibility()?;
             return Ok(());
         }
         if currentVersion > DATABASE_VERSION {
@@ -232,6 +233,26 @@ impl AppDatabase {
             }
         }
         self.openWithMigrations()
+    }
+
+    /// DB34 lineages that predate structured part columns (fork/nova installs)
+    /// carry the same version number but lack argumentsJson/providerDataJson/incomplete.
+    /// Missing columns mark legacy-format rows, so the canonical conversion runs once;
+    /// databases that already have the columns are left untouched (idempotent).
+    fn ensureDb34PartCompatibility(&self) -> Result<(), AppDatabaseError> {
+        let has_arguments = |table: &str| -> Result<bool, SqliteStoreError> {
+            let rows = self.store.queryRows(&format!("PRAGMA table_info(\"{table}\")"), vec![])?;
+            Ok(rows.iter().any(|row| {
+                row.get::<_, String>("name").map(|name| name == "argumentsJson").unwrap_or(false)
+            }))
+        };
+        if has_arguments("message_parts")? && has_arguments("sync_sql_message_part_rows")? {
+            return Ok(());
+        }
+        self.store.transaction(|tx| {
+            migrateMessagePartTables(tx, &[("message_parts", "''"), ("sync_sql_message_part_rows", "opId")])
+        })?;
+        Ok(())
     }
 
     /// Creates the current production tables through the registered cross-platform SQLite host.

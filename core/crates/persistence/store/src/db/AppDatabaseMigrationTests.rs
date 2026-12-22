@@ -715,3 +715,88 @@ fn version33_compacts_small_journals_before_sync_and_preserves_source_on_failure
         crate::RuntimeStorageHost::defaultRuntimeStorageHost(), paths, &database).unwrap();
     assert_eq!(tableRows(store), early);
 }
+
+/// Fork/nova DB34 installs carry version 34 but lack the structured part columns.
+/// Opening them must run the canonical conversion once, and reopening must be a no-op.
+#[test]
+fn version34_without_part_columns_upgrades_once_and_reopen_is_noop() {
+    let _guard = DATABASE_MUTEX.lock().unwrap();
+    let (paths, database, _) = openTestStore("db34-legacy-columns");
+    let store = database.store();
+    for table in ["message_parts", "sync_sql_message_part_rows"] {
+        for column in ["argumentsJson", "providerDataJson", "incomplete"] {
+            store.execute(&format!("ALTER TABLE {table} DROP COLUMN {column}"), vec![]).unwrap();
+        }
+    }
+    store.executeBatch(r#"
+        PRAGMA user_version=34;
+        INSERT INTO chats (id,title,createdAt,updatedAt,inputTokens,outputTokens,currentWindowSize) VALUES
+            ('c','t',1,1,0,0,0);
+        INSERT INTO message_parts VALUES
+            ('c',1,0,'p',0,'tool_call','','id1','read_file','{"path":"x"}'),
+            ('c',1,0,'r',1,'tool_result','ok','id1','read_file','{}');
+        INSERT INTO sync_sql_operations VALUES
+            ('op','a',1,'chat','message','x','upsert','entity_state',1,8);
+        INSERT INTO sync_sql_message_part_rows VALUES
+            ('op','c',1,0,'p',0,'tool_call','','id1','read_file','{"path":"x"}');
+    "#).unwrap();
+    database.openWithMigrations().unwrap();
+    for table in ["message_parts", "sync_sql_message_part_rows"] {
+        let columns: Vec<String> = store
+            .queryRows(&format!("PRAGMA table_info(\"{table}\")"), vec![]).unwrap()
+            .iter().map(|row| row.get("name").unwrap()).collect();
+        for column in ["argumentsJson", "providerDataJson", "incomplete"] {
+            assert!(columns.contains(&column.to_string()), "{table} missing {column}");
+        }
+    }
+    let upgraded = tableRows(store);
+    let call = upgraded["message_parts"].iter()
+        .find(|row| row.get::<_, String>("kind").unwrap() == "tool_call").unwrap();
+    assert!(call.get::<_, String>("toolCallId").unwrap().starts_with("legacy:"));
+    assert!(call.get::<_, String>("argumentsJson").unwrap().contains("path"));
+    // Reopen: columns present, conversion must not run again (no double legacy rewrite).
+    database.openWithMigrations().unwrap();
+    assert_eq!(tableRows(store), upgraded);
+    AppDatabase::closeDatabase();
+    let reopened = AppDatabase::getDatabaseWithStorage(
+        crate::RuntimeStorageHost::defaultRuntimeSqliteHost(), paths).unwrap();
+    assert_eq!(reopened.store.getUserVersion().unwrap(), DATABASE_VERSION);
+    assert_eq!(tableRows(reopened.store()), upgraded);
+}
+
+/// End-to-end: a real fork/nova DB34 backup opened through the restore entry point
+/// must gain the structured part columns without losing rows. Opt-in via env var.
+#[test]
+fn real_legacy_db34_backup_opens_through_restore_entry() {
+    let Ok(path) = std::env::var("OPERIT_E2E_OLD34") else { return };
+    let _guard = DATABASE_MUTEX.lock().unwrap();
+    let root = std::path::Path::new(&path);
+    let host = Arc::new(operit_host_native_storage::NativeRuntimeStorageHost::new(
+        root.join("runtime"), root.join("workspaces")));
+    let database = AppDatabase::openBackup(host, "runtime/data/database/operit2.sqlite").unwrap();
+    let before = database.chatCounts().unwrap();
+    database.prepareRestore().unwrap();
+    let store = database.store();
+    for table in ["message_parts", "sync_sql_message_part_rows"] {
+        let columns: Vec<String> = store
+            .queryRows(&format!("PRAGMA table_info(\"{table}\")"), vec![]).unwrap()
+            .iter().map(|row| row.get("name").unwrap()).collect();
+        for column in ["argumentsJson", "providerDataJson", "incomplete"] {
+            assert!(columns.contains(&column.to_string()), "{table} missing {column}");
+        }
+    }
+    assert_eq!(database.chatCounts().unwrap(), before);
+    // Lightweight fingerprint: full-body comparison would load gigabytes into RAM.
+    let fingerprint = |store: &SqliteStore| -> Vec<(i64, i64)> {
+        ["message_parts", "sync_sql_message_part_rows", "messages", "chats"].iter().map(|table| {
+            let count: i64 = store.queryScalar(&format!("SELECT COUNT(*) FROM {table}"), vec![]).unwrap();
+            let bytes: i64 = if table.contains("part") {
+                store.queryScalar(&format!("SELECT COALESCE(SUM(LENGTH(content)),0) FROM {table}"), vec![]).unwrap()
+            } else { 0 };
+            (count, bytes)
+        }).collect()
+    };
+    let after = fingerprint(store);
+    database.prepareRestore().unwrap();
+    assert_eq!(fingerprint(store), after);
+}
