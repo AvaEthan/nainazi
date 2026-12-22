@@ -25,7 +25,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Cache Android terminal runtime
+        uses: actions/cache@v4
+        id: runtime-cache
+        with:
+          path: |
+            apps/flutter/app/android/app/src/main/jniLibs/arm64-v8a/*.so
+            apps/flutter/app/android/app/src/main/assets/android-runtime/arm64-v8a/rootfs.tar.gz.bin*
+          key: nova-prerelease-runtime-v1-${{ hashFiles('tools/runtime/android/**') }}
+
       - name: Install Android runtime build tools
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -48,13 +58,16 @@ jobs:
         run: python3 -B tools/tests/test_android_source_fetch.py
 
       - name: Fetch Android runtime sources
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: pwsh -NoProfile -File tools/runtime/android/fetch_sources.ps1
 
       - name: Fetch Android NDK
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
         run: bash tools/runtime/android/fetch_ndk_wsl.sh
 
       - name: Build Android terminal runtime
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
         run: |
           export ANDROID_NDK_HOME="$HOME/.cache/operit-android-runtime/android-ndk-r29-beta4"
           bash tools/runtime/android/build_android_tools_wsl.sh
@@ -125,6 +138,21 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      - name: Cache Flutter SDK (fvm)
+        uses: actions/cache@v4
+        with:
+          path: ~/fvm/versions
+          key: ${{ runner.os }}-fvm-${{ hashFiles('apps/flutter/app/.fvmrc') }}
+
+      - name: Cache Dart pub packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/AppData/Roaming/Pub/Cache
+            ~/AppData/Local/Pub/Cache
+          key: ${{ runner.os }}-pub-${{ hashFiles('apps/flutter/app/pubspec.lock') }}
+          restore-keys: ${{ runner.os }}-pub-
+
       - name: Install FVM
         shell: pwsh
         run: |
@@ -169,6 +197,24 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
           targets: aarch64-linux-android
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('apps/flutter/app/android/**/*.gradle*', 'apps/flutter/app/android/**/gradle-wrapper.properties', 'apps/flutter/app/android/**/gradle.properties') }}
+          restore-keys: ${{ runner.os }}-gradle-
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-deps-${{ hashFiles('apps/flutter/native/operit-flutter-bridge/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-deps-
 
       - name: Prepare Android bindgen libclang
         shell: pwsh
