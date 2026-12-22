@@ -602,6 +602,143 @@ impl NativeRescueHost {
         Ok(json!({"restored": true, "retainedData": journal.publications.iter().filter(|plan| plan.had_original && plan.phase == "published").map(|plan| &plan.retained).collect::<Vec<_>>(), "retainedCatalog": retained}))
     }
 
+
+    /// Rejects journals recorded for a different storage layout before any live directory moves.
+    fn ensure_journal_roots(&self, journal: &Journal) -> Result<(), String> {
+        if self.roots["runtime"] != journal.runtime_root || self.roots["workspaces"] != journal.workspace_root || self.roots.get("cli-config") != journal.cli_config_root.as_ref() {
+            return Err("The selected roots do not match the pending import journal".into());
+        }
+        Ok(())
+    }
+
+    /// Abandons the pending import and returns every target to its retained pre-import state.
+    /// Mirrors publish() as a journal-driven reverse state machine: each phase is persisted
+    /// before its rename so an interrupted abort resumes from the same durable checkpoints.
+    fn abort(&self, mut journal: Journal) -> Result<Value, String> {
+        uuid::Uuid::parse_str(&journal.id).map_err(text)?;
+        if journal.secret_index > SECRET_KEYS.len() { return Err("Invalid publication secret progress".into()); }
+        let secrets = self.open_journal_secrets(&journal)?;
+        let mut targets = BTreeSet::new();
+        for plan in &journal.publications {
+            if !targets.insert(&plan.target)
+                || !["prepared", "originalRetained", "published", "skipped", "reverting", "reverted"].contains(&plan.phase.as_str()) {
+                return Err("Duplicate or invalid publication plan".into());
+            }
+            let role = plan.staged.file_name().and_then(|name| name.to_str()).ok_or("Invalid staging name")?
+                .strip_prefix(&format!(".operit-rescue-{}-", journal.id)).ok_or("Invalid journal staging path")?;
+            let expected = self.publication(&journal.id, role, plan.target.clone())?;
+            if expected.staged != plan.staged || expected.retained != plan.retained { return Err("Invalid publication journal paths".into()); }
+            reject_symlink(&plan.target)?;
+            reject_symlink(&plan.staged)?;
+            reject_symlink(&plan.retained)?;
+        }
+        // Fail before touching any live directory when pre-import secrets cannot be recovered.
+        if journal.secret_index > 0 && secrets.is_none() {
+            return Err("The pending import secret envelope key is unavailable".into());
+        }
+        let mut progress = RescueProgress::new("abort", Some((journal.publications.len() + if journal.secret_index > 0 { SECRET_KEYS.len() } else { 0 } + 1) as u64), "items");
+        self.report_progress(progress.clone());
+        let mut manual = Vec::new();
+        for index in (0..journal.publications.len()).rev() {
+            let plan = journal.publications[index].clone();
+            if plan.phase == "reverted" || plan.phase == "skipped" || plan.phase == "prepared" {
+                journal.publications[index].phase = "reverted".into();
+                self.save_journal(&journal)?;
+                progress.advance(self, 1);
+                continue;
+            }
+            if plan.phase == "published" {
+                if plan.retained.exists() || !plan.had_original {
+                    journal.publications[index].phase = "reverting".into();
+                    self.save_journal(&journal)?;
+                } else {
+                    // Keep the recorded phase so a retry reports the same manual-recovery item.
+                    manual.push(json!({"target": plan.target, "retained": plan.retained, "reason": "retained original is missing"}));
+                    progress.advance(self, 1);
+                    continue;
+                }
+            }
+            let plan = journal.publications[index].clone();
+            if plan.phase == "reverting" || plan.phase == "originalRetained" {
+                if plan.target.exists() {
+                    if plan.staged.exists() {
+                        return Err(format!("Abort cannot park imported data, staging path is occupied: {}", plan.staged.display()));
+                    }
+                    durable_rename(&plan.target, &plan.staged)?;
+                }
+                if plan.retained.exists() {
+                    durable_rename(&plan.retained, &plan.target)?;
+                    self.reclaim_host_storage(&plan)?;
+                    journal.publications[index].phase = "reverted".into();
+                    self.save_journal(&journal)?;
+                } else if plan.had_original {
+                    // Original cannot be restored automatically; keep the phase for an exact retry report.
+                    manual.push(json!({"target": plan.target, "retained": plan.retained, "reason": "retained original is missing"}));
+                } else {
+                    journal.publications[index].phase = "reverted".into();
+                    self.save_journal(&journal)?;
+                }
+            }
+            progress.advance(self, 1);
+        }
+        if let Some(secrets) = &secrets {
+            if journal.secret_index > 0 {
+                let store = self.secrets.as_ref().ok_or("This Host cannot restore system secrets")?;
+                progress.advance(self, (SECRET_KEYS.len() - journal.secret_index) as u64);
+                for key in SECRET_KEYS.iter().take(journal.secret_index) {
+                    secrets::restore_secret(store.as_ref(), &secrets.previous, key)?;
+                    journal.secret_index += 1;
+                    self.save_journal(&journal)?;
+                    progress.advance(self, 1);
+                }
+            }
+        }
+        if !manual.is_empty() {
+            // Keep the journal so the user gets an exact per-directory recovery list and can retry.
+            return Err(format!("Abort finished with unrecoverable originals, manual recovery required: {}", serde_json::to_string(&manual).map_err(text)?));
+        }
+        let aborted = self.application.join("data-rescue").join(&journal.id).join("aborted.json");
+        durable_rename(&self.application.join("data-rescue/commit.json"), &aborted)?;
+        if let Some(store) = &self.secrets {
+            let _ = store.deleteSecret(&format!("operit.data-rescue.{}.journal-key", journal.id));
+        }
+        self.restore_writers.lock().map_err(text)?.remove(&journal.id);
+        progress.advance(self, 1);
+        Ok(json!({
+            "aborted": true,
+            "abortedCatalog": aborted,
+            "importedData": journal.publications.iter().filter(|plan| plan.staged.exists()).map(|plan| &plan.staged).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// Moves Host-private execution storage back from the parked import into the restored original.
+    /// publish() relocated these roots out of the retained tree; abort must return them so the
+    /// restored runtime keeps its terminals, profiles, node identity, and Space membership.
+    fn reclaim_host_storage(&self, plan: &Publication) -> Result<(), String> {
+        let Ok(relative) = self.roots["runtime"].strip_prefix(&plan.target) else { return Ok(()); };
+        if !plan.staged.exists() { return Ok(()); }
+        let staged_runtime = plan.staged.join(relative);
+        let target_runtime = plan.target.join(relative);
+        for source in host_private_runtime_roots(&staged_runtime).map_err(text)? {
+            let destination = target_runtime.join(source.strip_prefix(&staged_runtime).map_err(text)?);
+            reject_linked_descendants(&plan.staged, source.parent().ok_or("Host storage source has no parent")?)?;
+            reject_linked_descendants(&plan.target, &destination)?;
+            match fs::symlink_metadata(&destination) {
+                Ok(_) => return Err("Restored original already contains Host-private storage".into()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                Err(error) => return Err(text(error)),
+            }
+            let parent = destination.parent().ok_or("Host storage destination has no parent")?;
+            fs::create_dir_all(parent).map_err(text)?;
+            for path in parent.ancestors() {
+                sync_directory(path)?;
+                if path == plan.target { break; }
+            }
+            durable_rename(&source, &destination)?;
+        }
+        Ok(())
+    }
+
     /// Moves target-device execution storage into the replacement without reading guest contents.
     /// Retained-to-staged moves are resumable before the staged root is published.
     fn preserve_host_storage(&self, plan: &Publication) -> Result<(), String> {
@@ -899,9 +1036,7 @@ impl RescueHost for NativeRescueHost {
     fn resume_restore(&self) -> Result<Value, String> {
         let journal: Journal = serde_json::from_slice(&self.catalog().readBytes("runtime/commit.json").map_err(text)?).map_err(text)?;
         uuid::Uuid::parse_str(&journal.id).map_err(text)?;
-        if self.roots["runtime"] != journal.runtime_root || self.roots["workspaces"] != journal.workspace_root || self.roots.get("cli-config") != journal.cli_config_root.as_ref() {
-            return Err("The selected roots do not match the pending import journal".into());
-        }
+        self.ensure_journal_roots(&journal)?;
         if journal.secret_index > SECRET_KEYS.len() { return Err("Invalid publication secret progress".into()); }
         let publication_roots = Self::publication_targets(&self.application, &self.roots, !journal.managed_roots_only)?;
         let mut targets = BTreeSet::new();
@@ -942,6 +1077,13 @@ impl RescueHost for NativeRescueHost {
             .collect::<Result<_, _>>()?;
         if expected_extras != published_extras { return Err("The pending journal has inconsistent application destinations".into()); }
         self.publish(journal)
+    }
+
+    /// Abandons the pending journal and restores the retained pre-import originals.
+    fn abort_restore(&self) -> Result<Value, String> {
+        let journal: Journal = serde_json::from_slice(&self.catalog().readBytes("runtime/commit.json").map_err(text)?).map_err(text)?;
+        self.ensure_journal_roots(&journal)?;
+        self.abort(journal)
     }
 
     /// Deletes only uncommitted temporary directories derived from a validated UUID.

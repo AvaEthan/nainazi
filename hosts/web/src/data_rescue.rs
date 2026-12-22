@@ -98,6 +98,8 @@ impl RescueHost for WebRescueHost {
     }
     /// Requests completion of the persisted browser publication journal.
     fn resume_restore(&self) -> Result<Value, String> { json_call("resumeRestore", &[]) }
+    /// Requests abandonment of the pending browser import with original-data recovery.
+    fn abort_restore(&self) -> Result<Value, String> { json_call("abortRestore", &[]) }
     /// Removes uncommitted staging without touching live origin data.
     fn discard_restore(&self, id: &str) -> Result<(), String> {
         json_call("discardRestore", &[JsValue::from_str(id)])?;
