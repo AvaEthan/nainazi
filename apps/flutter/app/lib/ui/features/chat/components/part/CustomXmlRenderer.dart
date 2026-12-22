@@ -2371,6 +2371,11 @@ class _XmlInnerTokenCounter {
   }
 }
 
+/// Reverses the tool-result body escaping from StructuredMessagePartRenderer.
+String _unescapeToolResultBody(String value) {
+  return value.replaceAll('&lt;', '<').replaceAll('&amp;', '&');
+}
+
 _ToolResultRenderState _extractToolResult(_ParsedXml parsed) {
   final toolName = (parsed.attr('name') ?? '').trim();
   final status = (parsed.attr('status') ?? 'success').trim().toLowerCase();
