@@ -39,7 +39,7 @@ default_visible: true
 Linux x86_64 / aarch64 新安装使用随 Skill 附带的 `scripts/download_cli.py`：
 
 1. 用 `["--json","skill","show","server-connect"]` 获取真实 Skill 目录。通过 VFS 读取脚本，再通过已认证的 SSH 会话写入远端临时目录，或使用 `scp` 传送。VFS 路径不是本地 shell 原生路径，不直接传给 `scp`。脚本只使用 Python 3 标准库。
-2. 在远端执行 `python3 <脚本> --version <本机Core版本> --output <新的暂存目录>/operit2`。脚本自动匹配服务器架构，从官方 `AAswordman/Operit2` 的同版本 Release 下载 CLI，按 GitHub Release API 记录的大小和 SHA-256 校验后只写出可执行文件。**不要使用 GitHub 的 latest 接口**，预览版可能不是 latest。脚本不会覆盖已有文件，也不会安装或启动服务。
+2. 在远端执行 `python3 <脚本> --version <本机Core版本> --output <新的暂存目录>/operit2`。脚本自动匹配服务器架构，从 `AvaEthan/nainazi` 的同版本 Release 下载 CLI，按 GitHub Release API 记录的大小和 SHA-256 校验后只写出可执行文件。**不要使用 GitHub 的 latest 接口**，预览版可能不是 latest。脚本不会覆盖已有文件，也不会安装或启动服务。
 3. 用 `<暂存目录>/operit2 cli --json version` 检查二进制。正式 `cli install --source <二进制>` 要求同目录具备该发行版的完整运行时；当前 Linux 安装器要求 `operit-linux-ui/`，而附带下载器仅提取可执行文件，因此缺该目录时如实报告安装阻塞，不能创建空目录冒充运行时。取得完整发行包后执行安装，使用返回的真实路径。缺少 Python、网络访问失败、对应 Release 尚未发布或缺少 CLI 资产、命令能力缺失、二进制依赖不满足时，说明阻塞点，不宣称安装成功，不下载其他版本代替。其他服务器系统按官方对应发布包处理，不运行 Linux 脚本。
 4. 在同一 SSH 会话保存实际二进制路径 `OPERIT`，一次提交 `"$OPERIT" gateway start`、`"$OPERIT" gateway status --json`、`"$OPERIT" cli --json link host show`、`"$OPERIT" cli --json link space topology`、`"$OPERIT" cli --json link space show`。后续命令均使用这个账户和同一个配置环境。新安装需要固定端口时，用 `link host set <完整配置JSON>` 修改读取出的配置，只更改用户授权的监听地址、传输和端口策略。默认沿用可用 HTTP / WS 监听的实际端口。
 

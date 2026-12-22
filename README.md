@@ -258,7 +258,7 @@ Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before getting started. For changes in
 
 Contributors must sign the [`Contributor License Agreement (CLA)`](CLA.md) using the process described there. You retain copyright and grant the maintainer rights to sublicense your contributions under open-source or proprietary commercial licenses. The CLA also covers patent licensing and transfer of the granted rights to a future project operator. Earlier contributions require explicit consent to be covered by the CLA.
 
-See the [contributors page](https://github.com/AAswordman/Operit2/graphs/contributors) for the current list of contributors.
+See the [contributors page](https://github.com/AvaEthan/nainazi/graphs/contributors) for the current list of contributors.
 
 ## License
 

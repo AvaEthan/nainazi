@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 publish = true
 description = "Declaration metadata for canonical Rust plugin SDK models."
-repository = "https://github.com/AAswordman/Operit2"
+repository = "https://github.com/AvaEthan/nainazi"
 
 [lib]
 proc-macro = true

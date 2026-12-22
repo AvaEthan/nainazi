@@ -186,7 +186,7 @@ the referenced source files and CI workflows when changing a build dependency.
 
 | Input | Version or pin | Source of truth |
 | --- | --- | --- |
-| Flutter SDK | AAswordman/flutter-ohos, 3.41.10-ohos-0.0.2-beta.operit.24 | `apps/flutter/app/.fvmrc`, installed through FVM |
+| Flutter SDK | AvaEthan/flutter-ohos, 3.41.10-ohos-0.0.2-beta.operit.25.2 | `apps/flutter/app/.fvmrc`, installed through FVM |
 | FVM | 4.3.0 | `FVM_VERSION` in the Flutter CI workflows; Dart pub global package |
 | Dart SDK | `^3.10.8` | `apps/flutter/app/pubspec.yaml`; supplied by the pinned Flutter SDK |
 | Rust toolchain | 1.95.0 | `RUST_TOOLCHAIN_VERSION` in `.github/workflows/`; rustup |
@@ -740,7 +740,7 @@ python tools/build_scripts/build_flutter_android.py --build-name 2.0.0 --build-n
 OpenHarmony builds require the OpenHarmony Flutter SDK maintained at:
 
 ```text
-https://github.com/AAswordman/flutter-ohos.git
+https://github.com/AvaEthan/flutter-ohos.git
 ```
 
 All platforms use the pinned Operit fork release **3.41.10-ohos-0.0.2-beta.operit.24** configured in
@@ -961,7 +961,7 @@ application's software-package manager or test-version form.
 
 The OHOS JavaScript Host uses OpenHarmony's `chromium_v8` behind its own C ABI.
 Application builds use the matching prebuilt indexed in `v8_prebuilts.json`,
-from `AAswordman/OperitNativePrebuilts`. The downloader checks the configuration,
+from `AvaEthan/OperitNativePrebuilts`. The downloader checks the configuration,
 compressed size, SHA-256 and both static archives before exposing them to Cargo.
 An unpublished configuration stops the build explicitly.
 

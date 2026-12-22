@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 publish = true
 description = "Rust AST based TypeScript declaration generator for operit-plugin-sdk."
-repository = "https://github.com/AAswordman/Operit2"
+repository = "https://github.com/AvaEthan/nainazi"
 
 [dependencies]
 operit-rslink-codegen = { path = "../../rslink/codegen" }

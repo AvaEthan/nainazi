@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 
 API = "https://api.github.com"
-REPO = os.environ.get("REPO", "AAswordman/Operit2")
+REPO = os.environ.get("REPO", "AvaEthan/nainazi")
 TOKEN = os.environ.get("GH_TOKEN", "")
 EVENT_NAME = os.environ.get("EVENT_NAME", "")
 PR_NUMBER = int(os.environ.get("PR_NUMBER", "0") or 0)

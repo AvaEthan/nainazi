@@ -3,7 +3,7 @@ Pod::Spec.new do |s|
   s.version          = '0.1.0'
   s.summary          = 'Unified folder selection and persistent macOS folder access.'
   s.description      = s.summary
-  s.homepage         = 'https://github.com/AAswordman/Operit'
+  s.homepage         = 'https://github.com/AvaEthan/nainazi'
   s.license          = { :file => '../LICENSE' }
   s.author           = { 'Operit contributors' => '' }
   s.source           = { :path => '.' }

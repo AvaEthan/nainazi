@@ -102,8 +102,14 @@ def publish_runs(run_ids: list[str], dist: Path, retained: int, draft: bool,
     if patch_only:
         return publish(dist, PATCH_REPO, draft, notes, revision, patch_only=True)
     results = []
-    if not full_only and any(json.loads(path.read_text(encoding="utf-8"))["patches"]
-                             for path in dist.glob("*.update.json")):
+    has_patches = not full_only and any(json.loads(path.read_text(encoding="utf-8"))["patches"]
+                                        for path in dist.glob("*.update.json"))
+    if PATCH_REPO == SOURCE_REPO:
+        if has_patches:
+            # Same repository: stage patches in a draft, then publish one complete release.
+            publish(dist, PATCH_REPO, True, notes, revision, patch_only=True)
+        return publish(dist, SOURCE_REPO, draft, notes, revision)
+    if has_patches:
         results.append(publish(dist, PATCH_REPO, draft, notes, revision, patch_only=True))
     results.append(publish(dist, SOURCE_REPO, draft, notes, revision))
     return "\n".join(results)

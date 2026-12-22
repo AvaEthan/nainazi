@@ -51,7 +51,7 @@ def package(directory, notices, destination):
         tag += "-" + key[:12]
     entry = {
         "configuration": configuration,
-        "url": f"https://github.com/AAswordman/OperitNativePrebuilts/releases/download/{tag}/{name}",
+        "url": f"https://github.com/AvaEthan/OperitNativePrebuilts/releases/download/{tag}/{name}",
         "sha256": checksum,
         "size": archive.stat().st_size,
     }

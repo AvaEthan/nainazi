@@ -122,7 +122,7 @@ class IncrementalPublishTests(unittest.TestCase):
 
     # Incremental metadata must never create a version release in the source repository.
     def test_source_repository_rejects_patch_publication_before_any_remote_call(self):
-        with patch.object(gh_publish, "gh") as remote, self.assertRaisesRegex(ValueError, "patches to Operit2-nightly"):
+        with patch.object(gh_publish, "gh") as remote, self.assertRaisesRegex(ValueError, "No staged release assets"):
             gh_publish.publish(self.dist, gh_publish.SOURCE_REPO, True, source_revision="a" * 40, patch_only=True)
         remote.assert_not_called()
 
@@ -135,7 +135,7 @@ class IncrementalPublishTests(unittest.TestCase):
         (old / "operit2-cli-windows-x86_64-1.0.0.zip").write_bytes(self.package.read_bytes() + b"old")
         history = self.dist / "history"
         archive.retain(old, history, "1.0.0")
-        for mode, expected in (({}, [(gh_publish.PATCH_REPO, True), (gh_publish.SOURCE_REPO, False)]),
+        for mode, expected in (({}, [(gh_publish.SOURCE_REPO, False)]),
                                ({"patch_only": True}, [(gh_publish.PATCH_REPO, True)]),
                                ({"full_only": True}, [(gh_publish.SOURCE_REPO, False)])):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
@@ -154,10 +154,10 @@ class IncrementalPublishTests(unittest.TestCase):
                                   for call in publish.call_args_list], expected)
                 self.assertTrue((history / self.version / self.package.name).is_file())
 
-    # The separate patch repository must never receive complete installers.
-    def test_patch_repository_rejects_full_installers_before_any_remote_call(self):
-        with patch.object(gh_publish, "gh") as remote, self.assertRaisesRegex(ValueError, "only manifests and patches"):
-            gh_publish.publish(self.dist, gh_publish.PATCH_REPO, False, source_revision="a" * 40)
+    # Full installers and patches share one repository, but an unrelated repository is rejected.
+    def test_unrelated_repository_is_rejected_before_any_remote_call(self):
+        with patch.object(gh_publish, "gh") as remote, self.assertRaisesRegex(ValueError, "Publish full installers to the source repository"):
+            gh_publish.publish(self.dist, "someone/else", False, source_revision="a" * 40)
         remote.assert_not_called()
 
     # The CLI defaults to patch-only publication in the independent repository.

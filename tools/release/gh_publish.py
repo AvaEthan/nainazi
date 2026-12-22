@@ -12,8 +12,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/build_scripts"))
 from release_artifacts import file_sha256, release_version, validate_release_assets
 
-SOURCE_REPO = "AAswordman/Operit2"
-PATCH_REPO = "AAswordman/Operit2-nightly"
+SOURCE_REPO = "AvaEthan/nainazi"
+PATCH_REPO = "AvaEthan/nainazi"
 
 
 # Runs gh with its current authenticated session and retains structured output.
@@ -32,10 +32,10 @@ def gh(*args: str, payload: dict | None = None) -> str:
 def publish(dist: Path, repo: str, draft: bool, notes: str | None = None,
             source_revision: str | None = None, check_only: bool = False, patch_only: bool = False) -> str:
     version = release_version()
-    if repo == PATCH_REPO and not patch_only:
-        raise ValueError("The patch repository accepts only manifests and patches")
-    if repo != (PATCH_REPO if patch_only else SOURCE_REPO):
-        raise ValueError("Publish full installers to Operit2 and patches to Operit2-nightly")
+    if patch_only and repo != PATCH_REPO:
+        raise ValueError("Publish patches to the patch repository")
+    if not patch_only and repo != SOURCE_REPO:
+        raise ValueError("Publish full installers to the source repository")
     assets = sorted(path for path in dist.iterdir() if path.is_file())
     if patch_only:
         manifests = [path for path in assets if path.name.endswith(".update.json")
@@ -61,7 +61,7 @@ def publish(dist: Path, repo: str, draft: bool, notes: str | None = None,
     if len(revision) != 40 or any(char not in "0123456789abcdef" for char in revision):
         raise ValueError("Source revision must be a full Git commit SHA")
     description = ("Incremental patches only. Keep the exact original installer for your installed version."
-                   if patch_only else "Full installers. Incremental patches are published in Operit2-nightly.")
+                   if patch_only else "Full installers. Incremental patches are published in the same release.")
     body = (f"Operit2 {version}\n\nSource: https://github.com/{SOURCE_REPO}/tree/{revision}\n\n"
             + (notes or description))
     if check_only:
@@ -72,15 +72,16 @@ def publish(dist: Path, repo: str, draft: bool, notes: str | None = None,
         if existing is None:
             gh("release", "create", tag, "--repo", repo, "--title", f"Operit2 {version}",
                "--notes-file", str(notes_path), "--draft", f"--prerelease={str(prerelease).lower()}",
-               *(("--target", revision) if repo == SOURCE_REPO else ()))
+               "--target", revision)
         else:
             gh("release", "edit", tag, "--repo", repo, "--notes-file", str(notes_path))
         for asset in assets:
             gh("release", "upload", tag, str(asset), "--repo", repo, "--clobber")
         remote = json.loads(gh("release", "view", tag, "--repo", repo, "--json", "assets"))
         published = {asset["name"]: asset for asset in remote["assets"]}
-        if set(published) != {asset.name for asset in assets}:
-            raise ValueError("Draft contains unexpected or missing assets; inspect the draft before retrying")
+        missing = {asset.name for asset in assets} - set(published)
+        if missing:
+            raise ValueError(f"Draft is missing uploaded assets: {sorted(missing)}; inspect the draft before retrying")
         for asset in assets:
             if published[asset.name].get("digest") != "sha256:" + file_sha256(asset):
                 raise ValueError(f"GitHub asset digest mismatch: {asset.name}")

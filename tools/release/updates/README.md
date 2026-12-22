@@ -47,7 +47,7 @@ understood by Preview.37; its temporary generator is removed after that release 
 
 The shared client can apply a direct patch or a chain such as `.36 → .37 → .38 → .39`.
 It follows the target manifest's published base versions into historical Releases in
-`Operit2-nightly`, authenticates each manifest against its GitHub asset digest, and matches
+the release repository, authenticates each manifest against its GitHub asset digest, and matches
 intermediate installers by version, SHA-256 and byte size. Only the same platform,
 architecture and installer format can connect. Stable clients exclude preview intermediates.
 Discovery is bounded to 64 historical versions and transfers metadata only.

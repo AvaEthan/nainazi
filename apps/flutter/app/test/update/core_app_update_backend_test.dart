@@ -34,14 +34,14 @@ class UpdateBridge extends NativeSidebarBridge {
       case 'applicationUpdateDownloadUrl':
         expect(request.args, {'version': '1.1.0', 'source': 'direct'});
         value =
-            'https://github.com/AAswordman/Operit2/releases/download/v1.1.0/operit.apk';
+            'https://github.com/AvaEthan/nainazi/releases/download/v1.1.0/operit.apk';
       case 'checkApplicationUpdate':
         value = {
           'fullAvailable': true,
           'currentVersion': '1.0.0',
           'version': '1.1.0',
           'releasePageUrl':
-              'https://github.com/AAswordman/Operit2/releases/tag/v1.1.0',
+              'https://github.com/AvaEthan/nainazi/releases/tag/v1.1.0',
           'releaseNotes': 'Fixture release',
         };
       case 'downloadApplicationUpdate':

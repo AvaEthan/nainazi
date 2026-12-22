@@ -6,7 +6,7 @@ license.workspace = true
 publish = true
 description = "Platform capability contracts independent of VFS implementation and host assembly."
 readme = "README.md"
-repository = "https://github.com/AAswordman/Operit2"
+repository = "https://github.com/AvaEthan/nainazi"
 documentation = "https://docs.rs/operit-host-contract"
 
 [dependencies]

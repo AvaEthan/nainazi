@@ -386,7 +386,7 @@ rusty_v8 publishes no prebuilt static libraries for Android targets, so the
 crate's default GitHub download fails with a 404. The Android Gradle build
 therefore runs `prepare_android_v8.py` before compiling Rust. It downloads the
 matching bundle pinned in `v8_prebuilts.json` from
-[OperitNativePrebuilts](https://github.com/AAswordman/OperitNativePrebuilts/releases)
+[OperitNativePrebuilts](https://github.com/AvaEthan/OperitNativePrebuilts/releases)
 and writes `RUSTY_V8_ARCHIVE`, `RUSTY_V8_ARCHIVE_SHA256` and
 `RUSTY_V8_SRC_BINDING_PATH` into an env file; the Cargo compile tasks apply it.
 Library, bindings and GN arguments are verified against a configuration

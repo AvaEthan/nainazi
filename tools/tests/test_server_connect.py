@@ -37,12 +37,12 @@ class ServerDownloadTests(unittest.TestCase):
     def responses(self, archive, digest=None):
         version = "2.0.0-preview.53"
         name = downloader.release_asset(version, "Linux", "x86_64")
-        origin = f"https://github.com/AAswordman/Operit2/releases/download/v{version}/"
+        origin = f"https://github.com/AvaEthan/nainazi/releases/download/v{version}/"
         digest = hashlib.sha256(archive).hexdigest() if digest is None else digest
         release = {"draft": False, "tag_name": "v" + version, "assets": [
             {"name": name, "size": len(archive), "digest": "sha256:" + digest, "browser_download_url": origin + name}
         ]}
-        data = {"https://api.github.com/repos/AAswordman/Operit2/releases/tags/v" + version: json.dumps(release).encode(),
+        data = {"https://api.github.com/repos/AvaEthan/nainazi/releases/tags/v" + version: json.dumps(release).encode(),
                 origin + name: archive}
         return lambda request, timeout: io.BytesIO(data[request.full_url])
 

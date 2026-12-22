@@ -24,7 +24,7 @@ final release = AppUpdateRelease(
   currentVersion: '1.0.0',
   version: '1.1.0',
   releasePageUrl: Uri.parse(
-    'https://github.com/AAswordman/Operit2/releases/tag/v1.1.0',
+    'https://github.com/AvaEthan/nainazi/releases/tag/v1.1.0',
   ),
   releaseNotes: '更新体验优化\n改进原生应用安装反馈',
 );
@@ -52,7 +52,7 @@ class Backend extends AppUpdateBackend {
     AppUpdateRelease release,
     String? source,
   ) async => Uri.parse(
-    'https://github.com/AAswordman/Operit2/releases/download/v1.1.0/operit.apk',
+    'https://github.com/AvaEthan/nainazi/releases/download/v1.1.0/operit.apk',
   );
 
   AppUpdateRelease? availableRelease = release;

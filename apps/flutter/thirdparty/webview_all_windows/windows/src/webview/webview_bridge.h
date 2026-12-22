@@ -6,7 +6,7 @@
 #include <flutter_windows.h>
 
 #ifndef FLUTTER_WINDOWS_NATIVE_COMPOSITION_VERSION
-#error This plugin requires the AAswordman/flutter-ohos native composition engine.
+#error This plugin requires the AvaEthan/flutter-ohos native composition engine.
 #endif
 
 #include <functional>

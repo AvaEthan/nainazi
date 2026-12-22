@@ -22,4 +22,4 @@ Preview、RC 和 dev 用户共用预览更新渠道，也能收到正式版。`2
 
 - 同一版本的所有平台产物必须来自同一源码提交。以完整提交 SHA 核对构建来源，分支名和文件名不能证明来源。主仓库标签为 `v` 加完整版本，公开后不改标签、不替换包。
 - CLI 与 runtime 使用相同的 SemVer，不含构建元数据。Flutter 的主、次、补丁号与其一致；同一安装渠道的平台构建号跨分支递增。包名包含产品、平台、架构及完整版本，见[命名规则](../build_scripts/release_artifacts.py)。
-- `Operit2` 发布完整包，`Operit2-nightly` 只发布增量清单与补丁。两仓的 GitHub `prerelease` 必须与版本一致：带预发布后缀为 `true`，正式版为 `false`。标记错配会导致客户端校验失败。
+- `nainazi` 在同一 Release 中发布完整包、增量清单与补丁。GitHub `prerelease` 必须与版本一致：带预发布后缀为 `true`，正式版为 `false`。标记错配会导致客户端校验失败。

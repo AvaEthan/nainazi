@@ -3,7 +3,7 @@ Pod::Spec.new do |s|
   s.version = '0.1.0'
   s.summary = 'Transparent Flutter desktop widget surfaces.'
   s.description = 'Native macOS window implementation for the desktop_widgets contract.'
-  s.homepage = 'https://github.com/AAswordman/Operit2'
+  s.homepage = 'https://github.com/AvaEthan/nainazi'
   s.license = { :type => 'AGPL-3.0', :file => '../LICENSE' }
   s.author = 'Operit contributors'
   s.source = { :path => '.' }

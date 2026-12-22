@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "repository": "AAswordman/OperitNativePrebuilts",
+  "repository": "AvaEthan/OperitNativePrebuilts",
   "artifacts": {
     "90f7f99180ef708a829dad6998be2014616fcbe006a8d08601ed6e150d5147d4": {
       "configuration": {
@@ -25,7 +25,7 @@
           "android_static_analysis": "off"
         }
       },
-      "url": "https://github.com/AAswordman/OperitNativePrebuilts/releases/download/rusty-v8-152.2.0-android-r1/rusty-v8-152.2.0-aarch64-linux-android-90f7f99180ef708a.tar.gz",
+      "url": "https://github.com/AvaEthan/OperitNativePrebuilts/releases/download/rusty-v8-152.2.0-android-r1/rusty-v8-152.2.0-aarch64-linux-android-90f7f99180ef708a.tar.gz",
       "sha256": "f7e47dad11cc27ae5b210f4fad7a1016793e8c32518a50a738a2a92babc09343",
       "size": 93836516
     },
@@ -90,7 +90,7 @@
         "bridge_sha256": "dca8123b17b88c2db151efb4e861d1ffa82ccf1272eb558ac8a29aedd4731db0",
         "recipe_sha256": "6855504ede43abb1da6b46a021a1f455bf567f5fa4d11cd024f8184b23777aa3"
       },
-      "url": "https://github.com/AAswordman/OperitNativePrebuilts/releases/download/chromium-v8-14.4.258.16-ohos-r1-73cc74e2209f/chromium-v8-14.4.258.16-aarch64-linux-ohos-73cc74e2209f5108.tar.gz",
+      "url": "https://github.com/AvaEthan/OperitNativePrebuilts/releases/download/chromium-v8-14.4.258.16-ohos-r1-73cc74e2209f/chromium-v8-14.4.258.16-aarch64-linux-ohos-73cc74e2209f5108.tar.gz",
       "sha256": "87ad4550b5fdec19c8c59aa8635e67b686f3412d65f4b30cb9b034400e88eca4",
       "size": 29958919
     },
@@ -155,7 +155,7 @@
         "bridge_sha256": "4ea31deb62293d46fef586b0c9cb4ef6d50f6ea2c6f05f8713add3db17af003c",
         "recipe_sha256": "3e275f4d63fe20027ae24635b6624161f5960ea51bd0d4470a50b142d0845594"
       },
-      "url": "https://github.com/AAswordman/OperitNativePrebuilts/releases/download/chromium-v8-14.4.258.16-ohos-r1-d7a279fb2280/chromium-v8-14.4.258.16-aarch64-linux-ohos-d7a279fb2280ac69.tar.gz",
+      "url": "https://github.com/AvaEthan/OperitNativePrebuilts/releases/download/chromium-v8-14.4.258.16-ohos-r1-d7a279fb2280/chromium-v8-14.4.258.16-aarch64-linux-ohos-d7a279fb2280ac69.tar.gz",
       "sha256": "e7e939d9dcd9361114caa9f62da9f05f74b58bb3ad6458f9caa968a6b2dc73e3",
       "size": 30381456
     },
@@ -220,7 +220,7 @@
         "bridge_sha256": "2d7d65700f0c9cbfda07013e91397d0072d1a8c2758b3e27695a7efe60ef9be7",
         "recipe_sha256": "3e275f4d63fe20027ae24635b6624161f5960ea51bd0d4470a50b142d0845594"
       },
-      "url": "https://github.com/AAswordman/OperitNativePrebuilts/releases/download/chromium-v8-14.4.258.16-ohos-r1-5cad5c747da6/chromium-v8-14.4.258.16-aarch64-linux-ohos-5cad5c747da6ac9f.tar.gz",
+      "url": "https://github.com/AvaEthan/OperitNativePrebuilts/releases/download/chromium-v8-14.4.258.16-ohos-r1-5cad5c747da6/chromium-v8-14.4.258.16-aarch64-linux-ohos-5cad5c747da6ac9f.tar.gz",
       "sha256": "a649fc0479019e05517819b4ea97235ec5d52c2b9c6fce94e2c7541b1241b7d0",
       "size": 30383507
     },
@@ -286,7 +286,7 @@
         "bridge_sha256": "6304664be25b6f73a1500e4a0d833b946cffb3f3569397afa5b9cb166a6b110d",
         "recipe_sha256": "bee0e6bf2838c020c98f3cb1f146b4d06275d079e1f10eb290bdf5a63e064407"
       },
-      "url": "https://github.com/AAswordman/OperitNativePrebuilts/releases/download/chromium-v8-14.4.258.16-ohos-r1-eec8fa0abef9/chromium-v8-14.4.258.16-aarch64-linux-ohos-eec8fa0abef92cf0.tar.gz",
+      "url": "https://github.com/AvaEthan/OperitNativePrebuilts/releases/download/chromium-v8-14.4.258.16-ohos-r1-eec8fa0abef9/chromium-v8-14.4.258.16-aarch64-linux-ohos-eec8fa0abef92cf0.tar.gz",
       "sha256": "85906429da1b006d125e10e192ddfcd97d9db0694d3cc3cb91689dd923f4f03c",
       "size": 31248025
     }

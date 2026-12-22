@@ -31,7 +31,7 @@ class _Backend extends AppUpdateBackend {
     AppUpdateRelease release,
     String? source,
   ) async => Uri.parse(
-    'https://github.com/AAswordman/Operit2/releases/download/v1.1.0/operit.apk',
+    'https://github.com/AvaEthan/nainazi/releases/download/v1.1.0/operit.apk',
   );
 
   bool fullAvailable = true;

@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 publish = true
 description = "Runtime host capability assembly for Operit."
-repository = "https://github.com/AAswordman/Operit2"
+repository = "https://github.com/AvaEthan/nainazi"
 
 [dependencies]
 operit-host-contract = { version = "0.1.0", path = "../host-contract" }

@@ -350,7 +350,7 @@ void main() {
       currentVersion: '1.0.0',
       version: '1.1.0',
       releasePageUrl: Uri.parse(
-        'https://github.com/AAswordman/Operit2/releases/tag/v1.1.0',
+        'https://github.com/AvaEthan/nainazi/releases/tag/v1.1.0',
       ),
       fullAvailable: false,
     );

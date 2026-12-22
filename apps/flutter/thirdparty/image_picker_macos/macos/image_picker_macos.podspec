@@ -3,7 +3,7 @@ Pod::Spec.new do |s|
   s.version = '0.0.1'
   s.summary = 'Native camera capture for Operit.'
   s.description = 'Presents the macOS camera panel and returns captured image paths.'
-  s.homepage = 'https://github.com/AAswordman/Operit'
+  s.homepage = 'https://github.com/AvaEthan/nainazi'
   s.license = { :type => 'BSD', :file => '../LICENSE' }
   s.author = 'Operit'
   s.source = { :path => '.' }

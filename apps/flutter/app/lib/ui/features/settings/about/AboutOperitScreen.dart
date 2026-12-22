@@ -20,7 +20,7 @@ import '../components/SettingsSatinControls.dart';
 
 final Uri _websiteUri = Uri.parse('https://operit.app');
 final Uri _wikiUri = Uri.parse('https://luojiaping.github.io/Operit2-wiki/');
-final Uri _projectUri = Uri.parse('https://github.com/AAswordman/Operit2');
+final Uri _projectUri = Uri.parse('https://github.com/AvaEthan/nainazi');
 const String _contactEmail = 'aaswordsman@operit.app';
 final Uri _qqChannelUri = Uri.parse('https://pd.qq.com/g/OperitAI2025/');
 const String _qqChannelId = '#腾讯频道：OperitAI2025';
@@ -1382,7 +1382,7 @@ class _ProjectLinksSection extends StatelessWidget {
         const SizedBox(height: 10),
         _MergedSourceLicenseBar(
           sourceTitle: l10n.aboutSource,
-          sourceSubtitle: 'github.com/AAswordman/Operit2',
+          sourceSubtitle: 'github.com/AvaEthan/nainazi',
           licenseTitle: l10n.aboutLicenses,
           licenseTag: 'AGPL-3.0',
           onOpenSource: () => _launchExternalUri(context, _projectUri),

@@ -3,7 +3,7 @@ Pod::Spec.new do |s|
   s.version = '0.1.0'
   s.summary = 'Process-owned Flutter background residency.'
   s.description = s.summary
-  s.homepage = 'https://github.com/AAswordman/Operit'
+  s.homepage = 'https://github.com/AvaEthan/nainazi'
   s.license = { :type => 'MIT', :file => '../LICENSE' }
   s.author = { 'Operit' => 'dev@operit.app' }
   s.source = { :path => '.' }
