@@ -295,12 +295,14 @@ class _StreamMarkdownRendererState extends State<StreamMarkdownRenderer> {
   void _handleMarkdownError(Object error, StackTrace stackTrace) {
     // Report failure before waiting for transport cancellation to finish.
     unawaited(_subscription?.cancel());
-    ClientLogger.e(
-      'Markdown parsing failed for $_rendererId',
-      tag: 'StreamMarkdownRenderer',
-      error: error,
-      stackTrace: stackTrace,
-    );
+    if (ClientLogger.isInitialized) {
+      ClientLogger.e(
+        'Markdown parsing failed for $_rendererId',
+        tag: 'StreamMarkdownRenderer',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
     _renderTimer?.cancel();
     _renderTimer = null;
     _streamDone = true;
@@ -357,7 +359,7 @@ class _StreamMarkdownRendererState extends State<StreamMarkdownRenderer> {
     _rendererState.renderNodes
       ..clear()
       ..addAll(nextNodes);
-    if (hadNodes && nextNodes.isEmpty) {
+    if (hadNodes && nextNodes.isEmpty && ClientLogger.isInitialized) {
       // F2 probe: rendered text went from non-empty to empty. Without a
       // following replay this is the vanished-text moment.
       ClientLogger.w(
@@ -371,7 +373,8 @@ class _StreamMarkdownRendererState extends State<StreamMarkdownRenderer> {
   /// Applies a semantic event and reports whether it changed this surface.
   bool _applyMarkdownEvent(Object event) {
     final eventType = _rendererState.applyEvent(event);
-    if (eventType == 'reset' || eventType == 'rollback') {
+    if ((eventType == 'reset' || eventType == 'rollback') &&
+        ClientLogger.isInitialized) {
       // F2 probe: reset/rollback clears rendered nodes; the next chunks must
       // replay them. Log the transition so vanished-text reports can be
       // matched against the event stream instead of guessing.

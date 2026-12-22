@@ -1544,8 +1544,8 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('已完成 · 1 次思考 · 1 次调用'), findsOneWidget);
-    expect(find.text('思考过程'), findsOneWidget);
+    expect(find.text('已完成 · 2 次思考 · 1 次调用'), findsOneWidget);
+    expect(find.text('思考过程'), findsNothing);
     expect(find.byType(CompactToolDisplay), findsNothing);
   });
 
