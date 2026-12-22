@@ -632,7 +632,12 @@ fn parseVersion(v: &str) -> Result<ParsedVersion, String> {
     if let Some(build) = build {
         validateBuildMetadata(build)?;
     }
-    let (core, prerelease) = splitOnceOptional(without_build, '-')?;
+    // semver prerelease identifiers may themselves contain '-' (e.g. the fork's
+    // per-run tags 2.0.0-rc.2-b2087.12), so only the first '-' separates core.
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((core, rest)) => (core, Some(rest)),
+        None => (without_build, None),
+    };
     let coreParts = core.split('.').collect::<Vec<_>>();
     if coreParts.len() != 3 {
         return Err(format!("Version must use major.minor.patch: {v}"));
@@ -869,7 +874,16 @@ fn selectLatestReleaseInfo(
         if release.draft {
             continue;
         }
-        let expectedAssetName = target.assetNameForVersion(&release.tag_name)?;
+        let expectedAssetName = match target.assetNameForVersion(&release.tag_name) {
+            Ok(name) => name,
+            Err(error) => {
+                crate::AppLogger::AppLogger::w(
+                    "ApplicationUpdate",
+                    &format!("Skipping release {}: {error}", release.tag_name),
+                );
+                continue;
+            }
+        };
         let hasPackage = release
             .assets
             .iter()
@@ -881,8 +895,23 @@ fn selectLatestReleaseInfo(
         if !hasPackage && !hasManifest {
             continue;
         };
-        let parsed = parseVersion(&release.tag_name)?;
-        validateReleaseChannelMarker(&release, &parsed)?;
+        let parsed = match parseVersion(&release.tag_name) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                crate::AppLogger::AppLogger::w(
+                    "ApplicationUpdate",
+                    &format!("Skipping release {}: {error}", release.tag_name),
+                );
+                continue;
+            }
+        };
+        if let Err(error) = validateReleaseChannelMarker(&release, &parsed) {
+            crate::AppLogger::AppLogger::w(
+                "ApplicationUpdate",
+                &format!("Skipping release {}: {error}", release.tag_name),
+            );
+            continue;
+        }
         if !channelAccepts(channel, channelForReleaseVersion(&parsed)) {
             continue;
         }
@@ -1863,5 +1892,45 @@ mod tests {
         assert!(GithubReleaseUtil::compareVersions("2.0", "2.0.0").is_err());
         assert!(GithubReleaseUtil::compareVersions("2.0.0-preview..1", "2.0.0").is_err());
         assert!(GithubReleaseUtil::compareVersions("2.0.0+build+extra", "2.0.0").is_err());
+    }
+
+    #[test]
+    fn parses_per_run_build_tags_and_orders_them_above_the_base_version() {
+        // Fork CI publishes per-run tags; semver allows '-' inside prerelease
+        // identifiers, so both the legacy '-b' and the staged '.b' forms parse.
+        let legacy = super::parseVersion("2.0.0-rc.2-b2087.12").unwrap();
+        assert_eq!((legacy.major, legacy.minor, legacy.patch), (2, 0, 0));
+        assert_eq!(legacy.prerelease.identifiers.len(), 3);
+        super::parseVersion("v2.0.0-rc.2.b2087.13").unwrap();
+        super::parseVersion("2.0.0-b2087.13").unwrap();
+        assert!(
+            GithubReleaseUtil::compareVersions("v2.0.0-rc.2-b2087.12", "2.0.0-rc.2").unwrap() > 0
+        );
+        assert!(
+            GithubReleaseUtil::compareVersions("v2.0.0-rc.2.b2087.13", "2.0.0-rc.2").unwrap() > 0
+        );
+        assert!(
+            GithubReleaseUtil::compareVersions("v2.0.0-rc.2.b2087.13", "2.0.0-rc.2.b2087.12")
+                .unwrap()
+                > 0
+        );
+    }
+
+    #[test]
+    fn skips_unparseable_or_mismatched_releases_instead_of_failing_the_scan() {
+        let target = FullUpdateTarget::app("android", "arm64-v8a").unwrap();
+        let mut unparseable = release_for_target("2.0.0-rc.2", &target);
+        unparseable.tag_name = "not-a-version".to_string();
+        let mut mismatched = release_for_target("2.0.0-rc.2.b2087.14", &target);
+        mismatched.prerelease = false;
+        let good = release_for_target("2.0.0-rc.2.b2087.13", &target);
+        let selected = selectLatestReleaseInfo(
+            vec![unparseable, mismatched, good],
+            &target,
+            FullUpdateChannel::Preview,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(selected.version, "2.0.0-rc.2.b2087.13");
     }
 }

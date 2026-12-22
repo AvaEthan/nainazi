@@ -17,6 +17,7 @@ import common
 import nova_release_support as nova
 import verify_nova_release as verify
 import build_flutter_android as android
+import stage_nova_release_assets as stage
 
 
 class NovaReleaseTests(unittest.TestCase):
@@ -212,6 +213,32 @@ class NovaReleaseTests(unittest.TestCase):
         with patch.object(sys, "argv", ["build_flutter_android.py", "--nova-release", "--skip-signing"]):
             with self.assertRaisesRegex(ValueError, "cannot bypass"):
                 android.main()
+
+    def test_stage_assets_uses_full_tag_version_and_syncs_metadata(self):
+        self.assertEqual(stage.tag_version("2.0.0-rc.2", 2087, 13), "2.0.0-rc.2.b2087.13")
+        self.assertEqual(stage.tag_version("2.0.0", 2087, 13), "2.0.0-b2087.13")
+        with self.assertRaises(ValueError):
+            stage.tag_version("2.0.0-rc-2", 2087, 13)
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            apk = dist / "operit2-app-android-arm64-v8a-2.0.0-rc.2.apk"
+            apk.write_bytes(b"fixture")
+            digest = hashlib.sha256(b"fixture").hexdigest()
+            (dist / "SHA256SUMS").write_text(f"{digest}  {apk.name}\n", encoding="utf-8")
+            (dist / "nova-provenance.json").write_text(json.dumps({"apk": apk.name}), encoding="utf-8")
+            with patch.object(stage, "DIST_DIR", dist), patch.object(stage, "release_version", return_value="2.0.0-rc.2"):
+                self.assertEqual(stage.stage(2087, 13), "2.0.0-rc.2.b2087.13")
+                renamed = dist / "operit2-app-android-arm64-v8a-2.0.0-rc.2.b2087.13.apk"
+                self.assertTrue(renamed.exists())
+                self.assertFalse(apk.exists())
+                self.assertEqual((dist / "SHA256SUMS").read_text(encoding="utf-8"), f"{digest}  {renamed.name}\n")
+                self.assertEqual(json.loads((dist / "nova-provenance.json").read_text(encoding="utf-8"))["apk"], renamed.name)
+                # Idempotent re-run keeps metadata consistent.
+                self.assertEqual(stage.stage(2087, 13), "2.0.0-rc.2.b2087.13")
+            (dist / "nova-provenance.json").write_text(json.dumps({"apk": "wrong.apk"}), encoding="utf-8")
+            with patch.object(stage, "DIST_DIR", dist), patch.object(stage, "release_version", return_value="2.0.0-rc.2"):
+                with self.assertRaisesRegex(ValueError, "provenance"):
+                    stage.stage(2087, 14)
 
 
 if __name__ == "__main__":

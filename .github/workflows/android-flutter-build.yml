@@ -87,8 +87,21 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # Fail fast on update-check regressions before the long APK build publishes.
+  core-update-regressions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Verify release tag parsing and scan resilience
+        run: cargo test --locked --manifest-path core/Cargo.toml -p operit-util --lib GithubReleaseUtil
+
   build-android:
-    needs: build-android-runtime
+    needs: [build-android-runtime, core-update-regressions]
     runs-on: windows-2025
     timeout-minutes: 180
     env:
@@ -275,6 +288,11 @@ jobs:
         shell: pwsh
         run: python tools/build_scripts/verify_nova_release.py --build-number ${{ steps.nova_version.outputs.build_number }}
 
+      - name: Stage release assets under the full per-run tag version
+        id: nova_assets
+        shell: pwsh
+        run: python tools/build_scripts/stage_nova_release_assets.py --build-number ${{ steps.nova_version.outputs.build_number }} --run-number ${{ github.run_number }}
+
       - name: Run focused Flutter regressions
         working-directory: apps/flutter/app
         shell: pwsh
@@ -296,10 +314,12 @@ jobs:
         with:
           # Per-run tag: never overwrite a same-named release, so the
           # timestamp and tag always match the APK actually shipped.
-          tag_name: v${{ steps.nova_version.outputs.release_version }}-b${{ steps.nova_version.outputs.build_number }}.${{ github.run_number }}
+          tag_name: v${{ steps.nova_assets.outputs.tag_version }}
           name: Operit Nova ${{ steps.nova_version.outputs.release_version }} b${{ steps.nova_version.outputs.build_number }}.${{ github.run_number }} (${{ github.sha }})
           target_commitish: ${{ github.sha }}
-          prerelease: ${{ contains(steps.nova_version.outputs.release_version, '-') }}
+          # Per-run tags always carry prerelease identifiers (rc….b… or -b…);
+          # the updater's channel marker requires the GitHub flag to match.
+          prerelease: true
           make_latest: 'false'
           draft: false
           fail_on_unmatched_files: true
