@@ -24,7 +24,7 @@ const SHERPA_ONNX_WEB_ASR_ID: &str = "sherpa-onnx-web-paraformer-small-zh-en";
 const SHERPA_ONNX_WEB_ASR_VERSION: &str = "1.13.2";
 const SHERPA_ONNX_WEB_TTS_ID: &str = "sherpa-onnx-web-vits-piper-en-us-libritts-r-medium";
 const SHERPA_ONNX_WEB_TTS_VERSION: &str = "1.13.2";
-const SHERPA_ONNX_WEB_ASSET_BASE_URL: &str = "https://models.operit.app/sherpa-onnx/v1.13.2";
+const SHERPA_ONNX_WEB_ASSET_BASE_URL: &str = "https://avaethan.github.io/operit-model-assets/sherpa-onnx/v1.13.2";
 
 pub struct LocalModelCatalog;
 

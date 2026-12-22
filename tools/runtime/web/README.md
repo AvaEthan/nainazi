@@ -31,7 +31,7 @@ R2 location consumed by the Web host:
 
 This requires `CLOUDFLARE_API_TOKEN` with write access to
 `operit-model-assets`. The browser reads the versioned release through
-`https://models.operit.app`; immutable response caching prevents another image
+`https://avaethan.github.io/operit-model-assets` (GitHub Pages mirror); immutable response caching prevents another image
 transfer while the published runtime URL is unchanged.
 
 From Fedora WSL, use the token stored by `assistance_web` without exposing it

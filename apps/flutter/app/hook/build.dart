@@ -8,7 +8,7 @@ import 'verified_asset_download.dart';
 
 const String _v86PackageVersion = '0.5.424';
 const String _v86RuntimeAssetBaseUrl =
-    'https://models.operit.app/v86-runtime/i686-buildroot-node20-python312-20260720/';
+    'https://avaethan.github.io/operit-model-assets/v86-runtime/i686-buildroot-node20-python312-20260720/';
 
 const List<_V86GuestAsset> _v86GuestAssets = <_V86GuestAsset>[
   _V86GuestAsset(

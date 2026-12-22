@@ -3127,7 +3127,7 @@ self.onmessage = (event) => {
   function v86RuntimeAssetUrl(name: string): string {
     return new URL(
       name,
-      "https://models.operit.app/v86-runtime/i686-buildroot-node20-python312-20260720/",
+      "https://avaethan.github.io/operit-model-assets/v86-runtime/i686-buildroot-node20-python312-20260720/",
     ).href;
   }
 

@@ -8,7 +8,7 @@ const LLAMA_CPP_ENGINE_ID: &str = "llama-cpp";
 const LLAMA_CPP_ENGINE_VERSION: &str = "v1.0.0";
 const SHERPA_ONNX_ENGINE_ID: &str = "sherpa-onnx";
 const SHERPA_ONNX_ENGINE_VERSION: &str = "1.13.2";
-const SHERPA_ONNX_WEB_ASSET_BASE_URL: &str = "https://models.operit.app/sherpa-onnx/v1.13.2";
+const SHERPA_ONNX_WEB_ASSET_BASE_URL: &str = "https://avaethan.github.io/operit-model-assets/sherpa-onnx/v1.13.2";
 
 pub struct LocalEngineCatalog;
 
