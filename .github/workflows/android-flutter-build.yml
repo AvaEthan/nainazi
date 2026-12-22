@@ -248,8 +248,10 @@ jobs:
       - name: Publish Nova prerelease
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ steps.nova_version.outputs.release_version }}
-          name: Operit Nova ${{ steps.nova_version.outputs.release_version }} (${{ github.sha }})
+          # Per-run tag: never overwrite a same-named release, so the
+          # timestamp and tag always match the APK actually shipped.
+          tag_name: v${{ steps.nova_version.outputs.release_version }}-b${{ steps.nova_version.outputs.build_number }}.${{ github.run_number }}
+          name: Operit Nova ${{ steps.nova_version.outputs.release_version }} b${{ steps.nova_version.outputs.build_number }}.${{ github.run_number }} (${{ github.sha }})
           target_commitish: ${{ github.sha }}
           prerelease: ${{ contains(steps.nova_version.outputs.release_version, '-') }}
           make_latest: 'false'
