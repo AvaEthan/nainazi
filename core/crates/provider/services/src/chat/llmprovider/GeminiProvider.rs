@@ -790,7 +790,7 @@ impl AIService for GeminiProvider {
         let output = SharedAiResponseStream::new();
         let producer = output.clone();
         let mut provider = self.clone();
-        defaultHostRuntimeTaskSchedulerHost().scheduleHostRuntimeAsyncTask(
+        defaultHostRuntimeTaskSchedulerHost().scheduleHostRuntimeBlockingAsyncTask(
             "gemini-response",
             Box::new(move || Box::pin(async move {
                 let result = if request.stream {

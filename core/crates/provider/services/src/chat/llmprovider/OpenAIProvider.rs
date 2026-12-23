@@ -2176,7 +2176,7 @@ impl OpenAIProvider {
             let request_body_bytes = serde_json::to_vec(&request_body)
                 .map_err(|error| AiServiceError::RequestFailed(error.to_string()))?;
             defaultHostRuntimeTaskSchedulerHost()
-                .scheduleHostRuntimeAsyncTask(
+                .scheduleHostRuntimeBlockingAsyncTask(
                     "openai-response-stream",
                     Box::new(move || Box::pin(async move {
                         let request_savepoint_id = format!("attempt_{}", Uuid::new_v4().simple());

@@ -1508,7 +1508,7 @@ impl EnhancedAIService {
         let state = self.input_processing_state.clone();
         let tag = tag.to_string();
         let prefix = messagePrefix.to_string();
-        let _ = defaultHostRuntimeTaskSchedulerHost().scheduleHostRuntimeAsyncTask(
+        let _ = defaultHostRuntimeTaskSchedulerHost().scheduleHostRuntimeBlockingAsyncTask(
             "chat-wait-status-ticker",
             Box::new(move || Box::pin(async move {
                 let mut seconds = 0u64;
@@ -1772,7 +1772,7 @@ impl EnhancedAIService {
         let mut service = self.clone();
         let producerStream = responseStream.clone();
         defaultHostRuntimeTaskSchedulerHost()
-            .scheduleHostRuntimeAsyncTask(
+            .scheduleHostRuntimeBlockingAsyncTask(
                 "enhanced-ai-response",
                 Box::new(move || {
                     Box::pin(async move {
