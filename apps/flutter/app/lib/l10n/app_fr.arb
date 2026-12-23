@@ -145,6 +145,8 @@
   "processingMessage": "Traitement du message...",
   "connectingAiService": "Connexion au service IA...",
   "receivingAiResponse": "Réception de la réponse de l'IA...",
+  "aiThinkingStatus": "Le modèle réfléchit...",
+  "chatStatusElapsed": "{status} ({seconds}s)",
   "receivingToolResultAiResponse": "Réception de la réponse de l'IA après l'exécution de l'outil...",
   "summarizingMemories": "Synthèse des souvenirs...",
   "summaryGenerating": "Génération du résumé...",

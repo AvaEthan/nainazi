@@ -129,6 +129,8 @@
   "processingMessage": "正在处理消息...",
   "connectingAiService": "正在连接 AI 服务...",
   "receivingAiResponse": "正在接收 AI 响应...",
+  "aiThinkingStatus": "模型思考中...",
+  "chatStatusElapsed": "{status}（已 {seconds} 秒）",
   "receivingToolResultAiResponse": "正在接收工具执行后的 AI 响应...",
   "summarizingMemories": "正在总结记忆...",
   "summaryGenerating": "正在生成总结...",

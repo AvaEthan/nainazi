@@ -150,6 +150,18 @@
   "processingMessage": "Processing message...",
   "connectingAiService": "Connecting to AI service...",
   "receivingAiResponse": "Receiving AI response...",
+  "aiThinkingStatus": "Model is thinking...",
+  "chatStatusElapsed": "{status} ({seconds}s)",
+  "@chatStatusElapsed": {
+    "placeholders": {
+      "status": {
+        "type": "String"
+      },
+      "seconds": {
+        "type": "int"
+      }
+    }
+  },
   "receivingToolResultAiResponse": "Receiving AI response after tool execution...",
   "summarizingMemories": "Summarizing memories...",
   "summaryGenerating": "Generating summary...",

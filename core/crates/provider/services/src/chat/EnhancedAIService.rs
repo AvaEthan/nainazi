@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -85,6 +85,8 @@ pub struct EnhancedAIService {
     pub conversation_service: ConversationService,
     pub tool_handler: AIToolHandler,
     pub input_processing_state: MutableStateFlow<InputProcessingState>,
+    /// Invalidates wait-status tickers when a new wait phase or turn begins.
+    status_ticker_generation: Arc<AtomicU64>,
     pub request_window_estimate_flow: MutableStateFlow<Option<(i64, Option<ContextWindowBreakdown>)>>,
     pub provider_runtime_context: ProviderRuntimeContext,
     pub shared_state: Arc<Mutex<EnhancedAISharedState>>,
@@ -777,6 +779,7 @@ impl EnhancedAIService {
             conversation_service,
             tool_handler,
             input_processing_state: mutableStateFlow(InputProcessingState::Idle),
+            status_ticker_generation: Arc::new(AtomicU64::new(0)),
             request_window_estimate_flow: mutableStateFlow(None),
             provider_runtime_context,
             shared_state: Arc::new(Mutex::new(EnhancedAISharedState::default())),
@@ -1490,7 +1493,56 @@ impl EnhancedAIService {
     }
 
     pub fn setInputProcessingState(&mut self, newState: InputProcessingState) {
+        // Any phase change retires the running wait ticker; a new wait phase
+        // immediately arms its own ticker after this call.
+        self.status_ticker_generation.fetch_add(1, Ordering::AcqRel);
         self.input_processing_state.set_value(newState);
+    }
+
+    /// Publishes an elapsed-seconds wait status once per second until the phase
+    /// changes, so a silent stream is visibly waiting instead of looking frozen.
+    /// Uses only existing Connecting/Receiving tags; no wire-model change.
+    fn startWaitStatusTicker(&self, tag: &str, messagePrefix: &str) {
+        let generation = self.status_ticker_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let guard = self.status_ticker_generation.clone();
+        let state = self.input_processing_state.clone();
+        let tag = tag.to_string();
+        let prefix = messagePrefix.to_string();
+        let _ = defaultHostRuntimeTaskSchedulerHost().scheduleHostRuntimeAsyncTask(
+            "chat-wait-status-ticker",
+            Box::new(move || Box::pin(async move {
+                let mut seconds = 0u64;
+                loop {
+                    if guard.load(Ordering::Acquire) != generation { return; }
+                    if defaultHostRuntimeTaskSchedulerHost()
+                        .waitForHostRuntimeDelay(1000)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if guard.load(Ordering::Acquire) != generation { return; }
+                    seconds += 1;
+                    let message = format!("{prefix}:{seconds}");
+                    let next = if tag == "Connecting" {
+                        InputProcessingState::Connecting { message }
+                    } else {
+                        InputProcessingState::Receiving { message }
+                    };
+                    // Never overwrite a newer phase published after the guard check.
+                    let current = state.value();
+                    let samePhase = match (&current, &next) {
+                        (InputProcessingState::Connecting { message: m }, InputProcessingState::Connecting { .. })
+                        | (InputProcessingState::Receiving { message: m }, InputProcessingState::Receiving { .. }) => {
+                            m == &prefix || m.starts_with(&format!("{prefix}:"))
+                        }
+                        _ => false,
+                    };
+                    if !samePhase { return; }
+                    state.set_value(next);
+                }
+            })),
+        );
     }
 
     pub fn inputProcessingState(&self) -> MutableStateFlow<InputProcessingState> {
@@ -1846,6 +1898,7 @@ impl EnhancedAIService {
             self.setInputProcessingState(InputProcessingState::Connecting {
                 message: "enhanced_connecting_service".to_string(),
             });
+            self.startWaitStatusTicker("Connecting", "enhanced_connecting_service");
         }
 
         let availableTools = self
@@ -2027,8 +2080,14 @@ impl EnhancedAIService {
                 }
                 if isFirstChunk && event.has_model_output() {
                     if !options.isSubTask {
+                        let thinkingOnly = matches!(
+                            &event,
+                            AiResponseEvent::Text { kind: MessagePartKind::Thinking, .. }
+                                | AiResponseEvent::TextDelta { kind: MessagePartKind::Thinking, .. }
+                        );
+                        let key = if thinkingOnly { "enhanced_model_thinking" } else { "enhanced_receiving_response" };
                         self.setInputProcessingState(InputProcessingState::Receiving {
-                            message: "enhanced_receiving_response".into(),
+                            message: key.into(),
                         });
                     }
                     isFirstChunk = false;
@@ -2460,6 +2519,7 @@ impl EnhancedAIService {
             self.setInputProcessingState(InputProcessingState::Receiving {
                 message: "enhanced_receiving_tool_result".to_string(),
             });
+            self.startWaitStatusTicker("Receiving", "enhanced_receiving_tool_result");
         }
 
         if !self.isExecutionContextActive(context) {
@@ -2791,6 +2851,7 @@ impl EnhancedAIService {
         self.multi_service_manager.cancelAllStreaming().await;
         turnUsage
             .finishCurrentRequest(self.provider_runtime_context.support()).await;
+        self.status_ticker_generation.fetch_add(1, Ordering::AcqRel);
         self.input_processing_state
             .set_value(InputProcessingState::Idle);
         AppLogger::v_with_level(TAG, "Conversation canceled", operit_util::AppLogger::VERBOSE_LEVEL_2);

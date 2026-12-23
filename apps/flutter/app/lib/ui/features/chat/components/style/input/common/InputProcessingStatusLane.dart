@@ -26,9 +26,10 @@ bool inputProcessingStatusExcluded(core_proxy.InputProcessingState state) =>
       'ExecutingTool' ||
       'ProcessingToolResult' ||
       'ToolProgress' ||
-      'Receiving' ||
-      'Processing' ||
-      'Connecting' => true,
+      'Processing' => true,
+      // Waiting for and receiving model output stay visible: the user must
+      // be able to tell a silent stream apart from a frozen UI.
+      'Receiving' || 'Connecting' => false,
       _ => switch (state.message) {
         'enhanced_receiving_tool_result' ||
         'enhanced_receiving_response' ||
@@ -140,12 +141,22 @@ String _toolProgressStatusText(
 
 /// Maps internal processing message keys to localized text.
 String _inputProcessingMessageText(AppLocalizations l10n, String key) {
+  // "key:seconds" carries the elapsed wait published by the core ticker.
+  final colon = key.lastIndexOf(':');
+  if (colon > 0) {
+    final seconds = int.tryParse(key.substring(colon + 1));
+    if (seconds != null) {
+      final base = _inputProcessingMessageText(l10n, key.substring(0, colon));
+      return l10n.chatStatusElapsed(base, seconds);
+    }
+  }
   return switch (key) {
     '' => '',
     'enhanced_processing_input' => l10n.processingInput,
     'enhanced_processing_message' => l10n.processingMessage,
     'enhanced_connecting_service' => l10n.connectingAiService,
     'enhanced_receiving_response' => l10n.receivingAiResponse,
+    'enhanced_model_thinking' => l10n.aiThinkingStatus,
     'enhanced_receiving_tool_result' => l10n.receivingToolResultAiResponse,
     'message_processing' => l10n.processingMessage,
     'message_summarizing' => l10n.summarizingMemories,

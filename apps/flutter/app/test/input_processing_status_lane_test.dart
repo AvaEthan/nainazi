@@ -29,6 +29,36 @@ void main() {
     );
   });
 
+  test('wait phases stay visible and show elapsed seconds', () {
+    final l10n = AppLocalizationsZh();
+    const connecting = core_proxy.InputProcessingState.connecting(
+      message: 'enhanced_connecting_service',
+    );
+    const receiving = core_proxy.InputProcessingState.receiving(
+      message: 'enhanced_receiving_response',
+    );
+    expect(inputProcessingStatusExcluded(connecting), isFalse);
+    expect(inputProcessingStatusExcluded(receiving), isFalse);
+    expect(
+      inputProcessingStatusText(
+        l10n,
+        const core_proxy.InputProcessingState.connecting(
+          message: 'enhanced_connecting_service:23',
+        ),
+      ),
+      '正在连接 AI 服务...（已 23 秒）',
+    );
+    expect(
+      inputProcessingStatusText(
+        l10n,
+        const core_proxy.InputProcessingState.receiving(
+          message: 'enhanced_model_thinking',
+        ),
+      ),
+      '模型思考中...',
+    );
+  });
+
   test('summary stages expose localized labels and increasing estimates', () {
     final l10n = AppLocalizationsZh();
     expect(
