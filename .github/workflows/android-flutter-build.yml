@@ -8,10 +8,6 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: nova-prerelease-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   build-android-runtime:
     runs-on: ubuntu-24.04
