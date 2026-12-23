@@ -225,7 +225,8 @@ void main() {
     );
     await controller.check();
     network.add(AppUpdateNetwork.unmetered);
-    await Future<void>.delayed(Duration.zero);
+    // FakeAsync never fires real timers; pump drains the download microtasks.
+    await tester.pump();
     expect(controller.phase, AppUpdatePhase.ready);
     await tester.pumpWidget(_app(controller));
     await tester.pumpAndSettle();

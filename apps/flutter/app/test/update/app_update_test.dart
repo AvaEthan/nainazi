@@ -407,13 +407,18 @@ void main() {
     },
   );
   test(
-    'large prefetch stops on cellular and resumes on unmetered networking',
+    'metered prefetch stops when the switch is off and resumes on unmetered networking',
     () async {
       final network = StreamController<AppUpdateNetwork>.broadcast();
       final backend = Backend()
         ..network = network.stream
         ..downloadPending = Completer<String>();
-      final controller = AppUpdateController(backend: backend);
+      final controller = AppUpdateController(
+        backend: backend,
+        loadSettings: () async =>
+            <String, Object?>{'metered_download_v1': false},
+        saveSettings: (values) async {},
+      );
       await controller.check();
       network.add(AppUpdateNetwork.unmetered);
       await Future<void>.delayed(Duration.zero);
@@ -430,7 +435,7 @@ void main() {
       await network.close();
     },
   );
-  test('planning finishes on cellular and applies the selected size', () async {
+  test('planning finishes on cellular and downloads regardless of size', () async {
     for (final size in [29999999, 30000000]) {
       final network = StreamController<AppUpdateNetwork>.broadcast();
       final backend = Backend()
@@ -445,7 +450,7 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       backend.planning!.complete();
       await Future<void>.delayed(Duration.zero);
-      expect(backend.downloads, size < 30000000 ? 1 : 0);
+      expect(backend.downloads, 1);
       expect(backend.plans, 1);
       controller.dispose();
       await network.close();
