@@ -95,6 +95,8 @@ jobs:
           workspaces: core
       - name: Verify release tag parsing and scan resilience
         run: cargo test --locked --manifest-path core/Cargo.toml -p operit-util --test github_release_update
+      - name: Verify operit-util unit suites
+        run: cargo test --locked --manifest-path core/Cargo.toml -p operit-util --lib
 
   build-android:
     needs: [build-android-runtime, core-update-regressions]

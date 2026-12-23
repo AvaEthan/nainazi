@@ -14,6 +14,21 @@ fn global_log_guard() -> std::sync::MutexGuard<'static, ()> {
         .expect("AppLogger test mutex poisoned")
 }
 
+/// Wraps the in-memory host in the production VFS boundary AppLogger binds to.
+/// The runtime root maps /operitapp/data/* onto the fixture's /runtime/* keys.
+fn visual_files(host: &Arc<TestFileSystemHost>) -> Arc<VisualFileSystem> {
+    Arc::new(VisualFileSystem::builtinOnly(
+        host.clone(),
+        std::path::PathBuf::from("/runtime"),
+        std::path::PathBuf::from("/workspaces"),
+    ))
+}
+
+/// Maps a physical fixture key to the VFS address production APIs accept.
+fn vfs(path: &str) -> String {
+    path.replacen("/runtime", "/operitapp/data", 1)
+}
+
 /// Gates appends so a test can park one writer inside the host file write.
 struct WriteGate {
     state: Mutex<(bool, bool)>, // (entered, proceed)
@@ -368,8 +383,8 @@ impl FileSystemHost for TestFileSystemHost {
 #[test]
 fn first_launch_creates_log_directory_before_file() {
     let host = Arc::new(TestFileSystemHost::default());
-    let files: Arc<dyn FileSystemHost> = host.clone();
-    ensure_log_file(&files, "/runtime/logs/operit.log").unwrap();
+    let files = visual_files(&host);
+    ensure_log_file(&files, &vfs("/runtime/logs/operit.log")).unwrap();
     let storage = host.storage.lock().unwrap();
     assert!(storage.directories.contains("/runtime/logs"));
     assert_eq!(storage.files.get("/runtime/logs/operit.log").unwrap(), "");
@@ -383,8 +398,8 @@ fn existing_log_contents_are_preserved() {
         "/runtime/logs/operit.log".into(),
         "previous session logs".into(),
     );
-    let files: Arc<dyn FileSystemHost> = host.clone();
-    ensure_log_file(&files, "/runtime/logs/operit.log").unwrap();
+    let files = visual_files(&host);
+    ensure_log_file(&files, &vfs("/runtime/logs/operit.log")).unwrap();
     assert_eq!(
         host.storage.lock().unwrap().files["/runtime/logs/operit.log"],
         "previous session logs"
@@ -400,11 +415,11 @@ fn directory_at_log_path_is_reported() {
         .unwrap()
         .directories
         .insert("/runtime/logs/operit.log".into());
-    let files: Arc<dyn FileSystemHost> = host;
-    let error = ensure_log_file(&files, "/runtime/logs/operit.log").unwrap_err();
+    let files = visual_files(&host);
+    let error = ensure_log_file(&files, &vfs("/runtime/logs/operit.log")).unwrap_err();
     assert_eq!(
         error,
-        "Log file path is a directory: '/runtime/logs/operit.log'"
+        "Log file path is a directory: '/operitapp/data/logs/operit.log'"
     );
 }
 
@@ -417,27 +432,27 @@ fn host_failures_include_operation_path_and_cause() {
                 fail_inspect: true,
                 ..Default::default()
             },
-            "Cannot inspect log file '/runtime/logs/operit.log': Permission denied inspecting file",
+            "Cannot inspect log file '/operitapp/data/logs/operit.log': Permission denied inspecting file",
         ),
         (
             TestFileSystemHost {
                 fail_directory: true,
                 ..Default::default()
             },
-            "Cannot create log directory '/runtime/logs': Permission denied creating directory",
+            "Cannot create log directory '/operitapp/data/logs': Permission denied creating directory",
         ),
         (
             TestFileSystemHost {
                 fail_write: Some("/runtime/logs/operit.log".into()),
                 ..Default::default()
             },
-            "Cannot create log file '/runtime/logs/operit.log': Permission denied writing file",
+            "Cannot create log file '/operitapp/data/logs/operit.log': Permission denied writing file",
         ),
     ];
     for (host, expected) in cases {
-        let files: Arc<dyn FileSystemHost> = Arc::new(host);
+        let files = visual_files(&Arc::new(host));
         assert_eq!(
-            ensure_log_file(&files, "/runtime/logs/operit.log").unwrap_err(),
+            ensure_log_file(&files, &vfs("/runtime/logs/operit.log")).unwrap_err(),
             expected
         );
     }
@@ -450,7 +465,7 @@ fn failed_configuration_keeps_memory_logs_and_can_recover() {
     const LOG: &str = "/runtime/logs/operit.log";
     const PACKAGE_LOG: &str = "/runtime/logs/toolpkg.log";
     let first = Arc::new(TestFileSystemHost::default());
-    AppLogger::configure_log_files(first.clone(), LOG.into(), PACKAGE_LOG.into()).unwrap();
+    AppLogger::configure_log_files(visual_files(&first), vfs(LOG), vfs(PACKAGE_LOG)).unwrap();
     AppLogger::i("BootstrapTest", "before failure");
     let previous_log = first.storage.lock().unwrap().files[LOG].clone();
 
@@ -460,8 +475,8 @@ fn failed_configuration_keeps_memory_logs_and_can_recover() {
         ..Default::default()
     });
     let error =
-        AppLogger::configure_log_files(failing, LOG.into(), PACKAGE_LOG.into()).unwrap_err();
-    assert!(error.contains(PACKAGE_LOG));
+        AppLogger::configure_log_files(visual_files(&failing), vfs(LOG), vfs(PACKAGE_LOG)).unwrap_err();
+    assert!(error.contains(&vfs(PACKAGE_LOG)));
     assert!(!AppLogger::enable_file_logging());
     assert!(AppLogger::get_log_file().is_none());
     assert!(AppLogger::get_package_log_file().is_none());
@@ -472,7 +487,7 @@ fn failed_configuration_keeps_memory_logs_and_can_recover() {
     assert_eq!(first.storage.lock().unwrap().files[LOG], previous_log);
 
     let recovered = Arc::new(TestFileSystemHost::default());
-    AppLogger::configure_log_files(recovered.clone(), LOG.into(), PACKAGE_LOG.into()).unwrap();
+    AppLogger::configure_log_files(visual_files(&recovered), vfs(LOG), vfs(PACKAGE_LOG)).unwrap();
     assert!(AppLogger::enable_file_logging());
     AppLogger::i("ToolPkg", "file logging recovered");
     let storage = recovered.storage.lock().unwrap();
@@ -485,27 +500,27 @@ fn failed_configuration_keeps_memory_logs_and_can_recover() {
 fn file_write_batches_preserve_records_and_flush_once_per_host() {
     let first = Arc::new(TestFileSystemHost::default());
     let second = Arc::new(TestFileSystemHost::default());
-    let first_host: Arc<dyn FileSystemHost> = first.clone();
-    let second_host: Arc<dyn FileSystemHost> = second.clone();
+    let first_host = visual_files(&first);
+    let second_host = visual_files(&second);
     let path = "/runtime/logs/operit.log";
-    ensure_log_file(&first_host, path).unwrap();
-    ensure_log_file(&second_host, path).unwrap();
+    ensure_log_file(&first_host, &vfs(path)).unwrap();
+    ensure_log_file(&second_host, &vfs(path)).unwrap();
     {
         let _outer = AppLogger::batch_file_writes();
         append_line(
-            &LogFile::new(first_host.clone(), path),
+            &LogFile::new(first_host.clone(), &vfs(path)),
             "12:00:00.001 first\n",
         )
         .unwrap();
         {
             let _inner = AppLogger::batch_file_writes();
             append_line(
-                &LogFile::new(first_host.clone(), path),
+                &LogFile::new(first_host.clone(), &vfs(path)),
                 "12:00:00.002 second\n",
             )
             .unwrap();
             append_line(
-                &LogFile::new(second_host.clone(), path),
+                &LogFile::new(second_host.clone(), &vfs(path)),
                 "12:00:00.003 other-host\n",
             )
             .unwrap();
@@ -533,7 +548,7 @@ fn file_write_batches_preserve_records_and_flush_once_per_host() {
         1
     );
     append_line(
-        &LogFile::new(first_host.clone(), path),
+        &LogFile::new(first_host.clone(), &vfs(path)),
         "12:00:00.004 outside\n",
     )
     .unwrap();
@@ -549,12 +564,12 @@ fn file_write_batches_preserve_records_and_flush_once_per_host() {
 #[test]
 fn file_write_batches_flush_when_execution_unwinds() {
     let host = Arc::new(TestFileSystemHost::default());
-    let files: Arc<dyn FileSystemHost> = host.clone();
+    let files = visual_files(&host);
     let path = "/runtime/logs/operit.log";
-    ensure_log_file(&files, path).unwrap();
+    ensure_log_file(&files, &vfs(path)).unwrap();
     let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _batch = AppLogger::batch_file_writes();
-        append_line(&LogFile::new(files.clone(), path), "execution failed\n").unwrap();
+        append_line(&LogFile::new(files.clone(), &vfs(path)), "execution failed\n").unwrap();
         panic!("fixture execution failure");
     }));
     assert!(failure.is_err());
@@ -574,13 +589,13 @@ fn future_file_write_batches_flush_before_pending() {
     use std::future::{poll_fn, Future};
     use std::task::{Context, Poll, Waker};
     let host = Arc::new(TestFileSystemHost::default());
-    let files: Arc<dyn FileSystemHost> = host.clone();
+    let files = visual_files(&host);
     let path = "/runtime/logs/operit.log";
-    ensure_log_file(&files, path).unwrap();
+    ensure_log_file(&files, &vfs(path)).unwrap();
     let mut polls = 0;
     let mut future = Box::pin(AppLogger::batch_future_file_writes(poll_fn(|_| {
-        append_line(&LogFile::new(files.clone(), path), "first record\n").unwrap();
-        append_line(&LogFile::new(files.clone(), path), "second record\n").unwrap();
+        append_line(&LogFile::new(files.clone(), &vfs(path)), "first record\n").unwrap();
+        append_line(&LogFile::new(files.clone(), &vfs(path)), "second record\n").unwrap();
         polls += 1;
         if polls == 1 {
             Poll::Pending
@@ -599,7 +614,7 @@ fn future_file_write_batches_flush_before_pending() {
         host.storage.lock().unwrap().files[path],
         "first record\nsecond record\n"
     );
-    append_line(&LogFile::new(files.clone(), path), "unrelated task\n").unwrap();
+    append_line(&LogFile::new(files.clone(), &vfs(path)), "unrelated task\n").unwrap();
     assert_eq!(
         host.append_count.load(std::sync::atomic::Ordering::Relaxed),
         2
@@ -623,14 +638,14 @@ fn oversize_log_body(records: usize, line_bytes: usize) -> String {
 #[test]
 fn oversize_log_file_evicts_oldest_records() {
     let host = Arc::new(TestFileSystemHost::default());
-    let files: Arc<dyn FileSystemHost> = host.clone();
+    let files = visual_files(&host);
     let path = "/runtime/logs/operit.log";
-    ensure_log_file(&files, path).unwrap();
+    ensure_log_file(&files, &vfs(path)).unwrap();
     let body = oversize_log_body(640, 8 * 1024);
-    files.writeFile(path, &body, true).unwrap();
+    host.writeFile(path, &body, true).unwrap();
     assert!(host.storage.lock().unwrap().files[path].len() as i64 > LOG_FILE_MAX_BYTES);
 
-    evict_log_file_oldest(&files, path).unwrap();
+    evict_log_file_oldest(&files, &vfs(path)).unwrap();
     let trimmed = host.storage.lock().unwrap().files[path].clone();
     assert!(trimmed.contains("oldest records evicted"));
     assert!(
@@ -648,7 +663,7 @@ fn oversize_log_file_evicts_oldest_records() {
     assert!(trimmed.lines().next().unwrap().contains("AppLogger"));
 
     let second_pass = trimmed.clone();
-    evict_log_file_oldest(&files, path).unwrap();
+    evict_log_file_oldest(&files, &vfs(path)).unwrap();
     assert_eq!(
         host.storage.lock().unwrap().files[path],
         second_pass,
@@ -668,8 +683,8 @@ fn binding_trims_oversized_legacy_log_file() {
             .files
             .insert(path.into(), oversize_log_body(640, 8 * 1024));
     }
-    let files: Arc<dyn FileSystemHost> = host.clone();
-    ensure_log_file(&files, path).unwrap();
+    let files = visual_files(&host);
+    ensure_log_file(&files, &vfs(path)).unwrap();
     let trimmed = host.storage.lock().unwrap().files[path].clone();
     assert!(trimmed.len() as i64 <= LOG_FILE_MAX_BYTES);
     assert!(trimmed.contains("oldest records evicted"));
@@ -739,7 +754,7 @@ fn file_writes_run_while_the_state_lock_is_held() {
         write_gate: Some(gate.clone()),
         ..Default::default()
     });
-    AppLogger::configure_log_files(host, LOG.into(), PACKAGE_LOG.into()).unwrap();
+    AppLogger::configure_log_files(visual_files(&host), vfs(LOG), vfs(PACKAGE_LOG)).unwrap();
 
     let writer = std::thread::spawn(|| AppLogger::i("GateTest", "line written under lock"));
     if !gate.wait_entered(Duration::from_secs(5)) {
@@ -780,7 +795,7 @@ fn concurrent_appends_never_lose_lines_across_rotation() {
             storage.files.insert(LOG.into(), prefill.clone());
         }
 
-        let file = LogFile::new(host.clone(), LOG);
+        let file = LogFile::new(visual_files(&host), &vfs(LOG));
         let barrier = Arc::new(Barrier::new(THREADS));
         let writers: Vec<_> = (0..THREADS)
             .map(|thread| {
@@ -848,9 +863,9 @@ fn rotation_failure_is_propagated_and_writes_no_line() {
         storage.files.insert(LOG.into(), prefill.clone());
     }
 
-    let files: Arc<dyn FileSystemHost> = host.clone();
+    let files = visual_files(&host);
     let outcome =
-        append_line_with_rotation_cap(&LogFile::new(files.clone(), LOG), "dropped\n", CAP);
+        append_line_with_rotation_cap(&LogFile::new(files.clone(), &vfs(LOG)), "dropped\n", CAP);
     assert!(
         outcome.is_err(),
         "a failed rotation must surface as an explicit Err, not as a logged-and-continue"
@@ -882,9 +897,9 @@ fn append_failure_is_propagated_as_err() {
         .directories
         .insert("/runtime/logs".into());
 
-    let files: Arc<dyn FileSystemHost> = host.clone();
+    let files = visual_files(&host);
     let outcome =
-        append_line_with_rotation_cap(&LogFile::new(files.clone(), LOG), "never lands\n", CAP);
+        append_line_with_rotation_cap(&LogFile::new(files.clone(), &vfs(LOG)), "never lands\n", CAP);
     assert!(outcome.is_err(), "a failed append must be Err");
     assert!(
         !host.storage.lock().unwrap().files.contains_key(LOG),
@@ -914,7 +929,7 @@ fn write_entry_surfaces_file_failures_to_the_caller() {
         fail_move: Some(LOG.into()),
         ..Default::default()
     });
-    AppLogger::configure_log_files(host.clone(), LOG.into(), PACKAGE_LOG.into()).unwrap();
+    AppLogger::configure_log_files(visual_files(&host), vfs(LOG), vfs(PACKAGE_LOG)).unwrap();
     host.storage
         .lock()
         .unwrap()
@@ -938,8 +953,8 @@ fn write_entry_surfaces_file_failures_to_the_caller() {
 fn batch_flush_rotates_oversized_files_and_preserves_all_queued_records() {
     const LOG: &str = "/runtime/logs/operit.log";
     let host = Arc::new(TestFileSystemHost::default());
-    let files: Arc<dyn FileSystemHost> = host.clone();
-    ensure_log_file(&files, LOG).unwrap();
+    let files = visual_files(&host);
+    ensure_log_file(&files, &vfs(LOG)).unwrap();
     let original = "x".repeat(LOG_ROTATE_BYTES as usize + 64);
     host.storage
         .lock()
@@ -948,8 +963,8 @@ fn batch_flush_rotates_oversized_files_and_preserves_all_queued_records() {
         .insert(LOG.into(), original.clone());
     {
         let _batch = AppLogger::batch_file_writes();
-        append_line(&LogFile::new(files.clone(), LOG), "first queued record\n").unwrap();
-        append_line(&LogFile::new(files.clone(), LOG), "second queued record\n").unwrap();
+        append_line(&LogFile::new(files.clone(), &vfs(LOG)), "first queued record\n").unwrap();
+        append_line(&LogFile::new(files.clone(), &vfs(LOG)), "second queued record\n").unwrap();
         assert_eq!(host.storage.lock().unwrap().files[LOG], original);
     }
     let storage = host.storage.lock().unwrap();
@@ -975,15 +990,15 @@ fn diagnostic_reads_are_serialized_with_rotation() {
         move_gate: Some(gate.clone()),
         ..Default::default()
     });
-    AppLogger::configure_log_files(host.clone(), LOG.into(), PACKAGE_LOG.into()).unwrap();
+    AppLogger::configure_log_files(visual_files(&host), vfs(LOG), vfs(PACKAGE_LOG)).unwrap();
     host.storage
         .lock()
         .unwrap()
         .files
         .insert(LOG.into(), "x".repeat(128));
-    let files: Arc<dyn FileSystemHost> = host;
+    let files = visual_files(&host);
     let writer = std::thread::spawn(move || {
-        append_line_with_rotation_cap(&LogFile::new(files.clone(), LOG), "after rotation\n", 64)
+        append_line_with_rotation_cap(&LogFile::new(files.clone(), &vfs(LOG)), "after rotation\n", 64)
     });
     if !gate.wait_entered(Duration::from_secs(5)) {
         gate.release();
@@ -1008,15 +1023,15 @@ fn diagnostic_reads_are_serialized_with_rotation() {
 fn repeated_rotation_keeps_only_the_latest_archive_generation() {
     const LOG: &str = "/runtime/logs/operit.log";
     let host = Arc::new(TestFileSystemHost::default());
-    let files: Arc<dyn FileSystemHost> = host.clone();
-    ensure_log_file(&files, LOG).unwrap();
+    let files = visual_files(&host);
+    ensure_log_file(&files, &vfs(LOG)).unwrap();
     for content in ["first generation\n", "second generation\n"] {
         host.storage
             .lock()
             .unwrap()
             .files
             .insert(LOG.into(), content.into());
-        append_line_with_rotation_cap(&LogFile::new(files.clone(), LOG), "new current record\n", 4)
+        append_line_with_rotation_cap(&LogFile::new(files.clone(), &vfs(LOG)), "new current record\n", 4)
             .unwrap();
     }
     let storage = host.storage.lock().unwrap();
@@ -1038,9 +1053,9 @@ fn binding_reports_legacy_log_trim_write_failures() {
         .unwrap()
         .files
         .insert(LOG.into(), oversize_log_body(640, 8 * 1024));
-    let files: Arc<dyn FileSystemHost> = host;
+    let files = visual_files(&host);
     assert_eq!(
-        ensure_log_file(&files, LOG).unwrap_err(),
+        ensure_log_file(&files, &vfs(LOG)).unwrap_err(),
         "Permission denied writing file"
     );
 }
@@ -1050,12 +1065,12 @@ fn binding_reports_legacy_log_trim_write_failures() {
 fn repeated_appends_reuse_the_descriptor_without_per_record_metadata() {
     const LOG: &str = "/runtime/logs/operit.log";
     let host = Arc::new(TestFileSystemHost::default());
-    let files: Arc<dyn FileSystemHost> = host.clone();
-    ensure_log_file(&files, LOG).unwrap();
+    let files = visual_files(&host);
+    ensure_log_file(&files, &vfs(LOG)).unwrap();
     let inspections = host
         .inspect_count
         .load(std::sync::atomic::Ordering::Relaxed);
-    let file = LogFile::new(files, LOG);
+    let file = LogFile::new(files, &vfs(LOG));
     for index in 0..100 {
         let record = format!("record-{index}\n");
         append_line(&file, &record).unwrap();
@@ -1078,8 +1093,8 @@ fn repeated_appends_reuse_the_descriptor_without_per_record_metadata() {
 fn cached_length_triggers_rotation_and_reopens_the_current_file() {
     const LOG: &str = "/runtime/logs/operit.log";
     let host = Arc::new(TestFileSystemHost::default());
-    let file = LogFile::new(host.clone(), LOG);
-    ensure_log_file(&file.host, LOG).unwrap();
+    let file = LogFile::new(visual_files(&host), &vfs(LOG));
+    ensure_log_file(&file.host, &vfs(LOG)).unwrap();
     append_line_with_rotation_cap(&file, "123456789\n", 8).unwrap();
     append_line_with_rotation_cap(&file, "next\n", 8).unwrap();
     let storage = host.storage.lock().unwrap();
@@ -1096,8 +1111,8 @@ fn cached_length_triggers_rotation_and_reopens_the_current_file() {
 fn partial_append_failure_discards_the_handle_and_reports_the_error() {
     const LOG: &str = "/runtime/logs/operit.log";
     let host = Arc::new(TestFileSystemHost::default());
-    let file = LogFile::new(host.clone(), LOG);
-    ensure_log_file(&file.host, LOG).unwrap();
+    let file = LogFile::new(visual_files(&host), &vfs(LOG));
+    ensure_log_file(&file.host, &vfs(LOG)).unwrap();
     append_line_with_rotation_cap(&file, "abc", 3).unwrap();
     host.fail_append
         .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1116,7 +1131,7 @@ fn resetting_logs_reopens_both_descriptors_with_fresh_lengths() {
     const LOG: &str = "/runtime/logs/operit.log";
     const PACKAGE_LOG: &str = "/runtime/logs/toolpkg.log";
     let host = Arc::new(TestFileSystemHost::default());
-    AppLogger::configure_log_files(host.clone(), LOG.into(), PACKAGE_LOG.into()).unwrap();
+    AppLogger::configure_log_files(visual_files(&host), vfs(LOG), vfs(PACKAGE_LOG)).unwrap();
     assert_eq!(AppLogger::i("ToolPkg", "before reset"), 0);
     AppLogger::reset_log_file();
     assert_eq!(AppLogger::i("ToolPkg", "after reset"), 0);

@@ -2,6 +2,9 @@ use super::*;
 use crate::RuntimeStorageLayout::RUNTIME_APPLICATION_UPDATES_DIR_PATH;
 use crate::UpdateHttp::tests::{assertPending, head, ControlledHttpHost};
 use operit_host_api::*;
+// Explicit import shadows the two globs that both expose `HostManager`
+// (the host-api module via `operit_host_api::*`, the manager type via `super::*`).
+use operit_host_api::HostManager::HostManager;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
