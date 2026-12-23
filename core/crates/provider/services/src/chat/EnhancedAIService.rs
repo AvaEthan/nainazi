@@ -1432,6 +1432,10 @@ impl EnhancedAIService {
     }
 
     pub fn unregisterExecutionContext(&mut self, context: &MessageExecutionContext) {
+        // Retire any wait-status ticker owned by this execution. Successful
+        // completion never publishes a new phase, so without this bump a
+        // surviving ticker keeps republishing stale Receiving states forever.
+        self.status_ticker_generation.fetch_add(1, Ordering::AcqRel);
         self.shared_state()
             .active_execution_contexts
             .remove(&context.executionId);

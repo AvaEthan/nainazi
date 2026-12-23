@@ -1468,7 +1468,11 @@ impl MessageProcessingDelegate {
         state: InputProcessingState,
         currentRound: i32,
     ) {
-        if self.isCurrentChatTurn(&chatId, turnId) {
+        // Cleanup keeps the turn identity, so a residual provider write can still
+        // match the turn after the terminal state was published. Only an actively
+        // loading chat may accept provider phase updates; a finished chat must not
+        // be dragged back into Receiving by a late ticker tick.
+        if self.isCurrentChatTurn(&chatId, turnId) && self.isChatLoading(chatId.clone()) {
             self.applyChatInputProcessingState(Some(chatId), state, Some(currentRound));
         }
     }
@@ -3902,6 +3906,43 @@ mod tests {
         assert_eq!(statistics.activeChatIds.len(), 2);
         assert!(statistics.activeChatIds.contains(&"chat-a".to_string()));
         assert!(statistics.activeChatIds.contains(&"chat-b".to_string()));
+    }
+
+    /// A residual wait-status ticker must not overwrite the published terminal state.
+    #[test]
+    fn late_provider_state_cannot_overwrite_terminal_chat_state() {
+        let root = std::env::temp_dir().join(format!("operit-late-state-{}", uuid::Uuid::new_v4()));
+        let storage = Arc::new(operit_host_native_storage::NativeRuntimeStorageHost::new(
+            root.join("runtime"), root.join("workspaces"),
+        ));
+        let mut delegate = super::MessageProcessingDelegate::new(
+            super::FunctionalConfigManager::withStorage(storage.clone()),
+            super::ModelConfigManager::withStorage(storage.clone()),
+        );
+        let chatId = "chat-late".to_string();
+        let turnId = delegate.withRuntime(Some(chatId.clone()), |runtime| {
+            runtime.activeTurnId = 7;
+            runtime.activeTurnId
+        });
+        delegate.setChatExecutionStateForTest(chatId.clone(), ChatExecutionState {
+            taskTitle: None, currentRound: 3, isLoading: true,
+            inputProcessingState: InputProcessingState::Receiving {
+                message: "enhanced_receiving_tool_result:238".to_string(),
+            },
+        });
+        delegate.finishChatExecution(chatId.clone(), InputProcessingState::Completed);
+        // Cleanup keeps the turn identity current, so only the loading guard rejects this.
+        delegate.setInputProcessingStateForChatIfCurrent(
+            chatId.clone(), turnId,
+            InputProcessingState::Receiving {
+                message: "enhanced_receiving_tool_result:239".to_string(),
+            },
+            3,
+        );
+        let states = delegate.executionStateByChatIdFlow().value();
+        let state = &states[&chatId];
+        assert!(!state.isLoading);
+        assert!(matches!(state.inputProcessingState, InputProcessingState::Completed));
     }
 }
 
