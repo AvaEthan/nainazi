@@ -5,14 +5,12 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 import 'package:flutter/services.dart';
-
 import '../../../../core/bridge/ProxyCoreRuntimeBridge.dart';
 import '../../../../core/proxy/generated/CoreProxyClients.g.dart';
 import '../../../../core/proxy/generated/CoreProxyModels.g.dart' as core_proxy;
 import 'package:operit2/l10n/AppLocalization.dart';
 import 'package:operit2/ui/common/host_permission_copy.dart';
 import '../../../common/components/M3LoadingIndicator.dart';
-import '../../../common/components/OperitDialog.dart';
 import '../components/SettingsSatinControls.dart';
 
 class ToolSettingsPanel extends StatefulWidget {
@@ -137,7 +135,7 @@ class _ToolSettingsPanelState extends State<ToolSettingsPanel>
 
   Future<void> _editMcpStartupTimeout(_ToolSettingsData data) async {
     final l10n = context.l10n;
-    final seconds = await _NumberInputDialog.show(
+    final seconds = await SatinNumberInputDialog.show(
       context: context,
       title: l10n.settingsToolsMcpStartupTimeout,
       label: l10n.settingsToolsMcpStartupTimeoutSeconds,
@@ -155,7 +153,7 @@ class _ToolSettingsPanelState extends State<ToolSettingsPanel>
   /// Edits the total deadline shared by one ToolPkg pre-hook chain.
   Future<void> _editToolPkgPreHookTimeout(_ToolSettingsData data) async {
     final l10n = context.l10n;
-    final seconds = await _NumberInputDialog.show(
+    final seconds = await SatinNumberInputDialog.show(
       context: context,
       title: l10n.settingsToolsToolPkgPreHookTimeout,
       label: l10n.settingsToolsToolPkgPreHookTimeoutSeconds,
@@ -240,7 +238,7 @@ class _ToolSettingsPanelState extends State<ToolSettingsPanel>
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: <Widget>[
                       Expanded(
-                        child: _TimeoutSettingTile(
+                        child: SatinTimeoutSettingTile(
                           title: l10n.settingsToolsMcpStartupTimeout,
                           subtitle: l10n.settingsToolsMcpDescription(
                             data.mcpStartupTimeoutSeconds,
@@ -252,7 +250,7 @@ class _ToolSettingsPanelState extends State<ToolSettingsPanel>
                       ),
                       const SizedBox(width: 10),
                       Expanded(
-                        child: _TimeoutSettingTile(
+                        child: SatinTimeoutSettingTile(
                           title: l10n.settingsToolsToolPkgPreHookTimeout,
                           subtitle: l10n.settingsToolsToolPkgPreHookDescription(
                             data.toolPkgPreHookTimeoutSeconds,
@@ -265,7 +263,7 @@ class _ToolSettingsPanelState extends State<ToolSettingsPanel>
                     ],
                   )
                 else ...<Widget>[
-                  _TimeoutSettingTile(
+                  SatinTimeoutSettingTile(
                     title: l10n.settingsToolsMcpStartupTimeout,
                     subtitle: l10n.settingsToolsMcpDescription(
                       data.mcpStartupTimeoutSeconds,
@@ -275,7 +273,7 @@ class _ToolSettingsPanelState extends State<ToolSettingsPanel>
                     onTap: () => _editMcpStartupTimeout(data),
                   ),
                   const SizedBox(height: 8),
-                  _TimeoutSettingTile(
+                  SatinTimeoutSettingTile(
                     title: l10n.settingsToolsToolPkgPreHookTimeout,
                     subtitle: l10n.settingsToolsToolPkgPreHookDescription(
                       data.toolPkgPreHookTimeoutSeconds,
@@ -869,210 +867,6 @@ class _HostAuthorizationTile extends StatelessWidget {
   }
 }
 
-class _TimeoutSettingTile extends StatefulWidget {
-  const _TimeoutSettingTile({
-    required this.title,
-    required this.subtitle,
-    required this.seconds,
-    required this.editTooltip,
-    required this.onTap,
-  });
-
-  final String title;
-  final String subtitle;
-  final int seconds;
-  final String editTooltip;
-  final VoidCallback onTap;
-
-  @override
-  State<_TimeoutSettingTile> createState() => _TimeoutSettingTileState();
-}
-
-class _TimeoutSettingTileState extends State<_TimeoutSettingTile> {
-  bool _hovered = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
-    final satin = SettingsSatinPalette.of(theme);
-
-    return Tooltip(
-      message: widget.editTooltip,
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) {
-          if (!_hovered) setState(() => _hovered = true);
-        },
-        onExit: (_) {
-          if (_hovered) setState(() => _hovered = false);
-        },
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 160),
-          curve: Curves.easeOutCubic,
-          decoration: BoxDecoration(
-            color: _hovered
-                ? Color.alphaBlend(
-                    scheme.primary.withValues(alpha: isDark ? 0.06 : 0.04),
-                    satin.trackFill.withValues(alpha: isDark ? 0.68 : 0.84),
-                  )
-                : satin.trackFill.withValues(alpha: isDark ? 0.58 : 0.74),
-            borderRadius: BorderRadius.circular(11),
-            border: Border.all(
-              color: _hovered
-                  ? scheme.primary.withValues(alpha: isDark ? 0.36 : 0.28)
-                  : satin.trackBorder.withValues(alpha: 0.48),
-              width: 0.8,
-            ),
-          ),
-          child: Material(
-            color: Colors.transparent,
-            child: InkWell(
-              borderRadius: BorderRadius.circular(11),
-              onTap: widget.onTap,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(12, 10, 11, 10),
-                child: Row(
-                  children: <Widget>[
-                    Container(
-                      width: 32,
-                      height: 32,
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(9),
-                        color: scheme.primary.withValues(
-                          alpha: isDark ? 0.14 : 0.10,
-                        ),
-                      ),
-                      child: CustomPaint(
-                        painter: _TimerDialGlyphPainter(color: scheme.primary),
-                      ),
-                    ),
-                    const SizedBox(width: 11),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Text(
-                            widget.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: OperitFontWeight.medium,
-                              color: scheme.onSurface,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            widget.subtitle,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: scheme.onSurfaceVariant.withValues(
-                                alpha: 0.80,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    AnimatedContainer(
-                      duration: const Duration(milliseconds: 160),
-                      decoration: BoxDecoration(
-                        color: _hovered
-                            ? scheme.primary.withValues(
-                                alpha: isDark ? 0.16 : 0.11,
-                              )
-                            : scheme.surface.withValues(
-                                alpha: isDark ? 0.48 : 0.78,
-                              ),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(
-                          color: _hovered
-                              ? scheme.primary.withValues(
-                                  alpha: isDark ? 0.42 : 0.34,
-                                )
-                              : satin.trackBorder.withValues(alpha: 0.45),
-                          width: 0.75,
-                        ),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8.5,
-                          vertical: 4.5,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            Text(
-                              '${widget.seconds}s',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: OperitFontWeight.medium,
-                                fontFeatures: const <ui.FontFeature>[
-                                  ui.FontFeature.tabularFigures(),
-                                ],
-                                color: _hovered
-                                    ? scheme.primary
-                                    : scheme.onSurface,
-                              ),
-                            ),
-                            const SizedBox(width: 4),
-                            Icon(
-                              Icons.edit_outlined,
-                              size: 12,
-                              color: _hovered
-                                  ? scheme.primary
-                                  : scheme.onSurfaceVariant.withValues(
-                                      alpha: 0.72,
-                                    ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _TimerDialGlyphPainter extends CustomPainter {
-  const _TimerDialGlyphPainter({required this.color});
-
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final stroke = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.45
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round;
-
-    final center = Offset(size.width / 2, size.height * 0.53);
-    canvas.drawCircle(center, 7.2, stroke);
-    canvas.drawLine(
-      Offset(size.width * 0.43, size.height * 0.24),
-      Offset(size.width * 0.57, size.height * 0.24),
-      stroke,
-    );
-    canvas.drawLine(center, Offset(center.dx + 3.2, center.dy - 2.6), stroke);
-  }
-
-  @override
-  bool shouldRepaint(_TimerDialGlyphPainter oldDelegate) =>
-      oldDelegate.color != color;
-}
-
 class _HostRequirement {
   const _HostRequirement({
     required this.id,
@@ -1574,94 +1368,4 @@ _ModeSummary _modeFor(core_proxy.AiPermissionMode mode, AppLocalizations l10n) {
       description: l10n.settingsToolsFullAccessDescription,
     ),
   };
-}
-
-class _NumberInputDialog extends StatefulWidget {
-  const _NumberInputDialog({
-    required this.title,
-    required this.label,
-    required this.initialValue,
-  });
-
-  final String title;
-  final String label;
-  final int initialValue;
-
-  static Future<int?> show({
-    required BuildContext context,
-    required String title,
-    required String label,
-    required int initialValue,
-  }) {
-    return showDialog<int>(
-      context: context,
-      builder: (context) => _NumberInputDialog(
-        title: title,
-        label: label,
-        initialValue: initialValue,
-      ),
-    );
-  }
-
-  @override
-  State<_NumberInputDialog> createState() => _NumberInputDialogState();
-}
-
-class _NumberInputDialogState extends State<_NumberInputDialog> {
-  final _formKey = GlobalKey<FormState>();
-  late final TextEditingController _controller = TextEditingController(
-    text: widget.initialValue.toString(),
-  );
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final l10n = context.l10n;
-    return OperitDialogScaffold(
-      title: widget.title,
-      icon: const Icon(Icons.timer_outlined),
-      maxWidth: 400,
-      expandContent: false,
-      showCloseButton: true,
-      actions: <Widget>[
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: Text(l10n.cancel),
-        ),
-        FilledButton(
-          onPressed: () {
-            if (!_formKey.currentState!.validate()) {
-              return;
-            }
-            Navigator.of(context).pop(int.parse(_controller.text.trim()));
-          },
-          child: Text(l10n.save),
-        ),
-      ],
-      child: Form(
-        key: _formKey,
-        child: TextFormField(
-          controller: _controller,
-          autofocus: true,
-          keyboardType: TextInputType.number,
-          inputFormatters: <TextInputFormatter>[
-            FilteringTextInputFormatter.digitsOnly,
-          ],
-          decoration: InputDecoration(labelText: widget.label),
-          validator: (value) {
-            final text = value?.trim() ?? '';
-            if (text.isEmpty) {
-              return widget.label;
-            }
-            return null;
-          },
-        ),
-      ),
-    );
-  }
 }

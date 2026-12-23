@@ -184,6 +184,9 @@ pub fn retry_error_text(error: &AiServiceError) -> String {
     if matches!(error, AiServiceError::StreamStalled) {
         return "连接停滞（长时间无数据），可能已中断".to_string();
     }
+    if matches!(error, AiServiceError::ConnectionFailed(message) if message.contains("without model output")) {
+        return "响应停滞（长时间无新内容），可能已中断".to_string();
+    }
     let message = error.to_string();
     let lower = message.to_ascii_lowercase();
     if lower.contains("timeout") || lower.contains("timed out") {

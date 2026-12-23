@@ -1288,6 +1288,17 @@
   "settingsToolsAddForbidTool": "添加禁止工具",
   "settingsToolsSearchTools": "搜索工具",
   "settingsToolsNoToolsInGroup": "当前没有工具。",
+  "settingsModelResponseBehaviorSection": "响应行为",
+  "settingsModelStreamNoOutputTimeout": "响应停滞判定",
+  "settingsModelStreamNoOutputTimeoutSeconds": "时限（30–600 秒）",
+  "settingsModelStreamNoOutputTimeoutDescription": "首个内容输出后，连续 {seconds} 秒没有新内容视为停滞并自动重试。慢模型可调大。",
+  "@settingsModelStreamNoOutputTimeoutDescription": {
+    "placeholders": {
+      "seconds": {
+        "type": "int"
+      }
+    }
+  },
   "settingsToolsMcpStartupTimeout": "MCP 启动超时",
   "settingsToolsMcpStartupTimeoutSeconds": "等待秒数",
   "settingsToolsToolPkgPreHookTimeout": "插件前置处理时限",

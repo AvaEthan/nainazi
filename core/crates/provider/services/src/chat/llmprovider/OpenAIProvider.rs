@@ -1015,6 +1015,7 @@ impl OpenAIProvider {
         let mut received_byte_count = 0usize;
         let mut received_chunk_count = 0usize;
         let mut last_byte_at = stream_started_at;
+        let mut output_watchdog = super::ProviderHttp::OutputWatchdog::new();
         let mut response_stream = response.bytes_stream();
         let mut decoder = SseDecoder::default();
         let receiver = self.cancel_receiver();
@@ -1025,8 +1026,16 @@ impl OpenAIProvider {
         let result = async {
             loop {
                 let item = tokio::select! {
+                    biased;
                     item = response_stream.next_chunk(true) => item,
                     _ = &mut cancelled => return Err(AiServiceError::RequestCancelled),
+                    error = std::future::poll_fn(|cx| {
+                        if state.hasModelOutput {
+                            output_watchdog.poll(cx)
+                        } else {
+                            std::task::Poll::Pending
+                        }
+                    }) => return Err(error.expect("output watchdog only resolves with an error")),
                 };
                 let Some(item) = item else { break; };
                 if self.is_cancelled() {
@@ -1070,6 +1079,7 @@ impl OpenAIProvider {
                     let processed = self.process_streaming_line(&format!("data: {data}"), &mut state, on_tool_invocation);
                     if state.hasModelOutput {
                         first_output.mark_output();
+                        output_watchdog.mark_output();
                     }
                     for event in state.chunks[emitted_before..].iter().cloned() {
                         if let AiResponseEvent::Text { text, .. } = &event { emitter.emit_chunk(text); }

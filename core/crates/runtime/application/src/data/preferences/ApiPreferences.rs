@@ -26,6 +26,7 @@ impl ApiPreferences {
     pub const DEFAULT_DISABLE_USER_PREFERENCE_DESCRIPTION: bool = false;
     pub const DEFAULT_MCP_STARTUP_TIMEOUT_SECONDS: i32 = 10;
     pub const DEFAULT_TOOLPKG_PRE_HOOK_TIMEOUT_SECONDS: i32 = 4;
+    pub const DEFAULT_STREAM_NO_OUTPUT_TIMEOUT_SECONDS: i32 = 90;
     pub const DEFAULT_TOOL_PROMPT_VISIBILITY_JSON: &'static str = "{}";
     pub const DEFAULT_FEATURE_TOGGLES_JSON: &'static str = "{}";
 
@@ -694,6 +695,30 @@ impl ApiPreferences {
             .unwrap_or(Self::DEFAULT_TOOLPKG_PRE_HOOK_TIMEOUT_SECONDS)
             .clamp(1, 60))
     }
+
+    /// Saves the post-first-output no-output stall limit in seconds.
+    #[allow(non_snake_case)]
+    pub fn saveStreamNoOutputTimeoutSeconds(
+        &self,
+        seconds: i32,
+    ) -> Result<(), PreferencesDataStoreError> {
+        self.apiDataStore.edit(|preferences| {
+            preferences.set(
+                &stringPreferencesKey("stream_no_output_timeout_seconds"),
+                seconds.clamp(30, 600),
+            );
+        })
+    }
+
+    /// Reads the post-first-output no-output stall limit in seconds.
+    #[allow(non_snake_case)]
+    pub fn getStreamNoOutputTimeoutSeconds(&self) -> Result<i32, PreferencesDataStoreError> {
+        let preferences = self.apiDataStore.data()?;
+        Ok(preferences
+            .getTyped::<i32>(&stringPreferencesKey("stream_no_output_timeout_seconds"))?
+            .unwrap_or(Self::DEFAULT_STREAM_NO_OUTPUT_TIMEOUT_SECONDS)
+            .clamp(30, 600))
+    }
 }
 
 #[cfg(test)]
@@ -709,6 +734,23 @@ mod tests {
                 NativeRuntimeStorageHost::new(root.join("runtime"), root.join("workspaces")),
             )),
         }
+    }
+
+    /// The no-output stall limit defaults to 90s, round-trips user choices and
+    /// clamps out-of-range values so a dead relay is always bounded.
+    #[test]
+    fn streamNoOutputTimeoutDefaultsRoundTripsAndClamps() {
+        let preferences = isolatedPreferences();
+        assert_eq!(
+            preferences.getStreamNoOutputTimeoutSeconds().unwrap(),
+            ApiPreferences::DEFAULT_STREAM_NO_OUTPUT_TIMEOUT_SECONDS
+        );
+        preferences.saveStreamNoOutputTimeoutSeconds(120).unwrap();
+        assert_eq!(preferences.getStreamNoOutputTimeoutSeconds().unwrap(), 120);
+        preferences.saveStreamNoOutputTimeoutSeconds(5).unwrap();
+        assert_eq!(preferences.getStreamNoOutputTimeoutSeconds().unwrap(), 30);
+        preferences.saveStreamNoOutputTimeoutSeconds(5000).unwrap();
+        assert_eq!(preferences.getStreamNoOutputTimeoutSeconds().unwrap(), 600);
     }
 
     /// A raised MCP startup timeout must survive the save/read round trip so cold

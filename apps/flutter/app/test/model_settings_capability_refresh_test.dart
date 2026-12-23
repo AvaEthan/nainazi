@@ -1807,6 +1807,8 @@ class _ModelSettingsBridge extends OperitRuntimeBridge {
           current: null,
           chosen: false,
         ).toJson();
+      case 'getStreamNoOutputTimeoutSeconds':
+        result = 90;
       case 'getResolvedModelConfig':
         resolutionCalls++;
         if (resolutionError != null) {

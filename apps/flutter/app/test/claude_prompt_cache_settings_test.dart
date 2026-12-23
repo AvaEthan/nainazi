@@ -328,6 +328,8 @@ class _ClaudeSettingsBridge extends OperitRuntimeBridge {
             ),
           ).toJson(),
         ];
+      case 'getStreamNoOutputTimeoutSeconds':
+        result = 90;
       case 'getResolvedModelConfig':
         result = config.toJson();
       case 'getThinkingSettingsForModel':

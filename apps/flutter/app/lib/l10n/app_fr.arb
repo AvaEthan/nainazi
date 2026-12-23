@@ -1394,6 +1394,17 @@
   "settingsToolsAddForbidTool": "Ajouter un outil interdit",
   "settingsToolsSearchTools": "Rechercher des outils",
   "settingsToolsNoToolsInGroup": "Aucun outil dans ce groupe.",
+  "settingsModelResponseBehaviorSection": "Comportement des réponses",
+  "settingsModelStreamNoOutputTimeout": "Limite d'inactivité de la réponse",
+  "settingsModelStreamNoOutputTimeoutSeconds": "Limite (30–600 secondes)",
+  "settingsModelStreamNoOutputTimeoutDescription": "Après la première sortie, une réponse sans nouveau contenu pendant {seconds} secondes est considérée comme bloquée et relancée. Augmentez pour les modèles lents.",
+  "@settingsModelStreamNoOutputTimeoutDescription": {
+    "placeholders": {
+      "seconds": {
+        "type": "int"
+      }
+    }
+  },
   "settingsToolsMcpStartupTimeout": "Délai d'expiration au démarrage MCP",
   "settingsToolsMcpStartupTimeoutSeconds": "Délai en secondes",
   "settingsToolsToolPkgPreHookTimeout": "Durée limite des prétraitements des plugins",

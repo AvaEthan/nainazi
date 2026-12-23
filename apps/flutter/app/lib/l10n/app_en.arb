@@ -1418,6 +1418,17 @@
   "settingsToolsAddForbidTool": "Add forbidden tool",
   "settingsToolsSearchTools": "Search tools",
   "settingsToolsNoToolsInGroup": "No tools in this group.",
+  "settingsModelResponseBehaviorSection": "Response behavior",
+  "settingsModelStreamNoOutputTimeout": "No-output stall limit",
+  "settingsModelStreamNoOutputTimeoutSeconds": "Limit (30–600 seconds)",
+  "settingsModelStreamNoOutputTimeoutDescription": "After the first output, a reply with no new content for {seconds} seconds is treated as stalled and retried. Raise this for slow models.",
+  "@settingsModelStreamNoOutputTimeoutDescription": {
+    "placeholders": {
+      "seconds": {
+        "type": "int"
+      }
+    }
+  },
   "settingsToolsMcpStartupTimeout": "MCP startup timeout",
   "settingsToolsMcpStartupTimeoutSeconds": "Wait seconds",
   "settingsToolsToolPkgPreHookTimeout": "Plugin pre-action time limit",

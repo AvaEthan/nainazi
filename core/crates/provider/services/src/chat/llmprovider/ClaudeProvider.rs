@@ -920,6 +920,8 @@ impl ClaudeProvider {
         let mut tool_blocks = ClaudeToolBlocks::default();
         let mut is_in_thinking_block = false;
         let mut completed = false;
+        let mut output_seen = false;
+        let mut output_watchdog = super::ProviderHttp::OutputWatchdog::new();
         let cancelled = self.clone().waitUntilCancelled();
         tokio::pin!(cancelled);
         loop {
@@ -927,8 +929,16 @@ impl ClaudeProvider {
                 return Err(AiServiceError::RequestCancelled);
             }
             let item = tokio::select! {
+                biased;
                 item = bytes_stream.next_chunk(true) => item,
                 _ = &mut cancelled => return Err(AiServiceError::RequestCancelled),
+                error = std::future::poll_fn(|cx| {
+                    if output_seen {
+                        output_watchdog.poll(cx)
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                }) => return Err(error.expect("output watchdog only resolves with an error")),
             };
             let Some(item) = item else {
                 break;
@@ -943,7 +953,11 @@ impl ClaudeProvider {
                     &mut completed,
                 );
                 for chunk in chunks.drain(..) { output.emit(chunk); }
-                if processed? { first_output.mark_output(); }
+                if processed? {
+                    output_seen = true;
+                    first_output.mark_output();
+                    output_watchdog.mark_output();
+                }
                 if completed {
                     tool_blocks.finish(&mut chunks)?;
                     for chunk in chunks.drain(..) {

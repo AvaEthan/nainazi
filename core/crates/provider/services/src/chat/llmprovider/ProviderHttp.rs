@@ -7,7 +7,9 @@ use futures_util::{Stream, StreamExt};
 use http::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use http::StatusCode;
 use operit_host_api::HostManager::{defaultHostRuntimeTaskSchedulerHost, defaultHttpHost};
-use operit_host_api::{HostRuntimeTaskSchedulerHost, HttpHost, HttpRequestData, HttpResponseHead};
+use operit_host_api::{
+    HostRuntimeTaskSchedulerHost, HostRuntimeTurnFuture, HttpHost, HttpRequestData, HttpResponseHead,
+};
 use serde::{de::DeserializeOwned, Serialize};
 
 use super::AIService::AiServiceError;
@@ -517,6 +519,76 @@ async fn stream_idle_error() -> AiServiceError {
     match defaultHostRuntimeTaskSchedulerHost().waitForHostRuntimeDelay(millis).await {
         Ok(()) => AiServiceError::ConnectionFailed(format!("Model response stream idle for {millis}ms without data")),
         Err(error) => AiServiceError::RequestFailed(error.to_string()),
+    }
+}
+
+/// Reads the user-configured no-output limit in milliseconds (30..600 seconds).
+/// The key is owned by ApiPreferences in the runtime crate; this reader only
+/// consumes the committed value so providers stay independent of that crate.
+pub(super) fn stream_no_output_timeout_ms() -> u64 {
+    const DEFAULT_SECONDS: i64 = 90;
+    let seconds = operit_store::RuntimeStorageHost::defaultRuntimeStorageHostOption()
+        .and_then(|storage| {
+            let store = operit_store::PreferencesDataStore::PreferencesDataStore::newWithStorage(
+                storage,
+                operit_util::OperitPaths::API_PREFERENCES_PATH,
+            );
+            store.data().ok().and_then(|preferences| {
+                preferences
+                    .getTyped::<i64>(&operit_store::PreferencesDataStore::stringPreferencesKey(
+                        "stream_no_output_timeout_seconds",
+                    ))
+                    .ok()
+                    .flatten()
+            })
+        })
+        .unwrap_or(DEFAULT_SECONDS)
+        .clamp(30, 600);
+    (seconds as u64) * 1000
+}
+
+/// Bounds post-first-output silence of decoded model output. Relay heartbeat
+/// bytes renew the byte watchdog but never this one: the pending Host delay is
+/// dropped and rearmed only when the provider decodes real output.
+pub(super) struct OutputWatchdog {
+    pending: Option<HostRuntimeTurnFuture>,
+    millis: u64,
+}
+
+impl OutputWatchdog {
+    /// Creates an unarmed watchdog; the first mark_output arms the deadline.
+    pub(super) fn new() -> Self {
+        Self { pending: None, millis: stream_no_output_timeout_ms() }
+    }
+
+    /// Restarts the no-output window after decoded content, reasoning or tool output.
+    pub(super) fn mark_output(&mut self) {
+        self.pending = None;
+    }
+
+    /// Polls the pending deadline; arms a fresh window on the first call after output.
+    pub(super) fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<AiServiceError>> {
+        if self.pending.is_none() {
+            self.pending = Some(defaultHostRuntimeTaskSchedulerHost()
+                .waitForHostRuntimeDelay(self.millis));
+        }
+        match self.pending.as_mut().expect("watchdog armed above").as_mut().poll(cx) {
+            Poll::Ready(Ok(())) => {
+                self.pending = None;
+                Poll::Ready(Some(AiServiceError::ConnectionFailed(format!(
+                    "Model response stream idle for {}ms without model output",
+                    self.millis
+                ))))
+            }
+            Poll::Ready(Err(error)) => {
+                self.pending = None;
+                Poll::Ready(Some(AiServiceError::RequestFailed(error.to_string())))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 

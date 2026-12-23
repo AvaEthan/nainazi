@@ -416,8 +416,11 @@ async fn output_disarms_deadline(harness: &mut Harness, protocol: Protocol, kind
         deadline.expired.closed().await;
         let mut idle = timers.recv().await.unwrap();
         assert_eq!(idle.delay_ms, 45_000);
+        let mut no_output = timers.recv().await.unwrap();
+        assert_eq!(no_output.delay_ms, 90_000);
         provider.cancel_streaming();
         idle.expired.closed().await;
+        no_output.expired.closed().await;
     };
     let (failure, ()) = futures_util::future::join(collect, drive).await;
     assert_eq!(failure, Some(AiServiceError::RequestCancelled.to_string()));
@@ -494,8 +497,11 @@ async fn retries_discard_partial_output(harness: &mut Harness, protocol: Protoco
         deadline.expired.closed().await;
         let mut idle = harness.timers.recv().await.unwrap();
         assert_eq!(idle.delay_ms, 45_000);
+        let mut no_output = harness.timers.recv().await.unwrap();
+        assert_eq!(no_output.delay_ms, 90_000);
         (first.closed)(Err("fixture connection interrupted".into()));
         idle.expired.closed().await;
+        no_output.expired.closed().await;
         let retry = harness.timers.recv().await.unwrap();
         assert_eq!(retry.delay_ms, 1000);
         retry.expired.send(()).unwrap();
@@ -522,12 +528,15 @@ async fn retries_after_stream_idle(harness: &mut Harness, protocol: Protocol) {
         first_output.expired.closed().await;
         let mut idle = harness.timers.recv().await.unwrap();
         assert_eq!(idle.delay_ms, 45_000);
+        let no_output = harness.timers.recv().await.unwrap();
+        assert_eq!(no_output.delay_ms, 90_000);
         first.bytes(": heartbeat\n\n");
         idle.expired.closed().await;
         let renewed = harness.timers.recv().await.unwrap();
         assert_eq!(renewed.delay_ms, idle.delay_ms);
         first.bytes("");
         renewed.expired.send(()).unwrap();
+        no_output.expired.closed().await;
         let retry = harness.timers.recv().await.unwrap();
         assert_eq!(retry.delay_ms, 1000);
         assert_eq!(*harness.http.cancelled.lock().unwrap(), [first.id]);
@@ -612,6 +621,56 @@ async fn heartbeat_bytes_keep_buffering_relay_alive(harness: &mut Harness, proto
     assert!(harness.http.cancelled.lock().unwrap().is_empty());
 }
 
+/// After first output, relay heartbeats keep the byte window alive but the
+/// no-output watchdog still fires and retries without consuming the failure budget.
+async fn heartbeat_after_output_trips_no_output_watchdog(harness: &mut Harness, protocol: Protocol) {
+    harness.http.cancelled.lock().unwrap().clear();
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let mut provider = protocol.provider();
+    let output = provider.send_message(request(true, true, errors.clone())).await.unwrap();
+    let drive = async {
+        let deadline = harness.timers.recv().await.unwrap();
+        assert_eq!(deadline.delay_ms, 120_000);
+        let first = harness.requests.recv().await.unwrap();
+        first.headers(true);
+        first.bytes(protocol.output(0));
+        deadline.expired.closed().await;
+        let mut idle = harness.timers.recv().await.unwrap();
+        assert_eq!(idle.delay_ms, 45_000);
+        let mut no_output = harness.timers.recv().await.unwrap();
+        assert_eq!(no_output.delay_ms, 90_000);
+        // Two full byte windows of pure heartbeat: bytes renew, output does not.
+        for _ in 0..2 {
+            first.bytes(": heartbeat\n\n");
+            idle.expired.closed().await;
+            idle = harness.timers.recv().await.unwrap();
+            assert_eq!(idle.delay_ms, 45_000);
+        }
+        no_output.expired.send(()).unwrap();
+        idle.expired.closed().await;
+        let retry = harness.timers.recv().await.unwrap();
+        assert_eq!(retry.delay_ms, 1000);
+        assert!(harness.http.cancelled.lock().unwrap().contains(&first.id));
+        assert_eq!(
+            errors.lock().unwrap().as_slice(),
+            ["响应停滞（长时间无新内容），可能已中断，正在进行第 1 次重试..."]
+        );
+        retry.expired.send(()).unwrap();
+        let deadline = harness.timers.recv().await.unwrap();
+        assert_eq!(deadline.delay_ms, 120_000);
+        let second = harness.requests.recv().await.unwrap();
+        second.headers(true);
+        second.bytes(&format!("{}{}", protocol.output(0), protocol.completion()));
+        deadline.expired.closed().await;
+        let _idle = harness.timers.recv().await.unwrap();
+        let _no_output = harness.timers.recv().await.unwrap();
+        (second.closed)(Ok(()));
+    };
+    let (text, ()) = futures_util::future::join(collect_response_text(output), drive).await;
+    assert_eq!(text.unwrap().trim(), "ok", "{protocol:?}");
+    provider.cancel_streaming();
+}
+
 /// Byte silence after headers retries with a visible stall message and a flat
 /// delay, without consuming the ordinary failure budget.
 async fn stall_retry_keeps_failure_budget(harness: &mut Harness, protocol: Protocol) {
@@ -663,6 +722,7 @@ async fn model_first_output_deadline_covers_missing_headers_and_retries() {
             }
             heartbeat_bytes_keep_buffering_relay_alive(&mut harness, Protocol::OpenAi(name)).await;
             stall_retry_keeps_failure_budget(&mut harness, Protocol::OpenAi(name)).await;
+            heartbeat_after_output_trips_no_output_watchdog(&mut harness, Protocol::OpenAi(name)).await;
         }
         for protocol in [Protocol::OpenAi("XAI"), Protocol::Claude, Protocol::Gemini] {
             for stream in [false, true] {
@@ -684,6 +744,7 @@ async fn model_first_output_deadline_covers_missing_headers_and_retries() {
             terminal_cases(&mut harness, protocol, true, false).await;
             terminal_cases(&mut harness, protocol, true, true).await;
             retries_after_stream_idle(&mut harness, protocol).await;
+            heartbeat_after_output_trips_no_output_watchdog(&mut harness, protocol).await;
         }
         for protocol in [Protocol::Deepseek, Protocol::Responses] {
             for kind in 0..3 {

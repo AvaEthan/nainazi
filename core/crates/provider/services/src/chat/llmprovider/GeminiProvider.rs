@@ -616,6 +616,8 @@ impl GeminiProvider {
     ) -> Result<(), AiServiceError> {
         let mut decoder = SseDecoder::default();
         let mut bytes_stream = response.bytes_stream();
+        let mut output_seen = false;
+        let mut output_watchdog = super::ProviderHttp::OutputWatchdog::new();
         let cancelled = self.clone().waitUntilCancelled();
         tokio::pin!(cancelled);
         loop {
@@ -623,8 +625,16 @@ impl GeminiProvider {
                 return Err(AiServiceError::RequestCancelled);
             }
             let item = tokio::select! {
+                biased;
                 item = bytes_stream.next_chunk(true) => item,
                 _ = &mut cancelled => return Err(AiServiceError::RequestCancelled),
+                error = std::future::poll_fn(|cx| {
+                    if output_seen {
+                        output_watchdog.poll(cx)
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                }) => return Err(error.expect("output watchdog only resolves with an error")),
             };
             let Some(item) = item else {
                 break;
@@ -634,7 +644,9 @@ impl GeminiProvider {
                     .map_err(|error| AiServiceError::RequestFailed(error.to_string()))?;
                 let (content, has_output) = self.extract_content_from_json(&json)?;
                 if has_output {
+                    output_seen = true;
                     first_output.mark_output();
+                    output_watchdog.mark_output();
                 }
                 for event in content { output.emit(event); }
                 if gemini_stream_completed(&json) {

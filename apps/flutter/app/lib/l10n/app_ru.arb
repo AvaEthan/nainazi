@@ -1399,6 +1399,17 @@
   "settingsToolsAddForbidTool": "Добавить запрещенный инструмент",
   "settingsToolsSearchTools": "Поиск инструментов",
   "settingsToolsNoToolsInGroup": "Никаких инструментов в этой группе.",
+  "settingsModelResponseBehaviorSection": "Поведение ответа",
+  "settingsModelStreamNoOutputTimeout": "Лимит простоя ответа",
+  "settingsModelStreamNoOutputTimeoutSeconds": "Лимит (30–600 секунд)",
+  "settingsModelStreamNoOutputTimeoutDescription": "После первого вывода ответ без нового содержимого в течение {seconds} секунд считается зависшим и повторяется. Увеличьте для медленных моделей.",
+  "@settingsModelStreamNoOutputTimeoutDescription": {
+    "placeholders": {
+      "seconds": {
+        "type": "int"
+      }
+    }
+  },
   "settingsToolsMcpStartupTimeout": "Тайм-аут запуска MCP",
   "settingsToolsMcpStartupTimeoutSeconds": "Время ожидания, с",
   "settingsToolsToolPkgPreHookTimeout": "Тайм-аут предварительного обработчика ToolPkg",

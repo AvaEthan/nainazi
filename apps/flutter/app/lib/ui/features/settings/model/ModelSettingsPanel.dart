@@ -100,6 +100,23 @@ class ModelSettingsPanelState extends State<ModelSettingsPanel>
   /// Returns the load operation started when the panel was initialized.
   Future<ModelSettingsData> get loadFuture => _future!;
 
+  /// Edits the post-first-output no-output stall limit (30–600 seconds).
+  Future<void> _editStreamNoOutputTimeout(ModelSettingsData data) async {
+    final l10n = context.l10n;
+    final seconds = await SatinNumberInputDialog.show(
+      context: context,
+      title: l10n.settingsModelStreamNoOutputTimeout,
+      label: l10n.settingsModelStreamNoOutputTimeoutSeconds,
+      initialValue: data.streamNoOutputTimeoutSeconds,
+    );
+    if (seconds == null) {
+      return;
+    }
+    await widget.clients.preferencesApiPreferences
+        .saveStreamNoOutputTimeoutSeconds(seconds: seconds);
+    await _reload();
+  }
+
   /// Starts a fresh snapshot while this panel is mounted.
   @override
   Future<void> _reload() async {
@@ -319,6 +336,22 @@ class ModelSettingsPanelState extends State<ModelSettingsPanel>
                 ),
               ],
             ),
+            SatinCollapsibleSectionCard(
+              icon: Icons.timer_outlined,
+              title: l10n.settingsModelResponseBehaviorSection,
+              initiallyExpanded: false,
+              children: <Widget>[
+                SatinTimeoutSettingTile(
+                  title: l10n.settingsModelStreamNoOutputTimeout,
+                  subtitle: l10n.settingsModelStreamNoOutputTimeoutDescription(
+                    data.streamNoOutputTimeoutSeconds,
+                  ),
+                  seconds: data.streamNoOutputTimeoutSeconds,
+                  editTooltip: l10n.edit,
+                  onTap: () => _editStreamNoOutputTimeout(data),
+                ),
+              ],
+            ),
           ],
         );
       },
@@ -392,6 +425,8 @@ mixin _ModelSettingsActions<T extends StatefulWidget> on State<T> {
       maxMediaHistoryUserTurns: await apiPreferences
           .maxMediaHistoryUserTurnsFlow()
           .first,
+      streamNoOutputTimeoutSeconds: await apiPreferences
+          .getStreamNoOutputTimeoutSeconds(),
     );
     return data;
   }
@@ -736,6 +771,7 @@ class ModelSettingsData {
     required this.functionBindings,
     required this.maxImageHistoryUserTurns,
     required this.maxMediaHistoryUserTurns,
+    required this.streamNoOutputTimeoutSeconds,
   });
 
   final List<core_proxy.ProviderProfile> providers;
@@ -748,6 +784,7 @@ class ModelSettingsData {
   functionBindings;
   final int maxImageHistoryUserTurns;
   final int maxMediaHistoryUserTurns;
+  final int streamNoOutputTimeoutSeconds;
 
   /// Finds the model summary assigned to the provided function binding.
   core_proxy.ProviderModelSummary? summaryForBinding(
