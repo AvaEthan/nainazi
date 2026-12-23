@@ -279,9 +279,18 @@ jobs:
           "release_version=$release" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "build_name=$($version[0].Groups[1].Value)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "build_number=$($version[0].Groups[2].Value)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $tagVersion = python -c "import sys; sys.path.insert(0, 'tools/build_scripts'); from release_artifacts import release_version; from stage_nova_release_assets import tag_version; print(tag_version(release_version(), $($version[0].Groups[2].Value), ${{ github.run_number }}))"
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($tagVersion)) {
+            throw "Cannot resolve the per-run tag version"
+          }
+          "tag_version=$($tagVersion.Trim())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Build and package Android app
         shell: pwsh
+        env:
+          # Bake the full per-run version into CORE_VERSION so the installed
+          # build compares equal to its release tag (no perpetual update nag).
+          OPERIT_RELEASE_VERSION: ${{ steps.nova_version.outputs.tag_version }}
         run: python tools/build_scripts/build_flutter_android.py --build-name ${{ steps.nova_version.outputs.build_name }} --build-number ${{ steps.nova_version.outputs.build_number }} --enforce-lockfile --nova-release
 
       - name: Verify Nova package identity and save provenance

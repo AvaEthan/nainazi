@@ -240,6 +240,12 @@ class NovaReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "provenance"):
                     stage.stage(2087, 14)
 
+    def test_workflow_bakes_per_run_version_into_the_build(self):
+        text = (ROOT / ".github/workflows/android-flutter-build.yml").read_text(encoding="utf-8")
+        self.assertIn("OPERIT_RELEASE_VERSION: ${{ steps.nova_version.outputs.tag_version }}", text)
+        self.assertIn("tag_name: v${{ steps.nova_assets.outputs.tag_version }}", text)
+        self.assertIn("from stage_nova_release_assets import tag_version", text)
+
 
 if __name__ == "__main__":
     unittest.main()
