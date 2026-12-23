@@ -342,6 +342,41 @@ mod tests {
         }
     }
 
+    /// Update prompt and metered-download settings stay local across Space replay and reopen.
+    #[test]
+    fn app_update_settings_stay_local_across_space_replay_and_reopen() {
+        use operit_store::PreferenceMerge::applyOperations;
+        use super::super::PreferenceStorageManager::PreferenceStorageManager;
+        let path = RuntimeStorageLayout::APP_UPDATE_PREFERENCES_PATH;
+        assert!(!schema().stores.iter().any(|store| store.path == path));
+        let device = Fixture::new();
+        let manager = PreferenceStorageManager::withStorage(device.host.clone());
+        manager.setPreference("app_update.preferences.json", "metered_download_v1", json!(false)).unwrap();
+        manager.setPreference("app_update.preferences.json", "prompted_versions_v1", json!("[\"v1\"]")).unwrap();
+
+        let incoming = [
+            historical(path, "metered_download_v1", json!(true), 0, false, 10),
+            historical(path, "prompted_versions_v1", json!("[\"remote\"]"), 0, false, 11),
+        ];
+        applyOperations(device.host.clone(), &schema(), &[], &incoming, |_, _| true).unwrap();
+
+        let reopened = PreferenceStorageManager::withStorage(device.host.clone());
+        assert_eq!(
+            reopened.getPreference("app_update.preferences.json", "metered_download_v1").unwrap(),
+            Some(json!(false)),
+        );
+        assert_eq!(
+            reopened.getPreference("app_update.preferences.json", "prompted_versions_v1").unwrap(),
+            Some(json!("[\"v1\"]")),
+        );
+        assert!(operit_store::RuntimeFileSyncStore::RuntimeFileSyncStore::new(
+            device.host.clone(),
+            RuntimeStorageLayout::RUNTIME_SYNC_DIR_PATH,
+        )
+        .writeBytes(path, b"remote update settings")
+        .is_err());
+    }
+
     /// Upgrades existing layouts and acknowledges shared selection history without changing either device.
     #[test]
     fn current_chat_selection_stays_local_while_legacy_transactions_complete() {
@@ -1283,7 +1318,7 @@ mod tests {
 
 /// Supplies a stable host secret interface for legacy encrypted owner fixtures.
 #[cfg(test)]
-fn installTestHostSecrets() {
+pub(crate) fn installTestHostSecrets() {
     struct TestSecrets;
     impl operit_host_api::HostSecretStore for TestSecrets {
         fn readSecret(&self, key: &str) -> operit_host_api::HostResult<Option<Vec<u8>>> {

@@ -1913,6 +1913,23 @@ pub struct HiddenTerminalCommandOutput {
     pub timedOut: bool,
 }
 
+/// Cooperative observation handle for a hidden command started in an executor-key session.
+pub struct HiddenTerminalCommandHandle {
+    pub execution: Box<dyn TerminalCommand::TerminalCommandExecution>,
+    pub sessionId: String,
+    pub executorKey: String,
+}
+
+impl std::fmt::Debug for HiddenTerminalCommandHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HiddenTerminalCommandHandle")
+            .field("sessionId", &self.sessionId)
+            .field("executorKey", &self.executorKey)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TerminalInputOutput {
     pub sessionId: String,
@@ -2174,6 +2191,17 @@ pub trait TerminalHost: Send + Sync {
         executorKey: &str,
         timeoutMs: u64,
     ) -> HostResult<HiddenTerminalCommandOutput>;
+    /// Starts a hidden command with the exact session routing of `executeHiddenCommand` and
+    /// returns cooperative observation state so callers never park an executor thread on PTY bytes.
+    /// Hosts without cooperative command state return `Ok(None)` and callers fall back to blocking execution.
+    fn beginHiddenCommand(
+        self: Arc<Self>,
+        _command: String,
+        _executorKey: String,
+        _timeoutMs: u64,
+    ) -> HostResult<Option<HiddenTerminalCommandHandle>> {
+        Ok(None)
+    }
     fn inputInSession(
         &self,
         sessionId: &str,

@@ -459,6 +459,13 @@ pub const APP_LANGUAGE_PREFERENCES: RuntimeStoragePathDefinition =
         RuntimeStorageOwnership::CoreNode,
     );
 pub const APP_LANGUAGE_PREFERENCES_PATH: &str = APP_LANGUAGE_PREFERENCES.path;
+/// Owns update prompts and download policy on this device independently of Space preferences.
+pub const APP_UPDATE_PREFERENCES: RuntimeStoragePathDefinition =
+    RuntimeStoragePathDefinition::exact(
+        "runtime/config/preferences/app_update.preferences.json",
+        RuntimeStorageOwnership::CoreNode,
+    );
+pub const APP_UPDATE_PREFERENCES_PATH: &str = APP_UPDATE_PREFERENCES.path;
 pub const ONBOARDING_PREFERENCES_PATH: &str =
     "runtime/config/preferences/onboarding_preferences";
 pub const REMOTE_ANNOUNCEMENT_PREFERENCES_PATH: &str =
@@ -599,6 +606,7 @@ pub const RUNTIME_STORAGE_PATH_DEFINITIONS: &[RuntimeStoragePathDefinition] = &[
     CLIENT_RUNTIME_BOOTSTRAP,
     RUNTIME_APPLICATION_ZOOM,
     APP_LANGUAGE_PREFERENCES,
+    APP_UPDATE_PREFERENCES,
     RUNTIME_MODEL_CONNECTION_TESTS,
     RUNTIME_MARKET_CACHE,
     // Model weights, native runtimes and installation inventories belong to this node.
@@ -711,6 +719,10 @@ mod tests {
         );
         assert_eq!(
             runtimeStorageOwnership(APP_LANGUAGE_PREFERENCES_PATH).unwrap(),
+            RuntimeStorageOwnership::CoreNode
+        );
+        assert_eq!(
+            runtimeStorageOwnership(APP_UPDATE_PREFERENCES_PATH).unwrap(),
             RuntimeStorageOwnership::CoreNode
         );
         assert_eq!(

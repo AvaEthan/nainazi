@@ -690,6 +690,33 @@ impl<P: PtyPlatform> TerminalHost for PtyHost<P> {
         })
     }
 
+    fn beginHiddenCommand(
+        self: std::sync::Arc<Self>,
+        command: String,
+        executorKey: String,
+        timeoutMs: u64,
+    ) -> HostResult<Option<operit_host_api::HiddenTerminalCommandHandle>> {
+        let normalizedCommand = nonBlank(&command, "command")?;
+        let normalizedTerminalType = self.commandSpec.terminalType.clone();
+        let normalizedExecutorKey = match executorKey.trim() {
+            "" => "default".to_string(),
+            value => value.to_string(),
+        };
+        let key = sessionKey(&normalizedTerminalType, &normalizedExecutorKey);
+        let sessionId = hiddenPtySessionId(
+            &self,
+            &key,
+            &normalizedExecutorKey,
+            &normalizedTerminalType,
+        )?;
+        let execution = self.clone().beginInSessionStreaming(sessionId.clone(), normalizedCommand, timeoutMs)?;
+        Ok(Some(operit_host_api::HiddenTerminalCommandHandle {
+            execution,
+            sessionId,
+            executorKey: normalizedExecutorKey,
+        }))
+    }
+
     fn inputInSession(
         &self,
         sessionId: &str,

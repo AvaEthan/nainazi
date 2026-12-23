@@ -720,6 +720,29 @@ impl TerminalHost for AndroidTerminalHost {
         })
     }
 
+    fn beginHiddenCommand(
+        self: Arc<Self>,
+        command: String,
+        executorKey: String,
+        timeoutMs: u64,
+    ) -> HostResult<Option<operit_host_api::HiddenTerminalCommandHandle>> {
+        let normalizedCommand = nonBlank(&command, "command")?;
+        let normalizedTerminalType = PRIMARY_TERMINAL_TYPE.to_string();
+        let normalizedExecutorKey = match executorKey.trim() {
+            "" => "default".to_string(),
+            value => value.to_string(),
+        };
+        let key = sessionKey(&normalizedTerminalType, &normalizedExecutorKey);
+        let sessionId =
+            hiddenAndroidPtySessionId(&self, &key, &normalizedExecutorKey, &normalizedTerminalType)?;
+        let handle = self.clone().beginInSessionStreaming(sessionId.clone(), normalizedCommand, timeoutMs)?;
+        Ok(Some(operit_host_api::HiddenTerminalCommandHandle {
+            execution: handle,
+            sessionId,
+            executorKey: normalizedExecutorKey,
+        }))
+    }
+
     fn inputInSession(
         &self,
         sessionId: &str,

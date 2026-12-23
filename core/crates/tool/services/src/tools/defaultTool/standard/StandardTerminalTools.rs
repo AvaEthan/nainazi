@@ -287,53 +287,120 @@ impl StandardTerminalTools {
         let timeoutMs = timeoutParameterValue(tool, "timeout_ms", HIDDEN_TERMINAL_TIMEOUT_MS);
         match self
             .host()
-            .and_then(|host| {
-                let scopedCommand = if let Some(workspace) = self.fileDirectory()? {
-                    let info = host.terminalInfo()?;
-                    let directory = self.resolveFileDirectory(
-                        host, &info.terminal, &info.terminalType, &workspace,
-                    )?;
-                    let cd = directoryChangeCommand(&info.terminalType, &directory)?;
-                    if info.terminalType == "powershell" {
-                        format!("{cd};\n{command}")
-                    } else {
-                        format!("{cd} && {{\n{command}\n}}")
-                    }
-                } else {
-                    command.clone()
-                };
-                let mut result = host.executeHiddenCommand(&scopedCommand, &executorKey, timeoutMs)?;
-                result.command = command.clone();
-                Ok(result)
+            .and_then(|host| self.scopedHiddenCommand(host, &command))
+            .and_then(|scopedCommand| {
+                self.host()?.executeHiddenCommand(&scopedCommand, &executorKey, timeoutMs)
+            })
+            .map(|mut data| {
+                data.command = command.clone();
+                data
             })
         {
-            Ok(data) => {
-                if data.exitCode == 0 || data.timedOut {
-                    match hiddenTerminalCommandResultData(&data) {
-                        Ok(data) => toolSuccessData(
-                            tool,
-                            ToolResultData::HiddenTerminalCommandResultData(data),
-                        ),
-                        Err(error) => toolError(
-                            tool,
-                            format!("Error executing hidden terminal command: {}", error.message),
-                        ),
-                    }
-                } else {
-                    toolError(
-                        tool,
-                        format!(
-                            "Error executing hidden terminal command: state=EXITED, error=exitCode={}\n{}",
-                            data.exitCode,
-                            data.output.trim()
-                        ),
-                    )
-                }
-            }
+            Ok(data) => hiddenTerminalToolResult(tool, &data),
             Err(error) => toolError(
                 tool,
                 format!("Error executing hidden terminal command: {}", error.message),
             ),
+        }
+    }
+
+    /// Builds the exact workspace-scoped shell script used by hidden execution.
+    fn scopedHiddenCommand(&self, host: &dyn TerminalHost, command: &str) -> HostResult<String> {
+        if let Some(workspace) = self.fileDirectory()? {
+            let info = host.terminalInfo()?;
+            let directory = self.resolveFileDirectory(
+                host, &info.terminal, &info.terminalType, &workspace,
+            )?;
+            let cd = directoryChangeCommand(&info.terminalType, &directory)?;
+            if info.terminalType == "powershell" {
+                Ok(format!("{cd};\n{command}"))
+            } else {
+                Ok(format!("{cd} && {{\n{command}\n}}"))
+            }
+        } else {
+            Ok(command.to_string())
+        }
+    }
+
+    /// Observes a hidden command through PTY output events so neither workers nor LocalSets park.
+    async fn executeHiddenCommandAsync(
+        &self,
+        tool: &AITool,
+        scheduler: Arc<dyn operit_host_api::HostRuntimeTaskSchedulerHost>,
+    ) -> Vec<ToolResult> {
+        let command = parameterValue(tool, "command");
+        let executorKey = stringParameterValue(tool, "executor_key", "default");
+        let timeoutMs = timeoutParameterValue(tool, "timeout_ms", HIDDEN_TERMINAL_TIMEOUT_MS);
+        let hostArc: HostResult<Arc<dyn TerminalHost>> = self
+            .terminalHost
+            .clone()
+            .ok_or_else(|| HostError::new("TerminalHost is not registered for this runtime."));
+        let started = hostArc.and_then(|host| {
+            self.scopedHiddenCommand(host.as_ref(), &command).map(|scoped| (scoped, host))
+        });
+        let (scopedCommand, host) = match started {
+            Ok((scoped, host)) => (scoped, host),
+            Err(error) => {
+                return vec![toolError(
+                    tool,
+                    format!("Error executing hidden terminal command: {}", error.message),
+                )];
+            }
+        };
+
+        // Submission creates PTY resources, so run it on bounded OS blocking capacity.
+        let hostForStart = host.clone();
+        let scopedForFallback = scopedCommand.clone();
+        let executorKeyForStart = executorKey.clone();
+        let startedHandle = operit_host_api::TerminalCommand::runTerminalBlocking(
+            scheduler.clone(),
+            "terminal-hidden-start",
+            move || hostForStart.beginHiddenCommand(scopedCommand, executorKeyForStart, timeoutMs),
+        )
+        .await;
+
+        let result: HostResult<HiddenTerminalCommandOutput> = match startedHandle {
+            Ok(Some(handle)) => {
+                let sessionId = handle.sessionId.clone();
+                let closeHost = host.clone();
+                let closeId = sessionId.clone();
+                let guard = operit_host_api::TerminalCommand::TerminalExecutionGuard::new(
+                    handle.execution,
+                    scheduler.clone(),
+                )
+                .withCleanup(move || {
+                    let _ = closeHost.closeSession(&closeId);
+                });
+                observeHiddenWithGuard(guard, scheduler.clone()).await.map(|receipt| {
+                    HiddenTerminalCommandOutput {
+                        command: receipt.command,
+                        output: receipt.output,
+                        exitCode: receipt.exitCode,
+                        executorKey: handle.executorKey.clone(),
+                        platform: receipt.platform,
+                        terminal: receipt.terminal,
+                        terminalType: receipt.terminalType,
+                        timedOut: receipt.timedOut,
+                    }
+                })
+            }
+            Ok(None) => {
+                // Host has no cooperative command state; bounded blocking capacity still isolates it.
+                let fallbackHost = host.clone();
+                runHiddenBlocking(scheduler, fallbackHost, scopedForFallback, executorKey, timeoutMs).await
+            }
+            Err(error) => Err(error),
+        };
+
+        match result.map(|mut data| {
+            data.command = command.clone();
+            data
+        }) {
+            Ok(data) => vec![hiddenTerminalToolResult(tool, &data)],
+            Err(error) => vec![toolError(
+                tool,
+                format!("Error executing hidden terminal command: {}", error.message),
+            )],
         }
     }
 
@@ -434,11 +501,18 @@ impl AsyncToolExecutor for TerminalToolExecutor {
     }
 
     /// Runs native terminal work on Host workers while the calling executor yields.
+    /// Hidden commands use cooperative PTY event observation so no LocalSet or worker thread parks.
     fn invokeAndStreamAsync<'a>(&'a self, tool: &'a AITool, context: &'a ToolInvocationContext) -> ToolInvocationFuture<'a> {
         Box::pin(async move {
             let Some(scheduler) = context.host().getContext().hostRuntimeTaskSchedulerHost else {
                 return vec![toolError(tool, "Runtime task scheduler host is unavailable".into())];
             };
+            if matches!(self.operation, TerminalToolOperation::ExecuteHiddenCommand) {
+                let scope = context.clone();
+                let tools = self.tools.clone();
+                // Keep tool runtime context active around host callbacks for working-directory resolution.
+                return scope.scope(tools.executeHiddenCommandAsync(tool, scheduler)).await;
+            }
             let executor = self.clone();
             let request = tool.clone();
             let context = context.clone();
@@ -466,6 +540,54 @@ impl TerminalToolExecutor {
             TerminalToolOperation::GetSessionScreen => vec![self.tools.getSessionScreen(tool)],
         }
     }
+}
+
+/// Formats hidden command results identically for synchronous and event-driven callers.
+#[allow(non_snake_case)]
+fn hiddenTerminalToolResult(tool: &AITool, data: &HiddenTerminalCommandOutput) -> ToolResult {
+    if data.exitCode == 0 || data.timedOut {
+        match hiddenTerminalCommandResultData(data) {
+            Ok(data) => toolSuccessData(
+                tool,
+                ToolResultData::HiddenTerminalCommandResultData(data),
+            ),
+            Err(error) => toolError(
+                tool,
+                format!("Error executing hidden terminal command: {}", error.message),
+            ),
+        }
+    } else {
+        toolError(
+            tool,
+            format!(
+                "Error executing hidden terminal command: state=EXITED, error=exitCode={}\n{}",
+                data.exitCode,
+                data.output.trim()
+            ),
+        )
+    }
+}
+
+async fn observeHiddenWithGuard(
+    guard: operit_host_api::TerminalCommand::TerminalExecutionGuard,
+    scheduler: Arc<dyn operit_host_api::HostRuntimeTaskSchedulerHost>,
+) -> HostResult<TerminalCommandOutput> {
+    guard.observe(scheduler, Box::new(|_, _| Ok(()))).await
+}
+
+async fn runHiddenBlocking(
+    scheduler: Arc<dyn operit_host_api::HostRuntimeTaskSchedulerHost>,
+    host: Arc<dyn TerminalHost>,
+    scopedCommand: String,
+    executorKey: String,
+    timeoutMs: u64,
+) -> HostResult<HiddenTerminalCommandOutput> {
+    operit_host_api::TerminalCommand::runTerminalBlocking(
+        scheduler,
+        "terminal-hidden-fallback",
+        move || host.executeHiddenCommand(&scopedCommand, &executorKey, timeoutMs),
+    )
+    .await
 }
 
 #[allow(non_snake_case)]

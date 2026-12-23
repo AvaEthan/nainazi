@@ -155,7 +155,96 @@ fn preferencesDataStore(
             super::UserPreferencesManager::UserPreferencesManager::languageStore(storage.clone());
         return Ok((*store).clone());
     }
+    if path == operit_util::RuntimeStorageLayout::APP_UPDATE_PREFERENCES_PATH {
+        let store =
+            operit_store::PreferencesDataStore::CoreNodeStateStore::newWithStorage(storage, &path);
+        return Ok((*store).clone());
+    }
     super::PreferenceSpaceMerge::open(storage, &path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use operit_host_native_storage::NativeRuntimeStorageHost;
+    use operit_util::RuntimeStorageLayout;
+
+    struct Fixture {
+        root: std::path::PathBuf,
+        host: Arc<NativeRuntimeStorageHost>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            super::super::PreferenceSpaceMerge::installTestHostSecrets();
+            let root = std::env::temp_dir().join(format!(
+                "operit-preference-storage-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let host = Arc::new(NativeRuntimeStorageHost::new(
+                root.join("runtime"),
+                root.join("workspaces"),
+            ));
+            Self { root, host }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            assert_eq!(self.root.parent().unwrap(), std::env::temp_dir());
+            std::fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    /// Custom app-update settings load and persist locally through PreferenceStorageManager
+    /// without Space sync declarations.
+    #[test]
+    fn app_update_preferences_read_write_and_persist_locally() {
+        use operit_util::RuntimeStorageLayout::{self, RuntimeStorageOwnership};
+        let path = RuntimeStorageLayout::APP_UPDATE_PREFERENCES_PATH;
+        assert!(!super::super::PreferenceSpaceMerge::schema()
+            .stores
+            .iter()
+            .any(|store| store.path == path));
+        assert_eq!(
+            RuntimeStorageLayout::runtimeStorageOwnership(path).unwrap(),
+            RuntimeStorageOwnership::CoreNode,
+        );
+
+        let device = Fixture::new();
+        let manager = PreferenceStorageManager::withStorage(device.host.clone());
+        assert_eq!(
+            manager.getPreference("app_update.preferences.json", "metered_download_v1").unwrap(),
+            None,
+        );
+        let mut values = BTreeMap::new();
+        values.insert("prompted_versions_v1".to_string(), Value::String("[\"v2.0.0-rc.2.b2087.27\"]".into()));
+        values.insert("metered_download_v1".to_string(), Value::Bool(false));
+        manager.setPreferences("app_update.preferences.json", values).unwrap();
+
+        // A fresh manager instance reads the committed file back, and Space sync never owns it.
+        let reopened = PreferenceStorageManager::withStorage(device.host.clone());
+        let read = reopened
+            .getPreferences(
+                "app_update.preferences.json",
+                vec!["prompted_versions_v1".into(), "metered_download_v1".into()],
+            )
+            .unwrap();
+        assert_eq!(read.len(), 2);
+        assert_eq!(
+            read.get("prompted_versions_v1").and_then(Value::as_str),
+            Some("[\"v2.0.0-rc.2.b2087.27\"]"),
+        );
+        assert_eq!(read.get("metered_download_v1"), Some(&Value::Bool(false)));
+        assert!(!device.host.exists(RuntimeStorageLayout::RUNTIME_SYNC_DIR_PATH).unwrap());
+        assert!(operit_store::RuntimeFileSyncStore::RuntimeFileSyncStore::new(
+            device.host.clone(),
+            RuntimeStorageLayout::RUNTIME_SYNC_DIR_PATH,
+        )
+        .writeBytes(path, b"remote update settings")
+        .is_err());
+    }
 }
 
 /// Validates and normalizes a plain custom preference file name.

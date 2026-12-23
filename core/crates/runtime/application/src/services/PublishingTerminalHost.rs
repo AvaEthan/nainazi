@@ -345,6 +345,16 @@ impl operit_host_api::TerminalHost for RuntimeSessionPublishingTerminalHost {
             .executeHiddenCommand(command, executorKey, timeoutMs)
     }
 
+    /// Delegates cooperative hidden execution to the wrapped host.
+    fn beginHiddenCommand(
+        self: Arc<Self>,
+        command: String,
+        executorKey: String,
+        timeoutMs: u64,
+    ) -> HostResult<Option<operit_host_api::HiddenTerminalCommandHandle>> {
+        self.inner.clone().beginHiddenCommand(command, executorKey, timeoutMs)
+    }
+
     /// Sends text or control input to an existing terminal session.
     fn inputInSession(
         &self,

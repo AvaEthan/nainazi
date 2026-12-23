@@ -166,43 +166,209 @@ pub async fn observeTerminalProcess(
 
 /// Polls command output cooperatively; execution ownership survives the caller's foreground wait.
 pub async fn observeTerminalCommand(
-    mut execution: Box<dyn TerminalCommandExecution>,
+    execution: Box<dyn TerminalCommandExecution>,
     scheduler: Arc<dyn HostRuntimeTaskSchedulerHost>,
-    mut onOutput: crate::TerminalOutputCallback,
+    onOutput: crate::TerminalOutputCallback,
 ) -> HostResult<TerminalCommandOutput> {
-    let result = waitForCommandEvent(
-        scheduler.clone(),
-        execution.timeoutMs(),
-        |context, expired| {
-            execution.pollOutput(context, expired, &mut |bytes| onOutput(bytes, false))
-        },
-    )
-    .await
-    .and_then(|receipt| onOutput(&[], true).map(|_| receipt));
-    let settled = if result.as_ref().is_ok_and(|receipt| receipt.timedOut) {
-        let (returned, started) =
-            runTerminalBlocking(scheduler.clone(), "terminal-command-interrupt", move || {
-                let started = execution.beginInterrupt();
-                Ok((execution, started))
-            })
-            .await?;
-        execution = returned;
-        match started {
-            Ok(()) => {
-                waitForCommandEvent(scheduler.clone(), 3000, |context, expired| {
-                    execution.pollInterrupt(context, expired)
-                })
-                .await
-            }
-            Err(error) => Err(error),
+    let guard = TerminalExecutionGuard::new(execution, scheduler.clone());
+    guard.observe(scheduler, onOutput).await
+}
+
+type SharedCommandExecution = Arc<std::sync::Mutex<Option<Box<dyn TerminalCommandExecution>>>>;
+
+/// Wraps an in-flight terminal command so dropping the observer future retires the owning session
+/// instead of leaving `commandRunning` stuck or parking the calling async executor thread.
+pub struct TerminalExecutionGuard {
+    execution: SharedCommandExecution,
+    scheduler: Arc<dyn HostRuntimeTaskSchedulerHost>,
+    cleanup: Option<Box<dyn FnOnce() + Send + 'static>>,
+    finished: bool,
+}
+
+impl TerminalExecutionGuard {
+    pub fn new(
+        execution: Box<dyn TerminalCommandExecution>,
+        scheduler: Arc<dyn HostRuntimeTaskSchedulerHost>,
+    ) -> Self {
+        Self {
+            execution: Arc::new(std::sync::Mutex::new(Some(execution))),
+            scheduler,
+            cleanup: None,
+            finished: false,
         }
-    } else {
-        Ok(())
-    };
-    runTerminalBlocking(scheduler, "terminal-command-finish", move || {
-        execution.finish(result, settled)
-    })
-    .await
+    }
+
+    /// Observes to completion; if this future is dropped early, interrupts and cleans up off-thread.
+    pub async fn observe(
+        self,
+        scheduler: Arc<dyn HostRuntimeTaskSchedulerHost>,
+        onOutput: crate::TerminalOutputCallback,
+    ) -> HostResult<TerminalCommandOutput> {
+        let mut guard = self;
+        let result = guard.runObservation(scheduler, onOutput).await;
+        guard.markFinished();
+        result
+    }
+
+    async fn runObservation(
+        &mut self,
+        scheduler: Arc<dyn HostRuntimeTaskSchedulerHost>,
+        mut onOutput: crate::TerminalOutputCallback,
+    ) -> HostResult<TerminalCommandOutput> {
+        let result = waitForCommandEvent(
+            scheduler.clone(),
+            self.timeoutMs(),
+            |context, expired| {
+                // Poll synchronously without holding the slot lock across any await.
+                let mut taken = takeExecution(&self.execution)?;
+                let polled = taken.pollOutput(context, expired, &mut |bytes| onOutput(bytes, false));
+                let mut slot = self.execution.lock().unwrap_or_else(|error| error.into_inner());
+                if slot.is_none() {
+                    *slot = Some(taken);
+                }
+                match polled {
+                    Poll::Ready(result) => Poll::Ready(result),
+                    Poll::Pending => Poll::Pending,
+                }
+            },
+        )
+        .await
+        .and_then(|receipt| onOutput(&[], true).map(|_| receipt));
+
+        let timedOut = result.as_ref().is_ok_and(|receipt| receipt.timedOut);
+        let settled = if timedOut {
+            let shared = self.execution.clone();
+            let started = runTerminalBlocking(
+                scheduler.clone(),
+                "terminal-command-interrupt",
+                move || {
+                    let mut slot = shared.lock().unwrap_or_else(|error| error.into_inner());
+                    let Some(mut execution) = slot.take() else {
+                        return Err(HostError::new("Terminal command was already released"));
+                    };
+                    drop(slot);
+                    let started = execution.beginInterrupt();
+                    let mut slot = shared.lock().unwrap_or_else(|error| error.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(execution);
+                    }
+                    Ok(started)
+                },
+            )
+            .await?;
+            match started {
+                Ok(()) => {
+                    waitForCommandEvent(scheduler.clone(), 3000, |context, expired| {
+                        match takeExecution(&self.execution) {
+                            Ok(mut execution) => {
+                                let polled = execution.pollInterrupt(context, expired);
+                                let mut slot = self.execution.lock().unwrap_or_else(|error| error.into_inner());
+                                if slot.is_none() {
+                                    *slot = Some(execution);
+                                }
+                                polled
+                            }
+                            Err(error) => Poll::Ready(Err(error)),
+                        }
+                    })
+                    .await
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            Ok(())
+        };
+
+        let shared = self.execution.clone();
+        runTerminalBlocking(scheduler, "terminal-command-finish", move || {
+            let execution = takeExecution(&shared)?;
+            execution.finish(result, settled)
+        })
+        .await
+    }
+
+    fn timeoutMs(&self) -> u64 {
+        self.execution
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|execution| execution.timeoutMs())
+            .unwrap_or(0)
+    }
+
+    fn markFinished(&mut self) {
+        self.finished = true;
+        self.cleanup = None;
+    }
+
+    /// Registers host-side cleanup (for example closing a hidden session) run off-thread on drop.
+    pub fn withCleanup(
+        mut self,
+        cleanup: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        self.cleanup = Some(Box::new(cleanup));
+        self
+    }
+}
+
+fn takeExecution(
+    shared: &SharedCommandExecution,
+) -> HostResult<Box<dyn TerminalCommandExecution>> {
+    shared
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take()
+        .ok_or_else(|| HostError::new("Terminal command is already finishing"))
+}
+
+impl Drop for TerminalExecutionGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        // Ensure final onOutput completion is attempted by normal finish only; on cancellation run
+        // registered cleanup unconditionally, since closeSession is idempotent and also retires any
+        // session currently owned by an in-flight interrupt/finish closure.
+        let execution = self.execution.clone();
+        let cleanup = self.cleanup.take();
+        let scheduler = self.scheduler.clone();
+        let interruptAndClose = move || {
+            let taken = takeExecution(&execution).ok();
+            if let Some(cleanup) = cleanup {
+                if let Some(mut exec) = taken {
+                    let _ = exec.beginInterrupt();
+                }
+                cleanup();
+            } else if let Some(mut exec) = taken {
+                let _ = exec.finish(
+                    Err(HostError::new("Terminal command observation was cancelled")),
+                    Ok(()),
+                );
+            }
+        };
+        let work: Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>> =
+            Arc::new(std::sync::Mutex::new(Some(Box::new(interruptAndClose))));
+        let fallback = work.clone();
+        if scheduler
+            .scheduleHostRuntimeTask(
+                "terminal-command-cancel-cleanup",
+                Box::new(move || {
+                    if let Some(run) = work.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        run();
+                    }
+                }),
+            )
+            .is_err()
+        {
+            let _ = std::thread::Builder::new()
+                .name("terminal-cancel-cleanup".into())
+                .spawn(move || {
+                    if let Some(run) = fallback.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        run();
+                    }
+                });
+        }
+    }
 }
 
 /// Waits only for a producer wakeup or a single absolute deadline.
@@ -482,6 +648,66 @@ mod tests {
             finished: Arc::default(),
             collected: Vec::new(),
         }
+    }
+
+    /// Dropping an in-flight hidden command runs its registered cleanup on blocking capacity,
+    /// while a completed observation never triggers cleanup.
+    #[test]
+    fn dropping_hidden_observation_cleans_up_session_off_thread() {
+        struct AsyncInlineScheduler(Scheduler);
+        impl HostRuntimeTaskSchedulerHost for AsyncInlineScheduler {
+            fn monotonicTimeMillis(&self) -> HostResult<u64> { self.0.monotonicTimeMillis() }
+            fn scheduleHostRuntimeTask(&self, name: &str, work: HostRuntimeTask) -> HostResult<()> {
+                // Spawn a fresh thread to prove guard cleanup never blocks the dropping thread inline.
+                assert!(name == "terminal-command-cancel-cleanup" || name == "terminal-command-finish");
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || { work(); let _ = tx.send(()); });
+                rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+                Ok(())
+            }
+            fn scheduleHostRuntimeAsyncTask(&self, _: &str, _: HostRuntimeAsyncTask) -> HostResult<()> { Ok(()) }
+            fn scheduleHostRuntimeCooperativeAsyncTask(&self, _: &str, _: HostRuntimeAsyncTask) -> HostResult<()> { Ok(()) }
+            fn scheduleDelayedHostRuntimeTask(&self, _: &str, _: u64, _: HostRuntimeTask) -> HostResult<()> { Ok(()) }
+            fn waitForHostRuntimeDelay(&self, _: u64) -> HostRuntimeTurnFuture {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let scheduler = Arc::new(AsyncInlineScheduler(Scheduler::default()));
+        let wake = Waker::from(Arc::new(EventWake::default()));
+        let mut context = Context::from_waker(&wake);
+
+        // 1. Cancelled observation triggers cleanup exactly once.
+        let cleaned = Arc::new(AtomicBool::new(false));
+        {
+            let command = command(0);
+            let cleanedFlag = cleaned.clone();
+            let guard = TerminalExecutionGuard::new(Box::new(command), scheduler.clone())
+                .withCleanup(move || { cleanedFlag.store(true, Ordering::SeqCst); });
+            let mut observation = Box::pin(guard.observe(scheduler.clone(), Box::new(|_, _| Ok(()))));
+            assert!(observation.as_mut().poll(&mut context).is_pending());
+            // Dropping `observation` drops `guard`, which schedules cleanup.
+            drop(observation);
+        }
+        for _ in 0..200 {
+            if cleaned.load(Ordering::SeqCst) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(cleaned.load(Ordering::SeqCst), "cancelled hidden command must run cleanup");
+
+        // 2. Completed observation never runs cleanup.
+        let cleaned2 = Arc::new(AtomicBool::new(false));
+        let cmd = command(0);
+        let output = cmd.output.clone();
+        let guard = TerminalExecutionGuard::new(Box::new(cmd), scheduler.clone())
+            .withCleanup({ let flag = cleaned2.clone(); move || { flag.store(true, Ordering::SeqCst); } });
+        let mut observation = Box::pin(guard.observe(scheduler.clone(), Box::new(|_, _| Ok(()))));
+        assert!(observation.as_mut().poll(&mut context).is_pending());
+        output.append(b"done");
+        assert!(matches!(observation.as_mut().poll(&mut context), Poll::Ready(Ok(_))));
+        drop(observation);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!cleaned2.load(Ordering::SeqCst), "completed command must not be closed as cancelled");
     }
 
     /// More pending commands than blocking workers must suspend without timers or worker work.

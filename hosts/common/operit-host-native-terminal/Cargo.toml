@@ -14,3 +14,6 @@ operit-host-native-scheduler = { path = "../operit-host-native-scheduler", defau
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

@@ -700,6 +700,22 @@ impl TerminalHost for ProfileTerminalHost {
         })
     }
 
+    /// Starts a hidden command on the exact configured profile session without blocking a worker.
+    fn beginHiddenCommand(
+        self: Arc<Self>,
+        command: String,
+        key: String,
+        timeout: u64,
+    ) -> HostResult<Option<crate::HiddenTerminalCommandHandle>> {
+        let session = self.createOrGetSession(&format!("hidden:{key}"))?;
+        let execution = self.clone().beginInSessionStreaming(session.sessionId.clone(), command, timeout)?;
+        Ok(Some(crate::HiddenTerminalCommandHandle {
+            execution,
+            sessionId: session.sessionId,
+            executorKey: key,
+        }))
+    }
+
     /// Sends text or controls through the session owner.
     fn inputInSession(
         &self,
