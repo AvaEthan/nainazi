@@ -102,8 +102,12 @@ class CoreAppUpdateBackend extends AppUpdateBackend {
   );
 
   @override
-  Future<AppUpdateRelease?> check() async {
-    final update = await _clients.application.checkApplicationUpdate();
+  Future<AppUpdateRelease?> check({bool force = false}) async {
+    // Automatic checks omit the flag so Core keeps its freshness window;
+    // a manual check sends force so the cached verdict cannot mask a new release.
+    final update = force
+        ? await _clients.application.checkApplicationUpdate(force: true)
+        : await _clients.application.checkApplicationUpdate(force: null);
     if (update == null) return null;
     return AppUpdateRelease(
       currentVersion: update.currentVersion,

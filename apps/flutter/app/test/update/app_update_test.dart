@@ -77,7 +77,7 @@ class Backend extends AppUpdateBackend {
   void Function()? onReconstructing;
   void Function(AppUpdatePreparationProgress)? onPreparationProgress;
   @override
-  Future<AppUpdateRelease?> check() async =>
+  Future<AppUpdateRelease?> check({bool force = false}) async =>
       checking == null ? availableRelease : checking!.future;
 
   /// Describes sizes for both routes without confusing the patch and final installer.

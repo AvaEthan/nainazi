@@ -122,7 +122,7 @@ abstract class AppUpdateBackend {
   /// Emits connectivity and cost from the installed client's normalized Host events.
   Stream<AppUpdateNetwork> get backgroundNetwork => const Stream.empty();
 
-  Future<AppUpdateRelease?> check();
+  Future<AppUpdateRelease?> check({bool force = false});
 
   /// Calculates both routes before any installer or patch download.
   Future<AppUpdatePlan> plan(AppUpdateRelease release);

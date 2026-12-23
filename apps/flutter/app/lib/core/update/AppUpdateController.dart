@@ -310,7 +310,7 @@ class AppUpdateController extends ChangeNotifier {
     phase = AppUpdatePhase.checking;
     _emit();
     try {
-      release = await _backend.check();
+      release = await _backend.check(force: force);
       error = null;
       phase = release == null ? AppUpdatePhase.idle : AppUpdatePhase.available;
     } catch (exception, stack) {

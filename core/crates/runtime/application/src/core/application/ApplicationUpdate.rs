@@ -149,6 +149,7 @@ impl ApplicationUpdateManager {
     pub(super) async fn check(
         &self,
         context: HostManager,
+        force: bool,
     ) -> Result<Option<ApplicationUpdateInfo>, String> {
         let scheduler = {
             let state = self.state.lock().map_err(|e| e.to_string())?;
@@ -157,9 +158,13 @@ impl ApplicationUpdateManager {
             }
             let scheduler = defaultHostRuntimeTaskSchedulerHost();
             let now = scheduler.monotonicTimeMillis().map_err(|e| e.to_string())?;
-            if state
-                .checkedAt
-                .is_some_and(|at| now.saturating_sub(at) < 6 * 60 * 60 * 1000)
+            // A manual check must reach the network; only automatic checks reuse
+            // the freshness window, otherwise a release published inside the
+            // window stays invisible until the cache expires.
+            if !force
+                && state
+                    .checkedAt
+                    .is_some_and(|at| now.saturating_sub(at) < 6 * 60 * 60 * 1000)
             {
                 return Ok(state.release.as_ref().map(Self::info));
             }
@@ -447,6 +452,26 @@ impl ApplicationUpdateManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A forced manual check must bypass the freshness window; automatic checks keep it.
+    #[tokio::test]
+    async fn forced_check_bypasses_the_freshness_cache() {
+        let scheduler = Arc::new(
+            operit_host_native_scheduler::NativeHostRuntimeTaskSchedulerHost::new(),
+        );
+        operit_host_api::HostManager::setDefaultHostRuntimeTaskSchedulerHost(scheduler.clone());
+        let manager = ApplicationUpdateManager::new();
+        {
+            let mut state = manager.state.lock().unwrap();
+            state.checkedAt = Some(scheduler.monotonicTimeMillis().unwrap());
+        }
+        // No SystemOperationHost is registered: reaching the prepare stage fails,
+        // which proves the cache did not short-circuit the forced check.
+        let forced = manager.check(HostManager::new(), true).await;
+        assert!(forced.is_err(), "forced check must reach the network preparation stage");
+        let cached = manager.check(HostManager::new(), false).await;
+        assert!(cached.unwrap().is_none(), "automatic check must reuse the fresh cached verdict");
+    }
+
     /// Operation ownership and cancellation share one update state.
     #[test]
     fn operation_guard_and_cancel_share_one_native_task() {
@@ -498,7 +523,7 @@ mod tests {
                 installation: None,
             });
         }
-        let info = manager.check(HostManager::new()).await.unwrap().unwrap();
+        let info = manager.check(HostManager::new(), false).await.unwrap().unwrap();
         assert_eq!(info.version, "2.0.0");
         let json = serde_json::to_string(&info).unwrap();
         assert!(!json.contains("private-native-url"));

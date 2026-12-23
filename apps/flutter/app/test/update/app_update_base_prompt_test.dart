@@ -54,7 +54,7 @@ class _Backend extends AppUpdateBackend {
 
   /// Models a newer release without initiating a package transfer.
   @override
-  Future<AppUpdateRelease?> check() async {
+  Future<AppUpdateRelease?> check({bool force = false}) async {
     if (failCheck) throw StateError('HTTP 403: Forbidden');
     return hasUpdate
         ? AppUpdateRelease(

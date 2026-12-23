@@ -10,6 +10,8 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 
 import '../../../../core/application/OperitBuildIdentity.dart';
+import '../../../../core/bridge/ProxyCoreRuntimeBridge.dart';
+import '../../../../core/proxy/generated/CoreProxyClients.g.dart';
 import '../../../../core/update/AppUpdateController.dart';
 import '../../../../core/update/AppUpdateModels.dart';
 import '../../../common/OperitLogoMark.dart';
@@ -171,7 +173,20 @@ class _AboutHeroContributionStageState
         packageInfo.buildNumber.trim().isEmpty) {
       throw StateError('Application package version or build number is empty.');
     }
-    return '${packageInfo.version}+${packageInfo.buildNumber}';
+    final packageVersion = '${packageInfo.version}+${packageInfo.buildNumber}';
+    // Release builds bake the full per-run version into the Core; showing it
+    // distinguishes fork builds that share one package version. Local builds
+    // without a baked release identity keep the exact package metadata.
+    try {
+      const clients = GeneratedCoreProxyClients(ProxyCoreRuntimeBridge());
+      final coreVersion = (await clients.application.coreVersion()).trim();
+      if (coreVersion.isNotEmpty && coreVersion != packageInfo.version) {
+        return coreVersion;
+      }
+    } catch (_) {
+      // The badge must still render when the Core bridge is unavailable.
+    }
+    return packageVersion;
   }
 
   _OperitMaintainer? get _activeMaintainer {

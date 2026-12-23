@@ -19,6 +19,7 @@ class UpdateBridge extends NativeSidebarBridge {
   final download = Completer<String>();
   Object? baseError;
   Object? downloadError;
+  bool forceCheck = false;
   CoreWatchRequest? watch;
 
   @override
@@ -36,6 +37,7 @@ class UpdateBridge extends NativeSidebarBridge {
         value =
             'https://github.com/AvaEthan/nainazi/releases/download/v1.1.0/operit.apk';
       case 'checkApplicationUpdate':
+        expect(request.args, {'force': forceCheck ? true : null});
         value = {
           'fullAvailable': true,
           'currentVersion': '1.0.0',
@@ -190,6 +192,9 @@ void main() {
       );
       final release = (await backend.check())!;
       expect(release.fullAvailable, isTrue);
+      bridge.forceCheck = true;
+      expect((await backend.check(force: true))!.fullAvailable, isTrue);
+      bridge.forceCheck = false;
       expect(await backend.downloadSources(), [
         'direct',
         'https://ghfast.top/',

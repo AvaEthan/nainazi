@@ -300,7 +300,7 @@ async fn startup_and_plain_chat_do_not_require_owner_or_missing_auxiliary_models
         "startup must not query the owner before Core connects"
     );
     assert_eq!(
-        application.checkApplicationUpdate().await.unwrap_err(),
+        application.checkApplicationUpdate(None).await.unwrap_err(),
         "owner package query"
     );
     assert_eq!(

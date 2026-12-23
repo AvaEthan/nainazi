@@ -899,10 +899,12 @@ impl OperitApplication {
     /// Checks the installed client using shared Rust release/channel/target rules.
     pub fn checkApplicationUpdate(
         &self,
+        force: Option<bool>,
     ) -> impl std::future::Future<Output = Result<Option<ApplicationUpdateInfo>, String>> + 'static {
         let manager = self.applicationUpdate.clone();
         let context = self.hostManager.clone();
-        async move { manager.check(context).await }
+        let force = force.unwrap_or(false);
+        async move { manager.check(context, force).await }
     }
 
     /// Observes host download progress without exposing URLs or native file paths.
