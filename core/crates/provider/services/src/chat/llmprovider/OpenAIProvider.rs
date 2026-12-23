@@ -1013,6 +1013,8 @@ impl OpenAIProvider {
         let stream_started_at = currentTimeMillis();
         let mut received_first_byte = false;
         let mut received_byte_count = 0usize;
+        let mut received_chunk_count = 0usize;
+        let mut last_byte_at = stream_started_at;
         let mut response_stream = response.bytes_stream();
         let mut decoder = SseDecoder::default();
         let receiver = self.cancel_receiver();
@@ -1031,7 +1033,26 @@ impl OpenAIProvider {
                     return Err(AiServiceError::RequestCancelled);
                 }
                 let bytes = item?;
+                let now = currentTimeMillis();
+                let silence_ms = now.saturating_sub(last_byte_at);
+                last_byte_at = now;
                 received_byte_count += bytes.len();
+                received_chunk_count += 1;
+                // Stall diagnostics: every wire chunk (including relay heartbeats)
+                // is accounted so a stuck attempt can be told from a buffering one.
+                AppLogger::v_with_level(
+                    PROVIDER_TRANSPORT_LOG_TAG,
+                    &format!(
+                        "provider.http.response.chunk providerModel={} n={} bytes={} totalBytes={} silenceMs={} hasOutput={}",
+                        provider_model,
+                        received_chunk_count,
+                        bytes.len(),
+                        received_byte_count,
+                        silence_ms,
+                        state.hasModelOutput,
+                    ),
+                    operit_util::AppLogger::VERBOSE_LEVEL_3,
+                );
                 if !received_first_byte {
                     received_first_byte = true;
                     AppLogger::v_with_level(
@@ -1096,6 +1117,23 @@ impl OpenAIProvider {
             Ok(())
         }
         .await;
+
+        if let Err(error) = &result {
+            AppLogger::v_with_level(
+                PROVIDER_TRANSPORT_LOG_TAG,
+                &format!(
+                    "provider.http.response.stream.failed providerModel={} elapsedMs={} bytes={} chunks={} silenceMs={} hasOutput={} error={}",
+                    provider_model,
+                    currentTimeMillis().saturating_sub(stream_started_at),
+                    received_byte_count,
+                    received_chunk_count,
+                    currentTimeMillis().saturating_sub(last_byte_at),
+                    state.hasModelOutput,
+                    error,
+                ),
+                operit_util::AppLogger::VERBOSE_LEVEL_3,
+            );
+        }
 
         result
     }
