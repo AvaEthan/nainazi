@@ -3285,6 +3285,8 @@
   "appUpdateRestartInstall": "重启并安装",
   "appUpdateReopenInstaller": "重新打开安装器",
   "appUpdateRestartUpdate": "重启并更新",
+  "appUpdateMeteredDownloadTitle": "移动数据自动下载更新",
+  "appUpdateMeteredDownloadSubtitle": "Wi-Fi 下始终自动预下载；关闭后移动网络等待 Wi-Fi，仍可手动更新。",
   "appUpdateSelectOriginalInstaller": "请选择当时安装此应用的原始安装包。校验通过后，将下载增量补丁并合并为新版本安装包。",
   "appUpdateProcessingHelp": "正在本机处理更新文件，生成安装包可能需要一些时间。你可以后台更新，稍后点击 Operit 标志查看进度。",
   "appUpdateDownloadHelp": "下载完成后会校验并保留安装包，等待你确认更新。你可以关闭此窗口，稍后点击 Operit 标志查看进度。",

@@ -71,11 +71,15 @@ class _AppUpdateBadgeState extends State<AppUpdateBadge> {
 
   /// Waits for a mounted navigator and coalesces progress and layout notifications.
   void _scheduleUpdatePrompt() {
-    if (_promptScheduled || !_controller.hasUnpromptedUpdate) return;
+    if (_promptScheduled || !_controller.hasUnpromptedReadyUpdate) return;
     _promptScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _promptScheduled = false;
-      if (!mounted || Navigator.maybeOf(context) == null) return;
+      if (!mounted ||
+          Navigator.maybeOf(context) == null ||
+          !_controller.hasUnpromptedReadyUpdate) {
+        return;
+      }
       unawaited(
         showAppUpdateDialog(context, controller: _controller, automatic: true),
       );

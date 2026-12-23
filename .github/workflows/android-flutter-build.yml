@@ -305,7 +305,7 @@ jobs:
       - name: Run focused Flutter regressions
         working-directory: apps/flutter/app
         shell: pwsh
-        run: fvm flutter test test/structured_message_part_renderer_test.dart
+        run: fvm flutter test test/structured_message_part_renderer_test.dart test/update/
 
       - name: Upload Android artifacts
         uses: actions/upload-artifact@v4

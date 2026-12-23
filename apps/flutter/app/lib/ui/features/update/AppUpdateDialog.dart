@@ -27,7 +27,8 @@ Future<void> showAppUpdateDialog(
   try {
     await showDialog<void>(
       context: context,
-      barrierDismissible: false,
+      // Automatic reminders may be dismissed by tapping outside; manual views keep an explicit close.
+      barrierDismissible: automatic,
       builder: (_) => AppUpdateDialog(
         controller: selectedController,
         requireConfirmation:

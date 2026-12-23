@@ -3412,6 +3412,8 @@
   "appUpdateRestartInstall": "Restart and install",
   "appUpdateReopenInstaller": "Reopen installer",
   "appUpdateRestartUpdate": "Restart and update",
+  "appUpdateMeteredDownloadTitle": "Auto-download on mobile data",
+  "appUpdateMeteredDownloadSubtitle": "Wi-Fi always pre-downloads updates. When off, mobile data waits for Wi-Fi; you can still update manually.",
   "appUpdateSelectOriginalInstaller": "Select the original installer used to install this app. Once verified, the incremental patch will be downloaded and applied to create the new installer.",
   "appUpdateProcessingHelp": "Update files are being processed on this device. Creating the installer may take a while. You can continue in the background and select the Operit logo later to check progress.",
   "appUpdateDownloadHelp": "After downloading, the installer is verified and kept until you confirm the update. You can close this window and select the Operit logo later to check progress.",

@@ -299,46 +299,62 @@ void main() {
       }
     },
   );
-  test('30 MB and unknown sizes wait for unmetered networking', () async {
-    for (final mode in [AppUpdateMode.incremental, AppUpdateMode.full]) {
-      for (final size in [30000000, 30000001, null]) {
-        final network = StreamController<AppUpdateNetwork>.broadcast();
-        final backend = Backend()
-          ..mode = mode
-          ..fullBytes = size
-          ..incrementalBytes = size
-          ..network = network.stream;
-        final controller = AppUpdateController(backend: backend);
-        await controller.check();
-        network.add(AppUpdateNetwork.restricted);
-        await Future<void>.delayed(Duration.zero);
-        expect(controller.phase, AppUpdatePhase.available);
-        expect(backend.downloads, 0);
-        network.add(AppUpdateNetwork.restricted);
-        await Future<void>.delayed(Duration.zero);
-        expect(backend.plans, 1);
-        network.add(AppUpdateNetwork.unmetered);
-        await Future<void>.delayed(Duration.zero);
-        expect(controller.phase, AppUpdatePhase.ready);
-        expect(backend.downloads, 1);
-        controller.dispose();
-        await network.close();
+  test('large and unknown sizes follow the mobile-data switch', () async {
+    for (final allowed in [true, false]) {
+      for (final mode in [AppUpdateMode.incremental, AppUpdateMode.full]) {
+        for (final size in [30000000, null]) {
+          final network = StreamController<AppUpdateNetwork>.broadcast();
+          final backend = Backend()
+            ..mode = mode
+            ..fullBytes = size
+            ..incrementalBytes = size
+            ..network = network.stream;
+          final controller = AppUpdateController(
+            backend: backend,
+            loadSettings: () async => <String, Object?>{
+              'metered_download_v1': allowed,
+            },
+            saveSettings: (values) async {},
+          );
+          await controller.check();
+          network.add(AppUpdateNetwork.restricted);
+          await Future<void>.delayed(Duration.zero);
+          if (allowed) {
+            expect(controller.phase, AppUpdatePhase.ready);
+            expect(backend.downloads, 1);
+          } else {
+            expect(controller.phase, AppUpdatePhase.available);
+            expect(backend.downloads, 0);
+            network.add(AppUpdateNetwork.unmetered);
+            await Future<void>.delayed(Duration.zero);
+            expect(controller.phase, AppUpdatePhase.ready);
+            expect(backend.downloads, 1);
+          }
+          controller.dispose();
+          await network.close();
+        }
       }
     }
   });
   test(
-    'missing originals apply the threshold to the selected full package',
+    'missing originals follow the mobile-data switch on the full package',
     () async {
-      for (final size in [29999999, 120000000]) {
+      for (final allowed in [true, false]) {
         final backend = Backend()
           ..mode = AppUpdateMode.needsBase
-          ..fullBytes = size
+          ..fullBytes = 120000000
           ..network = Stream.value(AppUpdateNetwork.restricted);
-        final controller = AppUpdateController(backend: backend);
+        final controller = AppUpdateController(
+          backend: backend,
+          loadSettings: () async => <String, Object?>{
+            'metered_download_v1': allowed,
+          },
+          saveSettings: (values) async {},
+        );
         await controller.check();
         await Future<void>.delayed(Duration.zero);
         expect(controller.plan!.mode, AppUpdateMode.full);
-        expect(backend.downloads, size < 30000000 ? 1 : 0);
+        expect(backend.downloads, allowed ? 1 : 0);
         expect(backend.installs, 0);
         controller.dispose();
       }
@@ -759,34 +775,31 @@ void main() {
   );
 
   testWidgets(
-    'discovery prompts once across sidebars and layout changes, and a later release prompts again',
+    'discovery stays silent, a ready package prompts once, and layout changes never re-prompt',
     (tester) async {
-      final backend = Backend()..checking = Completer<AppUpdateRelease?>();
-      final controller = AppUpdateController(backend: backend);
+      final network = StreamController<AppUpdateNetwork>.broadcast();
+      final backend = Backend()
+        ..checking = Completer<AppUpdateRelease?>()
+        ..downloadPending = Completer<String>()
+        ..network = network.stream;
+      final controller = AppUpdateController(
+        backend: backend,
+        loadSettings: () async => <String, Object?>{},
+        saveSettings: (values) async {},
+      );
       unawaited(controller.checkAtStartup());
       await tester.pumpWidget(updateApp(controller));
       await tester.pump();
       expect(find.byType(AppUpdateDialog), findsNothing);
       backend.checking!.complete(release);
       await tester.pumpAndSettle();
-      expect(find.byType(AppUpdateDialog), findsOneWidget);
-      expect(find.text('发现新版本'), findsOneWidget);
-      expect(find.text(release.releaseNotes), findsOneWidget);
-      expect(find.text('立即更新'), findsOneWidget);
+      // Discovery only surfaces the badge; it never interrupts with a dialog.
+      expect(find.byType(AppUpdateDialog), findsNothing);
+      expect(find.byKey(const ValueKey('app-update-badge')), findsNWidgets(2));
       expect(backend.plans, 0);
       expect(backend.downloads, 0);
       expect(backend.installs, 0);
-      await tester.tap(find.text('取消'));
-      await tester.pumpAndSettle();
       backend.checking = null;
-      await controller.check(force: true);
-      await tester.pumpWidget(updateApp(controller, collapsed: true));
-      await tester.pumpAndSettle();
-      expect(find.byType(AppUpdateDialog), findsNothing);
-      await tester.pumpWidget(const SizedBox());
-      await tester.pumpWidget(updateApp(controller));
-      await tester.pumpAndSettle();
-      expect(find.byType(AppUpdateDialog), findsNothing);
       backend.availableRelease = AppUpdateRelease(
         currentVersion: release.currentVersion,
         version: '1.2.0',
@@ -794,22 +807,39 @@ void main() {
       );
       await controller.check(force: true);
       await tester.pumpAndSettle();
+      expect(find.byType(AppUpdateDialog), findsNothing);
+      // Mobile data pre-downloads while the user allows it.
+      network.add(AppUpdateNetwork.restricted);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(backend.downloads, 1);
+      expect(find.byType(AppUpdateDialog), findsNothing);
+      backend.downloadPending!.complete('fixture-update-receipt');
+      await tester.pumpAndSettle();
+      // The verified installer earns exactly one reminder for this version.
       expect(find.byType(AppUpdateDialog), findsOneWidget);
+      expect(find.text('重启并更新'), findsOneWidget);
       expect(find.text('1.2.0'), findsOneWidget);
-      expect(find.text('本次更新内容'), findsNothing);
       await tester.tap(find.text('取消'));
       await tester.pumpAndSettle();
+      await tester.pumpWidget(updateApp(controller, collapsed: true));
+      await tester.pumpAndSettle();
+      expect(find.byType(AppUpdateDialog), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(updateApp(controller));
+      await tester.pumpAndSettle();
+      expect(find.byType(AppUpdateDialog), findsNothing);
+      // The badge still opens the install view manually.
       await tester.tap(find.byKey(const ValueKey('app-update-badge')).first);
       await tester.pumpAndSettle();
       expect(find.byType(AppUpdateDialog), findsOneWidget);
-      expect(backend.downloads, 0);
-      await tester.tap(find.text('立即更新'));
-      await tester.pumpAndSettle();
-      expect(backend.downloads, 1);
+      expect(find.text('重启并更新'), findsOneWidget);
+      expect(backend.installs, 0);
       await tester.tap(find.text('关闭'));
       await tester.pumpAndSettle();
       await tester.pumpWidget(const SizedBox());
       controller.dispose();
+      await network.close();
       expect(tester.takeException(), isNull);
     },
   );
@@ -822,7 +852,10 @@ void main() {
     await controller.checkAtStartup();
     await tester.pumpWidget(updateApp(controller));
     await tester.pumpAndSettle();
+    expect(find.byType(AppUpdateDialog), findsNothing);
     expect(backend.downloads, 0);
+    await tester.tap(find.byKey(const ValueKey('app-update-badge')).first);
+    await tester.pumpAndSettle();
     await tester.tap(find.text('立即更新'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
@@ -843,7 +876,11 @@ void main() {
     (tester) async {
       final backend = Backend()
         ..network = Stream.value(AppUpdateNetwork.unmetered);
-      final controller = AppUpdateController(backend: backend);
+      final controller = AppUpdateController(
+        backend: backend,
+        loadSettings: () async => <String, Object?>{},
+        saveSettings: (values) async {},
+      );
       await controller.check();
       await tester.pump();
       expect(controller.phase, AppUpdatePhase.ready);
@@ -919,6 +956,9 @@ void main() {
       final controller = AppUpdateController(backend: backend);
       await controller.checkAtStartup();
       await tester.pumpWidget(updateApp(controller, textScale: textScale));
+      await tester.pumpAndSettle();
+      expect(find.byType(AppUpdateDialog), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('app-update-badge')).first);
       await tester.pumpAndSettle();
       expect(find.text('立即更新').hitTestable(), findsOneWidget);
       expect(find.text('取消').hitTestable(), findsOneWidget);
@@ -1148,6 +1188,10 @@ void main() {
         });
       }
 
+      expect(find.byType(AppUpdateDialog), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('app-update-badge')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
       expect(find.byType(AppUpdateDialog), findsOneWidget);
       expect(find.text('立即更新'), findsOneWidget);
       await capture('update-available-dialog');

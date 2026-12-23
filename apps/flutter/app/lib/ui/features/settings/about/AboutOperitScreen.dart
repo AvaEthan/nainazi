@@ -98,7 +98,13 @@ class AboutOperitScreen extends StatelessWidget {
                     SatinSectionCard(
                       title: l10n.aboutUpdateSection,
                       icon: Icons.system_update_alt_rounded,
-                      children: const <Widget>[_AboutUpdateAction()],
+                      children: const <Widget>[
+                        _AboutUpdateAction(),
+                        Padding(
+                          padding: EdgeInsets.only(top: 8),
+                          child: _AboutMeteredDownloadAction(),
+                        ),
+                      ],
                     ),
                   if (wideCards)
                     const Row(
@@ -1320,6 +1326,92 @@ class _AboutUpdateAction extends StatelessWidget {
                               ? scheme.primary
                               : scheme.onSurfaceVariant,
                         ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Lets the user decide whether background downloads may use mobile data.
+class _AboutMeteredDownloadAction extends StatelessWidget {
+  const _AboutMeteredDownloadAction();
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    final controller =
+        AppUpdateScope.maybeOf(context) ?? AppUpdateController.instance;
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        final theme = Theme.of(context);
+        final scheme = theme.colorScheme;
+        final satin = SettingsSatinPalette.of(theme);
+        final isDark = theme.brightness == Brightness.dark;
+        final allowed = controller.meteredDownloadAllowed;
+        return Material(
+          color: Colors.transparent,
+          child: InkWell(
+            onTap: () => controller.setMeteredDownloadAllowed(!allowed),
+            borderRadius: BorderRadius.circular(11),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 200),
+              decoration: BoxDecoration(
+                color: _aboutSurfaceFill(theme, satin, hovered: false),
+                borderRadius: BorderRadius.circular(11),
+                border: Border.all(color: satin.trackBorder, width: 0.85),
+              ),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              child: Row(
+                children: <Widget>[
+                  Container(
+                    width: 32,
+                    height: 32,
+                    decoration: BoxDecoration(
+                      color: scheme.primary.withValues(
+                        alpha: isDark ? 0.16 : 0.11,
+                      ),
+                      borderRadius: BorderRadius.circular(9),
+                    ),
+                    child: Icon(
+                      Icons.network_cell_rounded,
+                      size: 17,
+                      color: scheme.primary,
+                    ),
+                  ),
+                  const SizedBox(width: 11),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Text(
+                          l10n.appUpdateMeteredDownloadTitle,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 13.5,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          l10n.appUpdateMeteredDownloadSubtitle,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Switch(
+                    value: allowed,
+                    onChanged: controller.setMeteredDownloadAllowed,
+                  ),
                 ],
               ),
             ),

@@ -1,14 +1,37 @@
 // ignore_for_file: file_names
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
 import '../../l10n/AppLocalization.dart';
 import '../application/OperitBuildIdentity.dart';
+import '../bridge/ProxyCoreRuntimeBridge.dart';
 import '../logging/ClientLogger.dart';
+import '../proxy/generated/CoreProxyClients.g.dart';
 import 'AppUpdateModels.dart';
 import 'AppUpdateBasePicker.dart';
 import 'CoreAppUpdateBackend.dart';
+
+/// Stores prompt acknowledgements and the mobile-data choice between sessions.
+const String _settingsFileName = 'app_update.preferences.json';
+const String _keyPromptedVersions = 'prompted_versions_v1';
+const String _keyMeteredDownload = 'metered_download_v1';
+const GeneratedCoreProxyClients _settingsClients = GeneratedCoreProxyClients(
+  ProxyCoreRuntimeBridge(),
+);
+
+Future<Map<String, Object?>> _loadUpdateSettings() =>
+    _settingsClients.preferencesPreferenceStorageManager.getPreferences(
+      fileName: _settingsFileName,
+      keys: const <String>[_keyPromptedVersions, _keyMeteredDownload],
+    );
+
+Future<void> _saveUpdateSettings(Map<String, Object?> values) =>
+    _settingsClients.preferencesPreferenceStorageManager.setPreferences(
+      fileName: _settingsFileName,
+      values: values,
+    );
 
 /// Owns one check/download across expanded and collapsed sidebars and dialogs.
 class AppUpdateController extends ChangeNotifier {
@@ -19,9 +42,15 @@ class AppUpdateController extends ChangeNotifier {
     Future<String?> Function() pickBase = pickAppUpdateBase,
     Future<void> Function(String) deleteSelection =
         deleteAppUpdateBaseSelection,
+    Future<Map<String, Object?>> Function()? loadSettings,
+    Future<void> Function(Map<String, Object?>)? saveSettings,
   }) : _backend = backend,
        _pickBase = pickBase,
-       _deleteSelection = deleteSelection;
+       _deleteSelection = deleteSelection,
+       _loadSettings = loadSettings ?? _loadUpdateSettings,
+       _saveSettings = saveSettings ?? _saveUpdateSettings {
+    unawaited(_restoreSettings());
+  }
 
   static final instance = AppUpdateController(
     backend: CoreAppUpdateBackend(),
@@ -31,6 +60,8 @@ class AppUpdateController extends ChangeNotifier {
   final AppUpdateBackend _backend;
   final Future<String?> Function() _pickBase;
   final Future<void> Function(String) _deleteSelection;
+  final Future<Map<String, Object?>> Function() _loadSettings;
+  final Future<void> Function(Map<String, Object?>) _saveSettings;
   AppUpdatePlan? plan;
   AppUpdatePhase phase = AppUpdatePhase.idle;
   AppUpdateRelease? release;
@@ -46,6 +77,8 @@ class AppUpdateController extends ChangeNotifier {
   String? downloadSource;
   bool changingDownloadOptions = false;
   final Set<String> _promptedVersions = <String>{};
+  bool _settingsLoaded = false;
+  bool _meteredDownloadAllowed = true;
   bool _disposed = false;
   bool _startupCheckAttempted = false;
   bool _cancelRequested = false;
@@ -126,9 +159,94 @@ class AppUpdateController extends ChangeNotifier {
   bool get hasUnpromptedUpdate =>
       release != null && !_promptedVersions.contains(release!.version);
 
+  /// A verified installer earns exactly one automatic reminder per version.
+  bool get hasUnpromptedReadyUpdate =>
+      _settingsLoaded &&
+      release != null &&
+      packageReceipt != null &&
+      !_promptedVersions.contains(release!.version);
+
+  /// Whether background preparation may use metered (mobile-data) connections.
+  bool get meteredDownloadAllowed => _meteredDownloadAllowed;
+
   void markUpdatePrompted() {
     final selected = release;
-    if (selected != null) _promptedVersions.add(selected.version);
+    if (selected == null || !_promptedVersions.add(selected.version)) return;
+    _trimPromptedVersions();
+    unawaited(_persistSettings());
+  }
+
+  /// Applies the mobile-data choice to waiting and active background transfers.
+  void setMeteredDownloadAllowed(bool allowed) {
+    if (_meteredDownloadAllowed == allowed) return;
+    _meteredDownloadAllowed = allowed;
+    _emit();
+    unawaited(_persistSettings());
+    if (_disposed) return;
+    if (!allowed &&
+        _background &&
+        !_cancelRequested &&
+        _network == AppUpdateNetwork.restricted &&
+        phase != AppUpdatePhase.planning) {
+      _backgroundAttempt = null;
+      _cancelRequested = true;
+      unawaited(_cancelBackground());
+    }
+    if (allowed && _network != AppUpdateNetwork.offline) {
+      if (!_cancelRequested) _backgroundAttempt = null;
+      unawaited(_prefetch());
+    }
+  }
+
+  /// Keeps the acknowledgement history bounded while preserving recent versions.
+  void _trimPromptedVersions() {
+    while (_promptedVersions.length > 50) {
+      _promptedVersions.remove(_promptedVersions.first);
+    }
+  }
+
+  /// Restores acknowledgements and the mobile-data choice before any reminder.
+  Future<void> _restoreSettings() async {
+    try {
+      final values = await _loadSettings();
+      final raw = values[_keyPromptedVersions];
+      if (raw is String) {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          _promptedVersions.addAll(decoded.whereType<String>());
+          _trimPromptedVersions();
+        }
+      }
+      final metered = values[_keyMeteredDownload];
+      if (metered is bool) _meteredDownloadAllowed = metered;
+    } catch (exception, stack) {
+      // A missing or unreadable preference file must not block update reminders.
+      ClientLogger.w(
+        'Update preferences load failed',
+        tag: 'AppUpdate',
+        error: exception,
+        stackTrace: stack,
+      );
+    } finally {
+      _settingsLoaded = true;
+      _emit();
+    }
+  }
+
+  Future<void> _persistSettings() async {
+    try {
+      await _saveSettings(<String, Object?>{
+        _keyPromptedVersions: jsonEncode(_promptedVersions.toList()),
+        _keyMeteredDownload: _meteredDownloadAllowed,
+      });
+    } catch (exception, stack) {
+      ClientLogger.w(
+        'Update preferences save failed',
+        tag: 'AppUpdate',
+        error: exception,
+        stackTrace: stack,
+      );
+    }
   }
 
   bool get busy => switch (phase) {
@@ -217,17 +335,10 @@ class AppUpdateController extends ChangeNotifier {
     await check();
   }
 
-  /// Allows any connection below 30 MB, using the selected route's total transfer size.
-  bool get _backgroundAllowed {
-    if (_network == AppUpdateNetwork.offline) return false;
-    if (_network == AppUpdateNetwork.unmetered) return true;
-    final bytes = switch (plan?.mode) {
-      AppUpdateMode.incremental => plan!.incrementalBytes,
-      AppUpdateMode.full => plan!.fullBytes,
-      _ => null,
-    };
-    return bytes != null && bytes >= 0 && bytes < 30000000;
-  }
+  /// Wi-Fi always prepares updates; metered connections follow the user's choice.
+  bool get _backgroundAllowed =>
+      _network != AppUpdateNetwork.offline &&
+      (_network == AppUpdateNetwork.unmetered || _meteredDownloadAllowed);
 
   /// Cancels only transfers that the new connection cannot carry automatically.
   void _networkChanged(AppUpdateNetwork network) {

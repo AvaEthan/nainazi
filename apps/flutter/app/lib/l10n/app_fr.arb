@@ -3391,6 +3391,8 @@
   "appUpdateRestartInstall": "Redémarrer et installer",
   "appUpdateReopenInstaller": "Rouvrir le programme d’installation",
   "appUpdateRestartUpdate": "Redémarrer et mettre à jour",
+  "appUpdateMeteredDownloadTitle": "Téléchargement auto en données mobiles",
+  "appUpdateMeteredDownloadSubtitle": "Le Wi-Fi pré-télécharge toujours les mises à jour. Si désactivé, les données mobiles attendent le Wi-Fi ; la mise à jour manuelle reste possible.",
   "appUpdateSelectOriginalInstaller": "Sélectionnez le programme d’installation utilisé à l’origine. Une fois celui-ci vérifié, le correctif incrémentiel sera téléchargé et appliqué pour créer le nouveau programme d’installation.",
   "appUpdateProcessingHelp": "Les fichiers sont traités sur cet appareil. La création du programme d’installation peut prendre du temps. Vous pouvez poursuivre en arrière-plan et sélectionner le logo Operit pour suivre la progression.",
   "appUpdateDownloadHelp": "Après le téléchargement, le programme d’installation est vérifié et conservé jusqu’à votre confirmation. Vous pouvez fermer cette fenêtre et sélectionner le logo Operit pour suivre la progression.",
