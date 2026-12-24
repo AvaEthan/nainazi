@@ -1798,7 +1798,7 @@ fn buildAndroidSystemShellProcess(
             format!("PROOT_TMP_DIR={}", if transport == ShellTransport::Shizuku { "/data/local/tmp".into() } else { tmpDir.to_string_lossy() })]);
         // Enter the private cwd through the live document syscalls. PRoot's initial
         // native chdir can silently fall back to /, where no user command may run.
-        let mut args = vec![proot.to_string_lossy().into_owned(), "--kill-on-exit".into(), format!("--operit-document-fs={endpoint}"),
+        let mut args = vec![proot.to_string_lossy().into_owned(), format!("--operit-document-fs={endpoint}"), "--kill-on-exit".into(),
             "-r".into(), "/".into(), "-w".into()];
         if workspace.is_some() {
             args.extend(["/".into(), "/system/bin/sh".into(), "-c".into(),
@@ -2030,6 +2030,7 @@ fn parseTracerPid(status: &str) -> i32 {
 }
 
 /// Reads the starttime field (22) from `/proc/<pid>/stat` to reject PID reuse.
+#[cfg(any(target_os = "android", test))]
 fn readPidStarttime(pid: i32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     parseProcStat(pid, &stat).map(|record| record.starttime)
