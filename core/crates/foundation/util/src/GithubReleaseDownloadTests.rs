@@ -106,6 +106,16 @@ impl RuntimeStorageHost for MemoryStorage {
             .cloned()
             .ok_or_else(|| HostError::new("missing fixture file"))
     }
+    /// Reads a bounded slice of a committed virtual file.
+    fn readBytesRange(&self, path: &str, offset: u64, length: usize) -> HostResult<Vec<u8>> {
+        let guard = self.files.lock().unwrap();
+        let bytes = guard
+            .get(path)
+            .ok_or_else(|| HostError::new("missing fixture file"))?;
+        let start = (offset as usize).min(bytes.len());
+        let end = start.saturating_add(length).min(bytes.len());
+        Ok(bytes[start..end].to_vec())
+    }
     /// Writes fixture files into the virtual storage map.
     fn writeBytes(&self, path: &str, content: &[u8]) -> HostResult<()> {
         self.files

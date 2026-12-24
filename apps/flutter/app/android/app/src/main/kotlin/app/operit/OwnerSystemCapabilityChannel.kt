@@ -175,6 +175,7 @@ class OwnerSystemCapabilityChannel(
         }
     private val locationReader = AndroidLocationReader(activity)
     private val packageOperations = AndroidPackageOperations(activity, uiServer, uiAutomation)
+    private val selfUpdateVerificationReport: String? = packageOperations.consumeSelfUpdateVerification()
     private val bluetoothClassicSockets = ConcurrentHashMap<String, BluetoothSocket>()
     private val bluetoothClassicServers = ConcurrentHashMap<String, BluetoothServerSocket>()
     private val bluetoothBleSessions = ConcurrentHashMap<String, BluetoothBleSession>()
@@ -2613,6 +2614,12 @@ class OwnerSystemCapabilityChannel(
             cachedMediaProjectionCaptureManager = null
             cachedMediaProjection = null
             null
+        }
+    }
+    init {
+        selfUpdateVerificationReport?.let { report ->
+            if (report.startsWith("静默安装未生效")) app.operit.util.AppLogger.e("SelfUpdate", report)
+            else app.operit.util.AppLogger.i("SelfUpdate", report)
         }
     }
 }

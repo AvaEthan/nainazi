@@ -9,12 +9,16 @@ import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Process
+import android.os.ParcelFileDescriptor
 import android.provider.Settings
-import app.operit.core.tools.system.AndroidPrivilegedCommandExecutor
-import app.operit.core.tools.system.AndroidPrivilegedCommandTarget
 import java.io.File
+import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import moe.shizuku.server.IShizukuService
 import org.json.JSONArray
 import org.json.JSONObject
+import rikka.shizuku.Shizuku
 
 /** Android package operations invoked through the owner interaction channel. */
 internal class AndroidPackageOperations(
@@ -59,6 +63,12 @@ internal class AndroidPackageOperations(
         require(file.isAbsolute && file.isFile && file.canRead()) { "APK is not a readable absolute file: $path" }
         val info = pm.getPackageArchiveInfo(file.absolutePath, 0)
             ?: throw IllegalArgumentException("File is not a valid APK: $path")
+        if (info.packageName == context.packageName && AndroidPrivilegeAuthorization.isShizukuAuthorized()) {
+            // Explicit path selection at entry: when Shizuku is authorized we take ONLY the silent shell
+            // path. Failures are surfaced verbatim to the update UI (never silently falling back to the
+            // system installer, which masks bugs in the new path).
+            return installSelfWithPrivilegedPm(file, info.longVersionCode)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !pm.canRequestPackageInstalls()) {
             context.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${context.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -70,6 +80,100 @@ internal class AndroidPackageOperations(
         return result("install_app", info.packageName, context.getString(app.operit.R.string.operit_confirm_system_installer))
             .put("installState", "installer_opened")
     }
+
+    /**
+     * Installs an update for this app silently through an authorized Shizuku shell.
+     *
+     * Never falls back to another installer on failure: any staging or launch failure throws with the
+     * concrete reason. Returns `restart_required` (not `completed`) because `pm install` has not run
+     * yet — the caller stops its gateway and exits cleanly before the detached script installs.
+     *
+     * The APK is staged into /data/local/tmp (readable by shell) via Shizuku stdin because the
+     * shell user cannot read the app's private storage. Installation and relaunch then run in a
+     * detached session so killing this app during replacement cannot abort the follow-up launch.
+     */
+    private fun installSelfWithPrivilegedPm(file: File, targetVersionCode: Long): JSONObject {
+        val server = Shizuku.getBinder() ?: throw IllegalStateException("Shizuku 已授权但 binder 不可用，未执行静默安装")
+        val pkgManager = context.packageManager
+        val currentVersionCode = pkgManager.getPackageInfo(context.packageName, 0).longVersionCode
+        check(targetVersionCode > currentVersionCode) {
+            "拒绝安装非更高版本 APK（目标 versionCode=$targetVersionCode，当前=$currentVersionCode）"
+        }
+        val token = UUID.randomUUID().toString().replace("-", "").take(12)
+        val stagedApk = "/data/local/tmp/.operit-update-$token.apk"
+        val logFile = "/data/local/tmp/.operit-update-$token.log"
+        val pkg = context.packageName
+
+        // Stage the APK through a Shizuku-owned process stdin into /data/local/tmp.
+        val copyService = Executors.newCachedThreadPool()
+        try {
+            val copyProcess = IShizukuService.Stub.asInterface(server).newProcess(
+                arrayOf("/system/bin/sh", "-c", "cat > '$stagedApk' && chmod 644 '$stagedApk'"),
+                null, "/",
+            )
+            try {
+                val stderrFuture = copyService.submit<String> {
+                    ParcelFileDescriptor.AutoCloseInputStream(copyProcess.errorStream).use { stream ->
+                        stream.readBytes().toString(Charsets.UTF_8)
+                    }
+                }
+                val copyFuture = copyService.submit {
+                    file.inputStream().use { input ->
+                        ParcelFileDescriptor.AutoCloseOutputStream(copyProcess.outputStream).use { output ->
+                            input.copyTo(output, 256 * 1024)
+                            output.flush()
+                        }
+                    }
+                    true
+                }
+                copyFuture.get(120, TimeUnit.SECONDS)
+                val exitFuture = copyService.submit<Int> { copyProcess.waitFor() }
+                val exitCode = exitFuture.get(30, TimeUnit.SECONDS)
+                val stderrText = stderrFuture.get(5, TimeUnit.SECONDS)
+                check(exitCode == 0) { "Failed to stage APK for shell installation (exit=$exitCode): $stderrText" }
+            } finally {
+                runCatching { copyProcess.destroy() }
+            }
+        } finally {
+            copyService.shutdownNow()
+        }
+
+        // Detached session (setsid): survives Shizuku client cleanup and app process death.
+        val statusFile = "/data/local/tmp/.operit-update-status-$pkg.log"
+        // The detached script records PM_EXIT and target versionCode outside the app sandbox so a
+        // restarted process can verify whether installation actually succeeded.
+        val installScript = "echo 'START:$targetVersionCode' > '$statusFile'; " +
+            "sleep 3; " +
+            "/system/bin/pm install -r -d '$stagedApk' > '$logFile' 2>&1; " +
+            "__rc=$?; echo PM_EXIT:$__rc >> '$logFile'; " +
+            "if [ $__rc -eq 0 ]; then echo 'OK:$targetVersionCode' >> '$statusFile'; else echo 'FAIL:$__rc' >> '$statusFile'; fi; " +
+            "/system/bin/monkey -p '$pkg' -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; " +
+            "rm -f '$stagedApk'"
+        val launchCommand = "setsid /system/bin/sh -c ${shellQuote(installScript)} </dev/null >/dev/null 2>&1 &"
+        val launcherProcess = IShizukuService.Stub.asInterface(server).newProcess(
+            arrayOf("/system/bin/sh", "-c", launchCommand),
+            null, "/",
+        )
+        try {
+            launcherProcess.outputStream.close()
+            ParcelFileDescriptor.AutoCloseInputStream(launcherProcess.errorStream).use { it.readBytes() }
+            val code = launcherProcess.waitFor()
+            check(code == 0) { "Failed to launch detached pm install script (exit=$code)" }
+        } finally {
+            runCatching { launcherProcess.destroy() }
+        }
+
+        // Persist intent for post-restart verification (best-effort read on next launch).
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putLong(PREF_PENDING_VERSION_CODE, targetVersionCode)
+            .putString(PREF_STATUS_PATH, statusFile)
+            .putLong(PREF_STARTED_AT, System.currentTimeMillis())
+            .commit()
+        return result("install_app", pkg, "静默安装脚本已启动（后台执行，完成后自动重启回到新版）；正在准备退出当前进程…")
+            .put("installState", "restart_required")
+    }
+
+    private fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
     /** Reports success only after system confirmation and package removal verification. */
     private fun uninstall(name: String): JSONObject {
@@ -155,4 +259,43 @@ internal class AndroidPackageOperations(
 
     private fun isSystem(info: ApplicationInfo): Boolean =
         info.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+
+    companion object {
+        private const val PREFS_NAME = "operit_self_update_verify"
+        private const val PREF_PENDING_VERSION_CODE = "pending_version_code"
+        private const val PREF_STATUS_PATH = "status_path"
+        private const val PREF_STARTED_AT = "started_at"
+    }
+
+    /**
+     * Post-restart verification: if a silent self-update was launched previously, verify the running
+     * app's versionCode matches the recorded target and the external PM_EXIT log is clean.
+     * Clears the pending record once settled. Returns null when there is nothing to report.
+     */
+    fun consumeSelfUpdateVerification(): String? {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val pending = prefs.getLong(PREF_PENDING_VERSION_CODE, 0L)
+        if (pending <= 0L) return null
+        val current = context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode
+        val statusPath = prefs.getString(PREF_STATUS_PATH, "") ?: ""
+        val statusFile = java.io.File(statusPath)
+        val statusText = when {
+            !statusFile.exists() -> ""
+            !statusFile.canRead() -> "STATUS_FILE_UNREADABLE"
+            else -> statusFile.readText(Charsets.UTF_8)
+        }
+        val settled = current == pending || statusText.contains("FAIL:")
+        if (!settled) {
+            if (System.currentTimeMillis() - prefs.getLong(PREF_STARTED_AT, 0L) < 10 * 60 * 1000L) {
+                return "上次静默安装仍在后台进行中（目标 versionCode=$pending，当前=$current）"
+            }
+        }
+        prefs.edit().clear().apply()
+        return if (current == pending) {
+            "静默安装已验证成功：当前版本 versionCode=$current 与目标一致"
+        } else {
+            val snippet = if (statusText == "STATUS_FILE_UNREADABLE") "无权限读取状态文件 $statusPath" else statusText.ifBlank { "安装状态文件尚未写入（后台脚本可能未完成）" }.trim()
+            "静默安装未生效：目标 versionCode=$pending，重启后仍为 $current。状态日志：$snippet"
+        }
+    }
 }

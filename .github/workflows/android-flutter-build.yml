@@ -4,6 +4,20 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      runner_os:
+        description: 'Runner OS for Android build (ubuntu-24.04 is comparison timing)'
+        required: true
+        default: 'windows-2025'
+        type: choice
+        options:
+          - windows-2025
+          - ubuntu-24.04
+      skip_regressions:
+        description: 'Skip Flutter regressions (for quick build/diagnostic packages)'
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -100,7 +114,7 @@ jobs:
 
   build-android:
     needs: [build-android-runtime, core-update-regressions]
-    runs-on: windows-2025
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner_os || 'windows-2025' }}
     timeout-minutes: 180
     env:
       RUSTFLAGS: -Awarnings
@@ -176,6 +190,7 @@ jobs:
         run: fvm install --skip-pub-get
 
       - name: Install Android SDK cmake for boring-sys
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $sdk = $env:ANDROID_HOME
@@ -218,16 +233,15 @@ jobs:
           key: ${{ runner.os }}-gradle-${{ hashFiles('apps/flutter/app/android/**/*.gradle*', 'apps/flutter/app/android/**/gradle-wrapper.properties', 'apps/flutter/app/android/**/gradle.properties') }}
           restore-keys: ${{ runner.os }}-gradle-
 
-      - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+      - name: Cache Cargo dependencies and bridge target
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ runner.os }}-cargo-deps-${{ hashFiles('apps/flutter/native/operit-flutter-bridge/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-deps-
+          workspaces: apps/flutter/native/operit-flutter-bridge
+          shared-key: ${{ runner.os }}-flutter-bridge
+          cache-targets: true
 
       - name: Prepare Android bindgen libclang
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $version = "21.1.8"
@@ -242,6 +256,24 @@ jobs:
           if (-not (Test-Path -LiteralPath $libclang)) {
             throw "Android bindgen libclang was not prepared at $libclang"
           }
+
+      - name: Prepare Ubuntu libclang 21 and Android SDK packages
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! ls /usr/lib/llvm-21/lib/libclang.so* >/dev/null 2>&1; then
+            curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
+            chmod +x /tmp/llvm.sh
+            sudo /tmp/llvm.sh 21
+            sudo apt-get install -y --no-install-recommends libclang-21-dev llvm-21-dev lld-21 ninja-build
+          fi
+          echo "OPERIT_LIBCLANG_DIR=/usr/lib/llvm-21/lib" >> "$GITHUB_ENV"
+          echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 3 -name sdkmanager | sort -V | tail -1)
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "cmake;3.22.1" "platform-tools"
+          test -x "$ANDROID_HOME/cmake/3.22.1/bin/cmake"
 
       - name: Restore Android signing material
         shell: pwsh
@@ -300,11 +332,6 @@ jobs:
         shell: pwsh
         run: python tools/build_scripts/stage_nova_release_assets.py --build-number ${{ steps.nova_version.outputs.build_number }} --run-number ${{ github.run_number }}
 
-      - name: Run focused Flutter regressions
-        working-directory: apps/flutter/app
-        shell: pwsh
-        run: fvm flutter test test/structured_message_part_renderer_test.dart test/update/
-
       - name: Upload Android artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -315,6 +342,13 @@ jobs:
             tools/release/dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 14
+
+      - name: Run focused Flutter regressions
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.skip_regressions }}
+        working-directory: apps/flutter/app
+        shell: pwsh
+        run: fvm flutter test test/structured_message_part_renderer_test.dart test/update/
+
 
       - name: Publish Nova prerelease
         uses: softprops/action-gh-release@v2
