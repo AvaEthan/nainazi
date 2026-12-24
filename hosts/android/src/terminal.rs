@@ -113,7 +113,8 @@ type AndroidPtyCommandOutput = Arc<operit_host_api::TerminalCommand::TerminalCom
 
 /// Keeps remote process ownership distinct from local child PIDs.
 enum AndroidPtyProcess {
-    Local(AndroidPid, Vec<String>),
+    /// Local child pid, privilege prefix (empty for non-root), and fork-time starttime.
+    Local(AndroidPid, Vec<String>, Option<u64>),
     Shizuku(i32),
     Termux(TermuxControl),
 }
@@ -761,7 +762,9 @@ impl TerminalHost for AndroidTerminalHost {
 
     fn closeSession(&self, sessionId: &str) -> HostResult<TerminalCloseOutput> {
         let normalizedSessionId = nonBlank(sessionId, "session_id")?;
-        self.closePtySession(&normalizedSessionId)?;
+        // Idempotent: a timeout guard or repeated close must succeed even after the
+        // session was already retired by another close path.
+        let _ = self.closePtySession(&normalizedSessionId);
         Ok(TerminalCloseOutput {
             sessionId: normalizedSessionId.clone(),
             success: true,
@@ -1624,6 +1627,7 @@ fn buildAndroidProotPtyCommand(
         Some(workingDir),
         rootfs,
         mounts,
+        true,
     )?;
     command.env("TERM", "xterm-256color");
     command.env("PS1", "$PWD $ ");
@@ -1794,7 +1798,7 @@ fn buildAndroidSystemShellProcess(
             format!("PROOT_TMP_DIR={}", if transport == ShellTransport::Shizuku { "/data/local/tmp".into() } else { tmpDir.to_string_lossy() })]);
         // Enter the private cwd through the live document syscalls. PRoot's initial
         // native chdir can silently fall back to /, where no user command may run.
-        let mut args = vec![proot.to_string_lossy().into_owned(), format!("--operit-document-fs={endpoint}"),
+        let mut args = vec![proot.to_string_lossy().into_owned(), "--kill-on-exit".into(), format!("--operit-document-fs={endpoint}"),
             "-r".into(), "/".into(), "-w".into()];
         if workspace.is_some() {
             args.extend(["/".into(), "/system/bin/sh".into(), "-c".into(),
@@ -1962,13 +1966,14 @@ fn startAndroidPtyProcess(
     {
         let writer = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
         if writer < 0 {
-            let _ = terminateAndroidPtyProcess(&AndroidPtyProcess::Local(pid, command.rootArguments.clone()));
+            let _ = terminateAndroidPtyProcess(&AndroidPtyProcess::Local(pid, command.rootArguments.clone(), readPidStarttime(pid)));
             unsafe {
                 libc::close(fd);
             }
             return Err(HostError::new("Could not duplicate Android PTY writer"));
         }
-        Ok((AndroidPtyProcess::Local(pid, command.rootArguments.clone()), fd, writer))
+        let starttime = readPidStarttime(pid);
+        Ok((AndroidPtyProcess::Local(pid, command.rootArguments.clone(), starttime), fd, writer))
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -1991,7 +1996,10 @@ fn requiredPtyInteger(value: &serde_json::Value, key: &str) -> HostResult<i32> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProcRecord {
     pid: i32,
+    ppid: i32,
     pgrp: i32,
+    sid: i32,
+    starttime: u64,
     tracer_pid: i32,
 }
 
@@ -2003,9 +2011,12 @@ struct ProcRecord {
 fn parseProcStat(pid: i32, stat: &str) -> Option<ProcRecord> {
     let close = stat.rfind(')')?;
     let fields: Vec<&str> = stat.get(close + 1..)?.split_whitespace().collect();
-    // fields[0]=state(3) fields[1]=ppid(4) fields[2]=pgrp(5)
+    // fields[0]=state(3) fields[1]=ppid(4) fields[2]=pgrp(5) fields[3]=session(6) fields[19]=starttime(22)
+    let ppid = fields.get(1)?.parse::<i32>().ok()?;
     let pgrp = fields.get(2)?.parse::<i32>().ok()?;
-    Some(ProcRecord { pid, pgrp, tracer_pid: 0 })
+    let sid = fields.get(3)?.parse::<i32>().ok()?;
+    let starttime = fields.get(19)?.parse::<u64>().ok()?;
+    Some(ProcRecord { pid, ppid, pgrp, sid, starttime, tracer_pid: 0 })
 }
 
 /// Reads `TracerPid:` from `/proc/<pid>/status`; 0 means untraced.
@@ -2018,30 +2029,75 @@ fn parseTracerPid(status: &str) -> i32 {
     0
 }
 
-/// Computes the kill set for a session leader: its own process group plus every
-/// task it traces.
+/// Reads the starttime field (22) from `/proc/<pid>/stat` to reject PID reuse.
+fn readPidStarttime(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parseProcStat(pid, &stat).map(|record| record.starttime)
+}
+
+/// Computes the kill set for a session leader:
+/// 1. the leader itself (only if its starttime still matches, so a recycled PID is never killed);
+/// 2. direct ptrace tracees (`TracerPid == leader`);
+/// 3. every member of the leader's POSIX session (`sid == leader`), which survives reparenting
+///    to PID 1 after the leader exits;
+/// 4. transitive PPID descendants of any matched process (covers children that called `setsid`
+///    while a parent is still alive).
 ///
-/// proot is a ptrace tracer. Killing only the tracer detaches its guests, which
-/// are then reparented to PID 1 and keep running (observed: a `bash -c` busy
-/// loop at ~99% CPU for hours after the session reported a successful close).
-/// Guests normally share the tracer's process group, but a guest that calls
-/// setpgid escapes it, so tracees are collected explicitly as well.
-///
-/// Returns (process groups to signal, individual pids to signal). The leader pid
-/// itself is always included so a leader that already left its group is covered.
-fn sessionKillTargets(leader: i32, records: &[ProcRecord]) -> (Vec<i32>, Vec<i32>) {
-    let mut pids: Vec<i32> = vec![leader];
+/// Returns (process groups to signal, individual pids to signal). Group signals are guarded
+/// against signalling the caller's own group or a group whose leader is outside the kill set.
+fn sessionKillTargets(
+    leader: i32,
+    expectedStarttime: Option<u64>,
+    records: &[ProcRecord],
+) -> (Vec<i32>, Vec<i32>) {
+    if leader <= 0 {
+        return (Vec::new(), Vec::new());
+    }
+    // Even if the leader PID has been recycled by an unrelated process, members of the original
+    // session (sid == leader) or process group (pgrp == leader) may still be orphaned and alive.
+    // Recycled leader identity only forbids signalling `leader` itself or its tracer subtree.
+    let leader_recycled = expectedStarttime.is_some_and(|expected| {
+        records.iter().any(|r| r.pid == leader && r.starttime != expected)
+    });
+    // The leader itself may only be signalled if it is still present in the snapshot
+    // with its original starttime. Once reaped its PID can belong to another process;
+    // in that case `leader` is only an anchor for sid/pgrp/tracer/PPID matching below.
+    let leader_alive = records.iter().any(|r| {
+        r.pid == leader && expectedStarttime.map_or(true, |expected| r.starttime == expected)
+    });
+    let mut pids: Vec<i32> = Vec::new();
+    let mut frontier: Vec<i32> = Vec::new();
+    let push = |pid: i32, pids: &mut Vec<i32>, frontier: &mut Vec<i32>| {
+        if pid > 0 && !pids.contains(&pid) {
+            pids.push(pid);
+            frontier.push(pid);
+        }
+    };
+    if leader_alive {
+        push(leader, &mut pids, &mut frontier);
+    } else {
+        frontier.push(leader);
+    }
     for record in records {
-        if record.pid != leader && record.tracer_pid == leader && !pids.contains(&record.pid) {
-            pids.push(record.pid);
+        if (record.pid == leader && leader_alive)
+            || (record.tracer_pid == leader && !leader_recycled)
+            || (record.sid == leader && record.pid != leader)
+            || (record.pgrp == leader && record.pid != leader)
+        {
+            push(record.pid, &mut pids, &mut frontier);
         }
     }
-    // Group signalling is an optimisation for descendants that are neither the
-    // leader nor a direct tracee (e.g. a shell's own children). It is only safe
-    // when the group's leader is provably part of this session: proot remaps
-    // group ids inside the guest namespace, so a guest can report the *caller's*
-    // group. Signalling that blindly kills unrelated sessions (observed on
-    // device: the calling shell died with SIGKILL).
+    // Expand PPID descendants to a fixed point.
+    while !frontier.is_empty() {
+        let mut next = Vec::new();
+        for record in records {
+            if frontier.contains(&record.ppid) && !pids.contains(&record.pid) {
+                push(record.pid, &mut pids, &mut next);
+            }
+        }
+        frontier = next;
+    }
+
     let mut groups: Vec<i32> = Vec::new();
     let own_group = unsafe { libc::getpgrp() };
     for record in records {
@@ -2062,14 +2118,18 @@ fn sessionKillTargets(leader: i32, records: &[ProcRecord]) -> (Vec<i32>, Vec<i32
     (groups, pids)
 }
 
-/// Signals the session's process groups and tracees before the leader is reaped.
+
+/// Signals the session's process groups and remaining members from a fresh snapshot.
 ///
 /// Errors are deliberately swallowed per target: a task can exit between the
 /// /proc scan and the signal, and one ESRCH must not abort the rest of the cleanup.
 #[cfg(target_os = "android")]
-unsafe fn signalAndroidSessionTree(leader: i32, rootArguments: &[String]) {
+unsafe fn signalAndroidSessionTree(leader: i32, rootArguments: &[String], expectedStarttime: Option<u64>) {
     let records = collectProcRecords();
-    let (groups, pids) = sessionKillTargets(leader, &records);
+    let (groups, pids) = sessionKillTargets(leader, expectedStarttime, &records);
+    if pids.is_empty() {
+        return;
+    }
     if let Some((su, arguments)) = rootArguments.split_first() {
         // Root path: one su invocation covering groups and individual pids.
         let mut script = String::new();
@@ -2118,41 +2178,80 @@ fn terminateAndroidPtyProcess(process: &AndroidPtyProcess) -> HostResult<()> {
                 serde_json::json!({"operation": "close", "pid": pid}),
             )?;
         }
-        AndroidPtyProcess::Local(pid, rootArguments) => {
+        AndroidPtyProcess::Local(pid, rootArguments, cachedStarttime) => {
             #[cfg(target_os = "android")]
             unsafe {
-                let mut status = 0;
-                // A reaped PID can already belong to an unrelated process.
                 let pid = *pid;
-                loop {
+                if pid <= 0 {
+                    return Ok(());
+                }
+                let expectedStarttime = (*cachedStarttime).or_else(|| readPidStarttime(pid));
+                let mut status = 0;
+                // As long as waitpid(WNOHANG) reports 0 for this child, the kernel guarantees
+                // `pid` is still our un-reaped child and cannot be recycled. Once reaped
+                // (here, earlier in pollPidExitCode, or ECHILD), never signal `pid` itself.
+                let leader_running = loop {
                     match libc::waitpid(pid, &mut status, libc::WNOHANG) {
-                        0 => break,
-                        result if result == pid => return Ok(()),
-                        _ => {}
+                        0 => break true,
+                        result if result == pid => break false,
+                        _ => {
+                            let error = std::io::Error::last_os_error();
+                            match error.raw_os_error() {
+                                Some(libc::EINTR) => continue,
+                                _ => break false, // ECHILD: already reaped by pollPtyExitCode
+                            }
+                        }
                     }
-                    let error = std::io::Error::last_os_error();
-                    match error.raw_os_error() {
-                        Some(libc::EINTR) => continue,
-                        Some(libc::ECHILD) => return Ok(()),
-                        _ => return Err(error.into()),
+                };
+                if leader_running {
+                    // 1. Ask proot to clean up its own tracees gracefully first. proot ignores
+                    //    SIGTERM/SIGINT but handles SIGQUIT by killing every tracee in its internal
+                    //    list before exiting through atexit(kill_all_tracees). SIGKILL first would
+                    //    skip both and orphan every guest process.
+                    libc::kill(pid, libc::SIGQUIT);
+                    let mut waitedMs = 0u64;
+                    while waitedMs < 500 {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        waitedMs += 25;
+                        match libc::waitpid(pid, &mut status, libc::WNOHANG) {
+                            0 => continue,
+                            result if result == pid => break,
+                            _ => {
+                                let error = std::io::Error::last_os_error();
+                                if error.raw_os_error() == Some(libc::EINTR) {
+                                    continue;
+                                }
+                                break; // ECHILD or terminal wait error: leader is gone
+                            }
+                        }
                     }
                 }
-                // Kill the whole session tree first: proot is a ptrace tracer and
-                // its guests survive the tracer's death, get reparented to PID 1
-                // and keep running. Signalling only `pid` used to leave an orphaned
-                // `bash -c` burning a core after the close reported success.
-                signalAndroidSessionTree(pid, rootArguments);
-                while libc::waitpid(pid, &mut status, 0) < 0 {
-                    let error = std::io::Error::last_os_error();
-                    match error.raw_os_error() {
-                        Some(libc::EINTR) => continue,
-                        Some(libc::ECHILD) => break,
-                        _ => return Err(error.into()),
+                // 2. Sweep survivors even when the leader was already reaped (ECHILD) or exited
+                //    on its own. Descendants that kept the session id or PPID chain are still
+                //    found in /proc; the leader PID itself is excluded unless still un-reaped.
+                signalAndroidSessionTree(pid, rootArguments, expectedStarttime);
+                // 3. Reap leader if it is still our child; escalate to SIGKILL if SIGQUIT was ignored.
+                let still_child = loop {
+                    let r = libc::waitpid(pid, &mut status, libc::WNOHANG);
+                    if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    break r;
+                };
+                if still_child == 0 {
+                    libc::kill(pid, libc::SIGKILL);
+                    while libc::waitpid(pid, &mut status, 0) < 0 {
+                        let error = std::io::Error::last_os_error();
+                        match error.raw_os_error() {
+                            Some(libc::EINTR) => continue,
+                            Some(libc::ECHILD) => break,
+                            _ => break,
+                        }
                     }
                 }
             }
             #[cfg(not(target_os = "android"))]
-            let _ = (pid, rootArguments);
+            let _ = (pid, rootArguments, cachedStarttime);
         }
     }
     Ok(())
@@ -2343,7 +2442,7 @@ fn forkPtyExecve(
             readAndroidPtyLaunchFailure(reader, command)
         };
         if let Err(error) = launch {
-            let _ = terminateAndroidPtyProcess(&AndroidPtyProcess::Local(pid, command.rootArguments.clone()));
+            let _ = terminateAndroidPtyProcess(&AndroidPtyProcess::Local(pid, command.rootArguments.clone(), readPidStarttime(pid)));
             unsafe {
                 libc::close(masterFd);
             }
@@ -2426,7 +2525,7 @@ fn forkPipeExecve(command: &AndroidPtyCommand) -> HostResult<(AndroidPid, RawFd,
         libc::close(stderrPipe[1]);
         for fd in [stdoutPipe[0], stderrPipe[0]] {
             if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
-                let _ = terminateAndroidPtyProcess(&AndroidPtyProcess::Local(pid, Vec::new()));
+                let _ = terminateAndroidPtyProcess(&AndroidPtyProcess::Local(pid, Vec::new(), readPidStarttime(pid)));
                 libc::close(stdoutPipe[0]);
                 libc::close(stderrPipe[0]);
                 return Err(HostError::new("Could not mark Android exec pipes close-on-exec"));
@@ -2584,7 +2683,7 @@ fn pollPidExitCode(process: &mut AndroidPtyProcess) -> HostResult<Option<i32>> {
                 None => Err(HostError::new("Missing Shizuku terminal exit code")),
             };
         }
-        AndroidPtyProcess::Local(pid, _) => *pid,
+        AndroidPtyProcess::Local(pid, ..) => *pid,
     };
     #[cfg(not(target_os = "android"))]
     {
@@ -2683,12 +2782,16 @@ pub fn androidPrivilegedPtyOperation(request: &str) -> HostResult<String> {
             json!({"pid": pid, "stdoutFd": stdoutFd, "stderrFd": stderrFd})
         }
         Some("poll") => {
-            json!({"exitCode": pollPidExitCode(&mut AndroidPtyProcess::Local(requiredPtyInteger(&request, "pid")?, Vec::new()))?})
+            let pid = requiredPtyInteger(&request, "pid")?;
+            json!({"exitCode": pollPidExitCode(&mut AndroidPtyProcess::Local(pid, Vec::new(), readPidStarttime(pid)))?})
         }
         Some("close") => {
-            terminateAndroidPtyProcess(&AndroidPtyProcess::Local(requiredPtyInteger(
-                &request, "pid",
-            )?, Vec::new()))?;
+            let pid = requiredPtyInteger(&request, "pid")?;
+            terminateAndroidPtyProcess(&AndroidPtyProcess::Local(
+                pid,
+                Vec::new(),
+                request.get("starttime").and_then(|v| v.as_u64()).or_else(|| readPidStarttime(pid)),
+            ))?;
             json!({})
         }
         Some("resize") => {
@@ -3071,20 +3174,24 @@ mod tests {
         assert_eq!(writePtyBytesWith(|_| panic!("empty input must not write"), b"").unwrap(), 0);
     }
 
-    /// proot guests share the leader's group; the kill set must cover the group.
+    fn proc(pid: i32, ppid: i32, pgrp: i32, sid: i32) -> ProcRecord {
+        ProcRecord { pid, ppid, pgrp, sid, starttime: 1000 + pid as u64, tracer_pid: 0 }
+    }
+
+    /// proot guests share the leader's session and group; the kill set must cover both.
     #[test]
-    fn session_kill_targets_cover_the_leader_group() {
-        let records = vec![
-            ProcRecord { pid: 100, pgrp: 100, tracer_pid: 0 },
-            ProcRecord { pid: 101, pgrp: 100, tracer_pid: 100 },
-            ProcRecord { pid: 102, pgrp: 100, tracer_pid: 100 },
-            ProcRecord { pid: 900, pgrp: 900, tracer_pid: 0 },
+    fn session_kill_targets_cover_the_leader_session() {
+        let mut records = vec![
+            proc(100, 1, 100, 100),
+            proc(101, 100, 100, 100),
+            proc(102, 100, 100, 100),
+            proc(900, 1, 900, 900),
         ];
-        let (groups, pids) = sessionKillTargets(100, &records);
-        // Group 100 is led by the session leader itself, so it is safe.
+        records[1].tracer_pid = 100;
+        records[2].tracer_pid = 100;
+        let (groups, pids) = sessionKillTargets(100, Some(1100), &records);
         assert_eq!(groups, vec![100]);
         assert_eq!(pids, vec![100, 101, 102]);
-        // An unrelated session must never be signalled.
         assert!(!pids.contains(&900));
         assert!(!groups.contains(&900));
     }
@@ -3093,11 +3200,9 @@ mod tests {
     /// signalled only because the tracee itself leads that group.
     #[test]
     fn session_kill_targets_follow_tracees_that_left_the_group() {
-        let records = vec![
-            ProcRecord { pid: 100, pgrp: 100, tracer_pid: 0 },
-            ProcRecord { pid: 777, pgrp: 777, tracer_pid: 100 },
-        ];
-        let (groups, pids) = sessionKillTargets(100, &records);
+        let mut records = vec![proc(100, 1, 100, 100), proc(777, 1, 777, 777)];
+        records[1].tracer_pid = 100;
+        let (groups, pids) = sessionKillTargets(100, Some(1100), &records);
         assert_eq!(groups, vec![100, 777]);
         assert_eq!(pids, vec![100, 777]);
     }
@@ -3106,14 +3211,14 @@ mod tests {
     /// a foreign group must be killed by pid only, never by that group.
     #[test]
     fn session_kill_targets_never_signal_a_foreign_group() {
-        let records = vec![
-            ProcRecord { pid: 100, pgrp: 100, tracer_pid: 0 },
-            // Guest claims group 4805, which belongs to an unrelated live shell.
-            ProcRecord { pid: 101, pgrp: 4805, tracer_pid: 100 },
-            ProcRecord { pid: 4805, pgrp: 4805, tracer_pid: 0 },
-            ProcRecord { pid: 4806, pgrp: 4805, tracer_pid: 4805 },
+        let mut records = vec![
+            proc(100, 1, 100, 100),
+            proc(101, 100, 4805, 100),
+            proc(4805, 1, 4805, 4805),
+            proc(4806, 4805, 4805, 4805),
         ];
-        let (groups, pids) = sessionKillTargets(100, &records);
+        records[1].tracer_pid = 100;
+        let (groups, pids) = sessionKillTargets(100, Some(1100), &records);
         assert_eq!(groups, vec![100]);
         assert_eq!(pids, vec![100, 101]);
         assert!(!groups.contains(&4805));
@@ -3121,22 +3226,84 @@ mod tests {
         assert!(!pids.contains(&4806));
     }
 
-    /// A leader missing from the snapshot still yields its own pid, never a guess.
+    /// Regression for orphaned grep/sleep: the leader is ALREADY reaped (missing
+    /// from /proc), but its children were reparented to PID 1 keeping sid == leader.
     #[test]
-    fn session_kill_targets_without_leader_record_signal_only_the_leader() {
-        let records = vec![ProcRecord { pid: 500, pgrp: 500, tracer_pid: 42 }];
-        let (groups, pids) = sessionKillTargets(100, &records);
-        assert!(groups.is_empty());
-        assert_eq!(pids, vec![100]);
+    fn session_kill_targets_sweep_orphans_after_leader_reaped() {
+        let own = unsafe { libc::getpgrp() };
+        let records = vec![
+            proc(101, 1, 100, 100), // reparented child, keeps session id
+            proc(102, 101, 102, 102), // child called setsid, still reachable via PPID
+            proc(900, 1, own, own), // unrelated process in caller's own group
+        ];
+        let (groups, pids) = sessionKillTargets(100, Some(1100), &records);
+        // Reaped leader 100 is NOT in pids (PID may be recycled), but orphans are still swept.
+        assert_eq!(pids, vec![101, 102]);
+        assert!(!groups.contains(&100));
+        assert!(!groups.contains(&own));
+        assert!(!pids.contains(&900));
     }
 
-    /// `comm` may contain spaces and parentheses; pgrp must still parse.
+    /// A recycled leader PID belonging to another process is never signalled.
+    #[test]
+    fn session_kill_targets_refuse_recycled_leader_pid() {
+        let records = vec![proc(100, 1, 100, 100)]; // starttime 1100
+        let (groups, pids) = sessionKillTargets(100, Some(999999), &records);
+        assert!(groups.is_empty());
+        assert!(pids.is_empty());
+        // With orphaned original session members present, sweep them without touching PID 100.
+        let mut rec2 = vec![proc(100, 1, 555, 555), proc(101, 1, 101, 100)]; // 100 now in foreign group 555
+        rec2[1].tracer_pid = 100; // tracer of NEW process 100, not original session
+        let (g2, p2) = sessionKillTargets(100, Some(999999), &rec2);
+        assert_eq!(p2, vec![101]);
+        assert_eq!(g2, vec![101]); // only orphan's own group 101; never group 100 or 555
+        assert!(!g2.contains(&100));
+        assert!(!g2.contains(&555));
+    }
+
+    /// PPID descendants are swept transitively even when their session id differs.
+    #[test]
+    fn session_kill_targets_follows_ppid_descendants() {
+        let records = vec![
+            proc(100, 1, 100, 100),
+            proc(101, 100, 101, 101),
+            proc(102, 101, 102, 102),
+            proc(500, 1, 500, 500),
+        ];
+        let (_, pids) = sessionKillTargets(100, Some(1100), &records);
+        assert_eq!(pids, vec![100, 101, 102]);
+    }
+
+    /// A leader missing from the snapshot is never signalled itself (PID may be recycled),
+    /// while its surviving session orphans (sid == leader, even reparented to 1) are swept.
+    #[test]
+    fn session_kill_targets_missing_leader_never_signals_recycled_pid() {
+        let records = vec![
+            proc(100, 1, 100, 100), // starttime defaults to 1100 != expected 7777 -> recycled PID
+            proc(101, 1, 101, 100), // orphaned session member (reparented to 1, keeps sid=100)
+            ProcRecord { pid: 500, ppid: 1, pgrp: 500, sid: 500, starttime: 50, tracer_pid: 42 },
+        ];
+        let (groups, pids) = sessionKillTargets(100, Some(7777), &records);
+        assert!(!pids.contains(&100), "recycled leader pid must never be signalled");
+        assert!(!groups.contains(&100));
+        assert_eq!(pids, vec![101]);
+        assert_eq!(groups, vec![101]); // orphan leads its own group 101; group 100 is never signalled
+        assert!(!groups.contains(&100));
+
+        let (_, pids_none) = sessionKillTargets(100, None, &[ProcRecord { pid: 500, ppid: 1, pgrp: 500, sid: 500, starttime: 50, tracer_pid: 42 }]);
+        assert!(pids_none.is_empty());
+    }
+
+    /// `comm` may contain spaces and parentheses; pgrp, ppid, sid and starttime must still parse.
     #[test]
     fn proc_stat_parses_comm_with_spaces_and_parens() {
-        let stat = "123 (bash (weird) name) S 1 123 123 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0";
+        let stat = "123 (bash (weird) name) S 45 123 123 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 77777 0 0";
         let record = parseProcStat(123, stat).unwrap();
         assert_eq!(record.pid, 123);
+        assert_eq!(record.ppid, 45);
         assert_eq!(record.pgrp, 123);
+        assert_eq!(record.sid, 123);
+        assert_eq!(record.starttime, 77777);
         assert!(parseProcStat(1, "garbage").is_none());
     }
 
@@ -3148,5 +3315,4 @@ mod tests {
         assert_eq!(parseTracerPid("PPid:\t1\n"), 0);
         assert_eq!(parseTracerPid("TracerPid:\tnope\n"), 0);
     }
-
 }
