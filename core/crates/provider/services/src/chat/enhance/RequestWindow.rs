@@ -31,6 +31,24 @@ impl PreparedRequestWindow {
         self.appendHistory(history);
     }
 
+    /// Resets incremental counters after a hook rewrote earlier history turns in place.
+    pub(in crate::chat) fn resetHistory(&mut self) {
+        self.historyLength = 0;
+        self.historyCounts = ContextWindowBreakdown::default();
+    }
+
+    /// Exposes counted tool-result tokens for window regression tests.
+    #[cfg(test)]
+    pub(in crate::chat) fn countedToolResultTokens(&self) -> i64 {
+        self.historyCounts.toolResultTokens
+    }
+
+    /// Exposes tracked history length for window regression tests.
+    #[cfg(test)]
+    pub(in crate::chat) fn countedHistoryLength(&self) -> usize {
+        self.historyLength
+    }
+
     /// Counts only turns appended since the previous provider request.
     pub(in crate::chat) fn appendHistory(&mut self, history: &[PromptTurn]) {
         count_history(
