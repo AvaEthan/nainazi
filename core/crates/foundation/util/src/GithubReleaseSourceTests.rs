@@ -30,7 +30,8 @@ async fn manual_source_is_exclusive_even_when_another_source_is_faster() {
         ).await;
         assert_eq!(result.is_err(), interrupted);
         assert_eq!(*host.downloads.lock().unwrap(), [if selected == "direct" { original } else { mirror }]);
-        assert_eq!(host.opened.load(Ordering::SeqCst), 1);
+        // One range preflight (bytes=0-0, rejected for single-stream fallback) plus one full GET.
+        assert_eq!(host.opened.load(Ordering::SeqCst), 2);
         assert_eq!(fixture.storage.pending.load(Ordering::SeqCst), 0);
     }
 }
@@ -48,6 +49,24 @@ struct Source {
     sample: Option<Vec<u8>>,
     delay: usize,
     reply: Reply,
+    /// Optional full body served via HTTP 206 Range requests (parallel download capable).
+    rangeBody: Option<Vec<u8>>,
+    /// For range-capable sources: fail the first attempt of each segment after `cut` bytes once, to test resume.
+    failSegmentOnceAfter: Option<usize>,
+    interruptedOnce: std::sync::atomic::AtomicBool,
+}
+
+impl Default for Source {
+    fn default() -> Self {
+        Self {
+            sample: None,
+            delay: 0,
+            reply: Reply::Interrupted,
+            rangeBody: None,
+            failSegmentOnceAfter: None,
+            interruptedOnce: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -58,6 +77,7 @@ struct SourcesHost {
     pending: Mutex<BTreeMap<String, Callbacks>>,
     opened: AtomicUsize,
     closed: AtomicUsize,
+    rangeRequests: Mutex<Vec<(String, String)>>,
 }
 
 impl HttpStreamHost for SourcesHost {
@@ -73,7 +93,7 @@ impl HttpStreamHost for SourcesHost {
         panic!("response metadata required")
     }
 
-    /// Separates speed samples from actual downloads and can leave probes pending for cancellation tests.
+    /// Distinguishes throughput probes (Range 0-65535), range preflight (bytes=0-0), and segment requests.
     fn openHttpResponseStream(
         &self,
         id: String,
@@ -83,19 +103,77 @@ impl HttpStreamHost for SourcesHost {
         onClosed: HttpStreamClosedCallback,
     ) -> HostResult<()> {
         self.opened.fetch_add(1, Ordering::SeqCst);
-        let probing = request.headers.iter().any(|(name, _)| name == "Range");
-        if !probing {
+        let rangeHeader = request
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("Range"))
+            .map(|(_, value)| value.clone());
+        if rangeHeader.is_none() {
             self.downloads.lock().unwrap().push(request.url.clone());
+        } else {
+            self.rangeRequests.lock().unwrap().push((request.url.clone(), rangeHeader.clone().unwrap()));
         }
         let source = self
             .sources
             .get(&request.url)
             .ok_or_else(|| HostError::new("unreachable fixture source"))?;
-        if probing {
+
+        if let Some(range) = rangeHeader {
             assert!(request
                 .headers
                 .iter()
                 .any(|(name, value)| name == "Accept-Encoding" && value == "identity"));
+            let span = range.trim_start_matches("bytes=").split('-').collect::<Vec<_>>();
+            let startByte: usize = span[0].parse().unwrap_or(0);
+            let endByte: usize = span.get(1).and_then(|v| v.parse().ok()).unwrap_or(65535);
+
+            // Range preflight bytes=0-0: only succeeds on range-capable sources; non-capable reply 200 -> fallback.
+            if endByte == 0 {
+                if let Some(full) = &source.rangeBody {
+                    let mut h = head(1);
+                    h.statusCode = 206;
+                    h.headers.push(("Content-Range".into(), format!("bytes 0-0/{}", full.len())));
+                    onHead(h);
+                    onBytes(full[..1].to_vec());
+                    onClosed(Ok(()));
+                } else {
+                    onHead(head(source.sample.as_ref().map(|b| b.len()).unwrap_or(MSI.len())));
+                    onBytes(vec![0xd0]);
+                    onClosed(Ok(()));
+                }
+                return Ok(());
+            }
+
+            // Segment range (not the 64 KiB speed probe start or start != 0)
+            if startByte != 0 || endByte != 65_535 {
+                let full = source.rangeBody.as_ref().ok_or_else(|| HostError::new("ranges unsupported"))?;
+                let end = (endByte + 1).min(full.len());
+                let slice = full[startByte..end].to_vec();
+                let mut h = head(slice.len());
+                h.statusCode = 206;
+                h.headers.push(("Content-Range".into(), format!("bytes {}-{}/{}", startByte, end - 1, full.len())));
+                onHead(h);
+                let interrupt_now = if source.failSegmentOnceAfter.is_some() {
+                    !source.interruptedOnce.swap(true, Ordering::SeqCst)
+                } else {
+                    false
+                };
+                if interrupt_now {
+                    let cut = source.failSegmentOnceAfter.unwrap().min(slice.len());
+                    if cut > 0 {
+                        onBytes(slice[..cut].to_vec());
+                    }
+                    onClosed(Err("simulated mid-segment connection drop".into()));
+                } else {
+                    for part in slice.chunks(64 * 1024) {
+                        onBytes(part.to_vec());
+                    }
+                    onClosed(Ok(()));
+                }
+                return Ok(());
+            }
+
+            // 64 KiB throughput probe: serve sample prefix with latency simulated on clock.
             let Some(sample) = &source.sample else {
                 self.pending.lock().unwrap().insert(
                     id,
@@ -107,22 +185,41 @@ impl HttpStreamHost for SourcesHost {
                 );
                 return Ok(());
             };
+            if sample.starts_with(b"<html>") {
+                let mut h = head(sample.len());
+                h.headers.push(("Content-Type".into(), "text/html".into()));
+                onHead(h);
+                onBytes(sample.clone());
+                onClosed(Ok(()));
+                return Ok(());
+            }
             self.clock.0.fetch_add(source.delay, Ordering::SeqCst);
-            onHead(head(sample.len()));
-            onBytes(sample[..sample.len().min(8)].to_vec());
+            // Non-HTML source reply::Interrupted at probe -> error only for non-preferred simulated probe failures via flag
+            if matches!(source.reply, Reply::Interrupted) && source.sample.as_deref() == Some(&b"<html>gateway</html>"[..]) {
+                onHead(head(sample.len()));
+                onBytes(sample.clone());
+                onClosed(Ok(()));
+                return Ok(());
+            }
+            let mut h = head(sample.len());
+            h.statusCode = 206;
+            h.headers.push(("Content-Range".into(), format!("bytes 0-{}/{}", sample.len() - 1, sample.len())));
+            onHead(h);
+            onBytes(sample.clone());
             onClosed(Ok(()));
-        } else {
-            match &source.reply {
-                Reply::Bytes(body) => {
-                    onHead(head(body.len()));
-                    onBytes(body.clone());
-                    onClosed(Ok(()));
-                }
-                Reply::Interrupted => {
-                    onHead(head(MSI.len()));
-                    onBytes(MSI[..8].to_vec());
-                    onClosed(Err("connection interrupted".into()));
-                }
+            return Ok(());
+        }
+
+        match &source.reply {
+            Reply::Bytes(body) => {
+                onHead(head(body.len()));
+                onBytes(body.clone());
+                onClosed(Ok(()));
+            }
+            Reply::Interrupted => {
+                onHead(head(MSI.len()));
+                onBytes(MSI[..8].to_vec());
+                onClosed(Err("connection interrupted".into()));
             }
         }
         Ok(())
@@ -163,34 +260,25 @@ fn source(delay: usize, reply: Reply) -> Source {
         sample: Some(MSI.to_vec()),
         delay,
         reply,
+        ..Default::default()
     }
 }
 
-/// Automatic selection prefers documented mirrors first, falls back past unreachable ones,
-/// and never reorders reachable sources by measured speed.
+/// Automatic selection ranks reachable mirrors by measured sample throughput: v4.gh-proxy.org beats slow gh-proxy.com.
 #[tokio::test]
-async fn fixed_priority_picks_first_reachable_source_and_falls_back_on_failure() {
+async fn speed_ranking_prefers_faster_mirror_over_slower_first_preference() {
     let fixture = Fixture::new();
     let original = packageUrl();
     let preferred1 = format!("https://gh-proxy.com/{original}");
     let preferred2 = format!("https://v4.gh-proxy.org/{original}");
     let ghfast = format!("https://ghfast.top/{original}");
-    let mirror1 = format!("https://ghproxy.net/{original}");
     let host = Arc::new(SourcesHost {
         sources: BTreeMap::from([
-            // preferred1 ping fails fast (HTML gateway) -> must fall back to preferred2
-            (
-                preferred1.clone(),
-                Source {
-                    sample: Some(b"<html>gateway</html>".to_vec()),
-                    delay: 0,
-                    reply: Reply::Interrupted,
-                },
-            ),
-            (preferred2.clone(), source(5_000, Reply::Bytes(MSI.to_vec()))),
-            (ghfast.clone(), source(1, Reply::Bytes(MSI.to_vec()))),
-            (mirror1.clone(), source(1, Reply::Bytes(MSI.to_vec()))),
-            (original.clone(), source(1, Reply::Bytes(MSI.to_vec()))),
+            // gh-proxy.com is slow (8s per sample -> ~8 KiB/s), v4.gh-proxy.org is fast (50ms -> ~1.2 MiB/s).
+            (preferred1.clone(), source(8_000, Reply::Bytes(MSI.to_vec()))),
+            (preferred2.clone(), source(50, Reply::Bytes(MSI.to_vec()))),
+            (ghfast.clone(), source(30_000, Reply::Bytes(MSI.to_vec()))),
+            (original.clone(), source(60_000, Reply::Bytes(MSI.to_vec()))),
         ]),
         ..Default::default()
     });
@@ -212,12 +300,7 @@ async fn fixed_priority_picks_first_reachable_source_and_falls_back_on_failure()
     )
     .await
     .unwrap();
-    // Preferred2 ping succeeds (even with a 5s simulated ping delay vs ghfast 1ms)
-    // and must be chosen without speed ranking.
-    assert_eq!(
-        *host.downloads.lock().unwrap(),
-        vec![preferred2]
-    );
+    assert_eq!(*host.downloads.lock().unwrap(), vec![preferred2]);
     assert_eq!(fixture.storage.readBytes(&output).unwrap(), MSI);
     assert_eq!(fixture.storage.discarded.load(Ordering::SeqCst), 0);
     assert_eq!(
@@ -237,19 +320,20 @@ async fn retries_in_fixed_order_and_discards_failed_files_before_switching() {
     let html = format!("https://ghfast.top/{original}");
     let host = Arc::new(SourcesHost {
         sources: BTreeMap::from([
-            (preferred1.clone(), source(10, Reply::Interrupted)),
+            (preferred1.clone(), source(5, Reply::Interrupted)),
             (
                 preferred2.clone(),
-                source(1, Reply::Bytes([MSI, b"corrupt"].concat())),
+                source(20, Reply::Bytes([MSI, b"corrupt"].concat())),
             ),
-            (direct.clone(), source(1, Reply::Bytes(MSI.to_vec()))),
-            (format!("https://ghproxy.net/{original}"), source(1, Reply::Bytes(MSI.to_vec()))),
+            (direct.clone(), source(40, Reply::Bytes(MSI.to_vec()))),
+            (format!("https://ghproxy.net/{original}"), source(60, Reply::Bytes(MSI.to_vec()))),
             (
                 html,
                 Source {
                     sample: Some(b"<html>gateway</html>".to_vec()),
                     delay: 0,
                     reply: Reply::Interrupted,
+                    ..Default::default()
                 },
             ),
         ]),
@@ -301,6 +385,7 @@ async fn cancellation_stops_parallel_probes_without_starting_a_download() {
                     sample: None,
                     delay: 0,
                     reply: Reply::Interrupted,
+                    ..Default::default()
                 },
             ),
             (
@@ -309,6 +394,7 @@ async fn cancellation_stops_parallel_probes_without_starting_a_download() {
                     sample: None,
                     delay: 0,
                     reply: Reply::Interrupted,
+                    ..Default::default()
                 },
             ),
         ]),
@@ -328,9 +414,9 @@ async fn cancellation_stops_parallel_probes_without_starting_a_download() {
         |_| {},
     ));
     assertPending(pending.as_mut());
-    // Sequential ping checks one source at a time and stops immediately on cancel.
-    assert_eq!(host.pending.lock().unwrap().len(), 1);
-    assert_eq!(host.opened.load(Ordering::SeqCst), 1);
+    // Bounded parallel batch probes multiple sources concurrently and stops immediately on cancel.
+    assert!(host.pending.lock().unwrap().len() >= 1);
+    assert!(host.opened.load(Ordering::SeqCst) >= 1);
     control.cancel();
     assert_eq!(pending.await.unwrap_err(), "UPDATE_CANCELLED");
     assert!(host.pending.lock().unwrap().is_empty());
@@ -389,6 +475,7 @@ async fn host_deadline_closes_a_stalled_probe() {
                     sample: None,
                     delay: 0,
                     reply: Reply::Interrupted,
+                    ..Default::default()
                 },
             ),
             (healthy.clone(), source(5, Reply::Bytes(MSI.to_vec()))),
@@ -408,7 +495,7 @@ async fn host_deadline_closes_a_stalled_probe() {
         false,
     ));
     assertPending(pending.as_mut());
-    assert_eq!(host.pending.lock().unwrap().len(), 1);
+    assert!(host.pending.lock().unwrap().len() >= 1);
     host.clock.expire();
     let ranked = pending.await.unwrap();
     assert_eq!(ranked, vec![healthy]);
@@ -436,10 +523,11 @@ async fn all_stalled_pings_fail_without_starting_download() {
         sources_map.insert(
             candidate,
             Source {
-                sample: None,
-                delay: 0,
-                reply: Reply::Interrupted,
-            },
+                    sample: None,
+                    delay: 0,
+                    reply: Reply::Interrupted,
+                    ..Default::default()
+                },
         );
     }
     let host = Arc::new(SourcesHost {
@@ -494,6 +582,7 @@ async fn html_ping_response_is_rejected_and_next_source_wins() {
                     sample: Some(b"<html>gateway</html>".to_vec()),
                     delay: 0,
                     reply: Reply::Interrupted,
+                    ..Default::default()
                 },
             ),
             (mirror.clone(), source(10, Reply::Bytes(MSI.to_vec()))),
@@ -514,12 +603,154 @@ async fn html_ping_response_is_rejected_and_next_source_wins() {
     )
     .await
     .unwrap();
-    assert_eq!(ranked, vec![mirror]);
+    assert_eq!(ranked.first(), Some(&mirror), "{ranked:?}");
     assert!(host.downloads.lock().unwrap().is_empty());
     assert_eq!(
         host.opened.load(Ordering::SeqCst),
         host.closed.load(Ordering::SeqCst)
     );
+}
+
+/// Range-capable package downloads across multiple concurrent segments and merges verified bytes.
+#[tokio::test]
+async fn parallel_range_download_merges_segments_and_cleans_parts() {
+    let fixture = Fixture::new();
+    let original = packageUrl();
+    // Build a 9 MiB valid MSI-prefixed payload so 4 MiB segment target creates 3 segments.
+    let mut body = MSI.to_vec();
+    while body.len() < 9 * 1024 * 1024 {
+        body.extend_from_slice(&body.clone());
+    }
+    body.truncate(9 * 1024 * 1024);
+    let body = Arc::new(body);
+    let mirror = format!("https://v4.gh-proxy.org/{original}");
+    let src = Source {
+        sample: Some(body[..256 * 1024].to_vec()),
+        delay: 10,
+        reply: Reply::Bytes(body.to_vec()),
+        rangeBody: Some(body.to_vec()),
+        ..Default::default()
+    };
+    let host = Arc::new(SourcesHost {
+        sources: BTreeMap::from([(mirror.clone(), src)]),
+        ..Default::default()
+    });
+    let context = fixture
+        .context
+        .clone()
+        .withHttpHost(host.clone())
+        .withHostRuntimeTaskSchedulerHost(host.clock.clone());
+    let output = format!("{RUNTIME_APPLICATION_UPDATES_DIR_PATH}/source-test/{NAME}");
+    let hash = format!("{:x}", Sha256::digest(body.as_slice()));
+    downloadUpdatePackageFromSource(
+        &original,
+        &output,
+        NAME,
+        &context,
+        HttpDownloadControl::new(),
+        Some(&hash),
+        Some("https://v4.gh-proxy.org/"),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.storage.readBytes(&output).unwrap(), body.as_slice());
+    assert!(!fixture.storage.exists(&format!("{output}.parts")).unwrap());
+    // All non-probe segment range requests used start offsets (preflight is 0-0, probes are 0-65535).
+    let reqs = host.rangeRequests.lock().unwrap();
+    let segmentReqs: Vec<_> = reqs.iter().filter(|(_, r)| r.as_str() != "bytes=0-0" && !r.ends_with("-65535")).collect();
+    assert!(segmentReqs.len() >= 3, "expected parallel segment requests: {reqs:?}");
+}
+
+/// Interrupted segment resumes from its flushed byte offset instead of restarting from byte 0.
+#[tokio::test]
+async fn interrupted_segment_resumes_from_partial_offset() {
+    let fixture = Fixture::new();
+    let original = packageUrl();
+    let mut body = MSI.to_vec();
+    while body.len() < 6 * 1024 * 1024 {
+        let next = body.clone();
+        body.extend_from_slice(&next);
+    }
+    body.truncate(6 * 1024 * 1024);
+    let body = Arc::new(body);
+    let src = Source {
+        sample: Some(body[..256 * 1024].to_vec()),
+        delay: 10,
+        reply: Reply::Bytes(body.to_vec()),
+        rangeBody: Some(body.to_vec()),
+        failSegmentOnceAfter: Some(400 * 1024),
+        ..Default::default()
+    };
+    let host = Arc::new(SourcesHost {
+        sources: BTreeMap::from([(original.clone(), src)]),
+        ..Default::default()
+    });
+    let context = fixture
+        .context
+        .clone()
+        .withHttpHost(host.clone())
+        .withHostRuntimeTaskSchedulerHost(host.clock.clone());
+    let output = format!("{RUNTIME_APPLICATION_UPDATES_DIR_PATH}/source-test/{NAME}");
+    let hash = format!("{:x}", Sha256::digest(body.as_slice()));
+    downloadUpdatePackageFromSource(
+        &original,
+        &output,
+        NAME,
+        &context,
+        HttpDownloadControl::new(),
+        Some(&hash),
+        Some("direct"),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.storage.readBytes(&output).unwrap(), body.as_slice());
+    assert!(!fixture.storage.exists(&format!("{output}.parts")).unwrap());
+    // First failed attempt was bytes=0-..., resume request must start strictly after byte 0 (e.g. bytes=409600-...).
+    let reqs = host.rangeRequests.lock().unwrap();
+    let segmentReqs: Vec<_> = reqs
+        .iter()
+        .map(|(_, r)| r.as_str())
+        .filter(|r| *r != "bytes=0-0" && !r.ends_with("-65535"))
+        .collect();
+    let nonZeroStarts: Vec<_> = segmentReqs.iter().filter(|r| !r.starts_with("bytes=0-")).collect();
+    assert!(!nonZeroStarts.is_empty(), "expected segment requests at non-zero offsets: {reqs:?}");
+}
+
+/// Sources that answer Range with HTTP 200 fall back cleanly to a single stream.
+#[tokio::test]
+async fn non_range_source_falls_back_to_single_stream() {
+    let fixture = Fixture::new();
+    let original = packageUrl();
+    let host = Arc::new(SourcesHost {
+        sources: BTreeMap::from([(
+            original.clone(),
+            source(5, Reply::Bytes(MSI.to_vec())),
+        )]),
+        ..Default::default()
+    });
+    let context = fixture
+        .context
+        .clone()
+        .withHttpHost(host.clone())
+        .withHostRuntimeTaskSchedulerHost(host.clock.clone());
+    let output = format!("{RUNTIME_APPLICATION_UPDATES_DIR_PATH}/source-test/{NAME}");
+    let hash = format!("{:x}", Sha256::digest(MSI));
+    downloadUpdatePackageFromSource(
+        &original,
+        &output,
+        NAME,
+        &context,
+        HttpDownloadControl::new(),
+        Some(&hash),
+        Some("direct"),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.storage.readBytes(&output).unwrap(), MSI);
+    assert_eq!(*host.downloads.lock().unwrap(), vec![original]);
 }
 
 /// Downloads the public Android preview.48 delta through production ranking and checks its release hash.

@@ -1,7 +1,7 @@
 use crate::UpdateHttp::{request as requestUpdateHttp, requestOptional, UpdateHttpEvent};
 use operit_host_api::HostManager::{defaultHttpHost, HostManager};
 use operit_host_api::{
-    ApplicationUpdatePackage, HttpDownloadControl, HttpRequestData, RuntimeStorageHost,
+    ApplicationUpdatePackage, HttpDownloadControl, HttpHost, HostRuntimeTaskSchedulerHost, HttpRequestData, RuntimeStorageHost,
     RuntimeStorageWriteSession, SystemOperationHost,
 };
 use std::sync::{Arc, Mutex};
@@ -1205,6 +1205,7 @@ where
     };
     let mut lastError = None;
     let mut absent = sources.is_empty();
+    let canParallel = !name.ends_with(".update.json");
     for candidate in sources {
         ensureDownloadActive(&control)?;
         events(FullUpdateProgressEvent::StageChanged {
@@ -1215,6 +1216,39 @@ where
             "ApplicationUpdate",
             &format!("Trying download source: {candidate}"),
         );
+        if canParallel {
+            let progress = events.clone();
+            match downloadParallelFromSource(
+                &candidate,
+                out,
+                name,
+                context,
+                control.clone(),
+                expectedHash,
+                move |event| progress(event),
+            )
+            .await
+            {
+                Ok(true) => return Ok(true),
+                Ok(false) => {
+                    crate::AppLogger::AppLogger::i(
+                        "ApplicationUpdate",
+                        &format!("Ranged segments unavailable; falling back to single stream: {candidate}"),
+                    );
+                }
+                Err(error) if error == "UPDATE_CANCELLED" || control.isCancelled() => {
+                    cleanupParallelParts(context, out);
+                    return Err("UPDATE_CANCELLED".into());
+                }
+                Err(error) => {
+                    crate::AppLogger::AppLogger::w(
+                        "ApplicationUpdate",
+                        &format!("Parallel download failed; trying single stream on this source: {candidate}: {error}"),
+                    );
+                    cleanupParallelParts(context, out);
+                }
+            }
+        }
         let progress = events.clone();
         match downloadPackageFromSource(
             &candidate,
@@ -1255,6 +1289,14 @@ where
 
 const DOWNLOAD_WINDOW_MS: u64 = 45_000;
 const MIN_DOWNLOAD_BYTES_PER_SEC: u64 = 16 * 1024;
+/// Parallel range transfer: 8 connections, resumable segments, slow-segment reconnect.
+const PARALLEL_MIN_PACKAGE_BYTES: u64 = 4 * 1024 * 1024;
+const PARALLEL_MAX_SEGMENTS: usize = 8;
+const PARALLEL_TARGET_PART_BYTES: u64 = 4 * 1024 * 1024;
+const PARALLEL_MIN_PART_BYTES: u64 = 512 * 1024;
+const SEGMENT_MAX_RETRIES: usize = 4;
+const SEGMENT_SLOW_WINDOW_MS: u64 = 15_000;
+const SEGMENT_MIN_BYTES_PER_SEC: u64 = 128 * 1024;
 
 struct DownloadThroughputWindow {
     windowStartMs: u64,
@@ -1277,6 +1319,556 @@ fn isDownloadWindowTooSlow(
     window.windowStartMs = now;
     window.windowStartBytes = received;
     bytesPerSec < MIN_DOWNLOAD_BYTES_PER_SEC
+}
+
+/// Deletes staged part files for this package only.
+fn cleanupParallelParts(context: &HostManager, out: &str) {
+    if let Some(storage) = context.runtimeStorageHost.as_ref() {
+        let _ = storage.delete(&format!("{out}.parts"), true);
+    }
+}
+
+/// Reads a bounded slice from committed runtime storage.
+fn readPartSlice(
+    storage: &dyn RuntimeStorageHost,
+    path: &str,
+    offset: u64,
+    length: usize,
+) -> Result<Vec<u8>, String> {
+    storage
+        .readBytesRange(path, offset, length)
+        .map_err(|e| e.to_string())
+}
+
+fn partSizeBytes(storage: &dyn RuntimeStorageHost, partsDir: &str, partPath: &str) -> u64 {
+    storage
+        .list(partsDir)
+        .ok()
+        .and_then(|entries| {
+            entries
+                .into_iter()
+                .find(|entry| entry.path == partPath && !entry.isDirectory)
+                .map(|entry| entry.size.max(0) as u64)
+        })
+        .unwrap_or(0)
+}
+
+struct RangePreflight {
+    totalBytes: u64,
+    prefix: Vec<u8>,
+}
+
+/// Sends a 1-byte ranged probe to verify real 206 + Content-Range support and exact size.
+async fn preflightRangeSource(
+    http: &Arc<dyn HttpHost>,
+    url: &str,
+    control: HttpDownloadControl,
+) -> Result<Option<RangePreflight>, String> {
+    let mut request = updateHttpRequest(url, "GET");
+    request.connectTimeoutSeconds = 8;
+    request.readTimeoutSeconds = 15;
+    request
+        .headers
+        .push(("Accept-Encoding".into(), "identity".into()));
+    request
+        .headers
+        .push(("Range".into(), "bytes=0-0".into()));
+    let meta = Arc::new(Mutex::new((0u64, Vec::new())));
+    let sink = meta.clone();
+    let result = requestUpdateHttp(http.clone(), request, control, move |event| {
+        let mut state = sink.lock().map_err(|e| e.to_string())?;
+        match event {
+            UpdateHttpEvent::Head(head) => {
+                if head.statusCode != 206 {
+                    return Err(format!("Range unsupported: HTTP {}", head.statusCode));
+                }
+                let total = head
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-range"))
+                    .and_then(|(_, v)| v.rsplit('/').next())
+                    .and_then(|t| t.parse::<u64>().ok())
+                    .ok_or_else(|| "Missing Content-Range total on range preflight".to_string())?;
+                if total == 0 {
+                    return Err("Range preflight returned zero total size".into());
+                }
+                state.0 = total;
+            }
+            UpdateHttpEvent::Bytes(bytes) => {
+                let need = 8usize.saturating_sub(state.1.len());
+                state.1.extend_from_slice(&bytes[..bytes.len().min(need)]);
+            }
+        }
+        Ok(())
+    })
+    .await;
+    if let Err(error) = result {
+        if error == "UPDATE_CANCELLED" {
+            return Err(error);
+        }
+        crate::AppLogger::AppLogger::w(
+            "ApplicationUpdate",
+            &format!("Range preflight failed for {url}: {error}"),
+        );
+        return Ok(None);
+    }
+    let state = meta.lock().map_err(|e| e.to_string())?;
+    if state.0 < PARALLEL_MIN_PACKAGE_BYTES {
+        return Ok(None);
+    }
+    Ok(Some(RangePreflight {
+        totalBytes: state.0,
+        prefix: state.1.clone(),
+    }))
+}
+
+/// Flushes buffered segment bytes through RuntimeStorageHost::appendBytes.
+fn flushSegmentBytes(
+    storage: &Arc<dyn RuntimeStorageHost>,
+    partPath: &str,
+    buffer: &mut Vec<u8>,
+) -> Result<(), String> {
+    if buffer.is_empty() {
+        return Ok(());
+    }
+    storage
+        .appendBytes(partPath, buffer)
+        .map_err(|e| e.to_string())?;
+    buffer.clear();
+    Ok(())
+}
+
+/// Streams one byte range into a persistent part file, appending from `existing` bytes already written.
+/// Returns total bytes now present in the part file on clean completion of the range request.
+async fn fetchRangeChunk(
+    http: &Arc<dyn HttpHost>,
+    url: &str,
+    storage: &Arc<dyn RuntimeStorageHost>,
+    partPath: &str,
+    rangeStart: u64,
+    rangeEndInclusive: u64,
+    existing: u64,
+    segmentOffsets: &Arc<Mutex<Vec<u64>>>,
+    segmentIndex: usize,
+    totalBytes: u64,
+    onEvent: &Arc<dyn Fn(FullUpdateProgressEvent) + Send + Sync>,
+    scheduler: &Arc<dyn HostRuntimeTaskSchedulerHost>,
+    control: HttpDownloadControl,
+) -> Result<u64, String> {
+    let expectedRemaining = rangeEndInclusive - (rangeStart + existing) + 1;
+    let mut request = updateHttpRequest(url, "GET");
+    request.connectTimeoutSeconds = 8;
+    request.readTimeoutSeconds = 15;
+    request
+        .headers
+        .push(("Accept-Encoding".into(), "identity".into()));
+    request.headers.push((
+        "Range".into(),
+        format!("bytes={}-{}", rangeStart + existing, rangeEndInclusive),
+    ));
+
+    // (buffer, confirmedInPart, headSeen, windowStartMs, windowStartBytes)
+    let state = Arc::new(Mutex::new((
+        Vec::<u8>::with_capacity(256 * 1024),
+        0u64,
+        false,
+        scheduler.monotonicTimeMillis().map_err(|e| e.to_string())?,
+        0u64,
+    )));
+    let speedTrack = Arc::new(Mutex::new((scheduler.monotonicTimeMillis().map_err(|e| e.to_string())?, 0u64, 0u64)));
+    let sink = state.clone();
+    let flushStorage = storage.clone();
+    let flushPath = partPath.to_string();
+    let progressEvent = onEvent.clone();
+    let clock = scheduler.clone();
+    let segOffsets = segmentOffsets.clone();
+    let speedLocal = speedTrack.clone();
+    let segIndex = segmentIndex;
+
+    let result = crate::UpdateHttp::requestOptional(http.clone(), request, control.clone(), move |event| {
+        ensureDownloadActive(&control)?;
+        match event {
+            UpdateHttpEvent::Head(head) => {
+                if head.statusCode != 206 {
+                    return Err(format!(
+                        "Range request rejected: status {} (expected 206)",
+                        head.statusCode
+                    ));
+                }
+                let contentLength = head
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.parse::<u64>().ok());
+                if contentLength != Some(expectedRemaining) {
+                    return Err(format!(
+                        "Range Content-Length mismatch: got {:?}, expected {}",
+                        contentLength, expectedRemaining
+                    ));
+                }
+                sink.lock().map_err(|e| e.to_string())?.2 = true;
+            }
+            UpdateHttpEvent::Bytes(bytes) => {
+                let mut guard = sink.lock().map_err(|e| e.to_string())?;
+                if !guard.2 {
+                    return Err("Range body delivered before headers".into());
+                }
+                let currentInRequest = guard.1;
+                if currentInRequest + bytes.len() as u64 > expectedRemaining {
+                    return Err("Range body exceeds requested range".into());
+                }
+                guard.0.extend_from_slice(&bytes);
+                guard.1 += bytes.len() as u64;
+                let totalDoneInPart = existing + guard.1;
+                let now = clock.monotonicTimeMillis().map_err(|e| e.to_string())?;
+                let mut needFlush = guard.0.len() >= 256 * 1024 || now.saturating_sub(guard.3) >= 2000;
+                // Reconnect a segment that sustains under 128 KiB/s over a 15s window.
+                if now.saturating_sub(guard.3) >= SEGMENT_SLOW_WINDOW_MS {
+                    let delta = totalDoneInPart.saturating_sub(guard.4);
+                    let elapsed = now.saturating_sub(guard.3).max(1);
+                    let bps = delta.saturating_mul(1000) / elapsed;
+                    guard.3 = now;
+                    guard.4 = totalDoneInPart;
+                    needFlush = true;
+                    if bps < SEGMENT_MIN_BYTES_PER_SEC {
+                        drop(guard);
+                        flushSegmentBytes(&flushStorage, &flushPath, &mut sink.lock().map_err(|e| e.to_string())?.0)?;
+                        return Err(format!("segment trickle below {} KiB/s ({} B/s)", SEGMENT_MIN_BYTES_PER_SEC / 1024, bps));
+                    }
+                }
+                if needFlush {
+                    flushSegmentBytes(&flushStorage, &flushPath, &mut guard.0)?;
+                }
+                drop(guard);
+                if let Ok(mut offsets) = segOffsets.lock() {
+                    if segIndex < offsets.len() {
+                        offsets[segIndex] = totalDoneInPart;
+                    }
+                    let sum: u64 = offsets.iter().sum();
+                    let speedNow = if let Ok(mut track) = speedLocal.lock() {
+                        let deltaBytes = totalDoneInPart.saturating_sub(track.1);
+                        track.1 = totalDoneInPart;
+                        if now.saturating_sub(track.0) >= 500 || track.2 == 0 {
+                            let ms = now.saturating_sub(track.0).max(1);
+                            track.2 = deltaBytes.saturating_mul(1000) / ms;
+                            track.0 = now;
+                        }
+                        track.2
+                    } else {
+                        0
+                    };
+                    progressEvent(FullUpdateProgressEvent::DownloadProgress {
+                        readBytes: sum.min(totalBytes),
+                        totalBytes,
+                        speedBytesPerSec: speedNow,
+                    });
+                }
+            }
+        }
+        Ok(())
+    })
+    .await;
+    let mut guard = state.lock().map_err(|e| e.to_string())?;
+    flushSegmentBytes(storage, partPath, &mut guard.0)?;
+    let flushedInRequest = guard.1;
+    drop(guard);
+
+    match result {
+        Ok(true) => {
+            Ok(existing + flushedInRequest)
+        }
+        Ok(false) => Err("Range request unexpectedly returned 404/410".into()),
+        Err(error) => Err(error),
+    }
+}
+
+type SegmentFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<usize, String>> + Send>>;
+
+/// Runs one segment with resumable retries from its committed on-disk size.
+async fn downloadSegmentWithRetries(
+    http: Arc<dyn HttpHost>,
+    storage: Arc<dyn RuntimeStorageHost>,
+    scheduler: Arc<dyn HostRuntimeTaskSchedulerHost>,
+    partsDir: String,
+    partPath: String,
+    url: String,
+    rangeStart: u64,
+    rangeEnd: u64,
+    totalBytes: u64,
+    segmentOffsets: Arc<Mutex<Vec<u64>>>,
+    index: usize,
+    onEvent: Arc<dyn Fn(FullUpdateProgressEvent) + Send + Sync>,
+    control: HttpDownloadControl,
+) -> Result<usize, String> {
+    let expectedLen = rangeEnd - rangeStart + 1;
+    let mut lastError = String::from("segment incomplete");
+    for attempt in 0..=SEGMENT_MAX_RETRIES {
+        ensureDownloadActive(&control)?;
+        let onDisk = partSizeBytes(storage.as_ref(), &partsDir, &partPath).min(expectedLen);
+        if onDisk >= expectedLen {
+                if let Ok(mut offsets) = segmentOffsets.lock() {
+                offsets[index] = expectedLen;
+            }
+            return Ok(index);
+        }
+        match fetchRangeChunk(
+            &http,
+            &url,
+            &storage,
+            &partPath,
+            rangeStart,
+            rangeEnd,
+            onDisk,
+            &segmentOffsets,
+            index,
+            totalBytes,
+            &onEvent,
+            &scheduler,
+            control.clone(),
+        )
+        .await
+        {
+            Ok(done) if done >= expectedLen => {
+                if let Ok(mut offsets) = segmentOffsets.lock() {
+                    offsets[index] = expectedLen;
+                }
+                return Ok(index);
+            }
+            Ok(done) => {
+                lastError = format!("segment {index} stream closed early at {done}/{expectedLen}");
+            }
+            Err(error) => {
+                if error == "UPDATE_CANCELLED" || control.isCancelled() {
+                    return Err("UPDATE_CANCELLED".into());
+                }
+                lastError = error;
+            }
+        }
+        // Reconcile shared progress with durable bytes on disk so a retry never double-counts.
+        let durable = partSizeBytes(storage.as_ref(), &partsDir, &partPath).min(expectedLen);
+        if let Ok(mut offsets) = segmentOffsets.lock() {
+            offsets[index] = durable;
+        }
+        crate::AppLogger::AppLogger::w(
+            "ApplicationUpdate",
+            &format!(
+                "Segment {} resume attempt {}/{} from {} bytes: {}",
+                index, attempt + 1, SEGMENT_MAX_RETRIES, durable, lastError
+            ),
+        );
+        if attempt >= SEGMENT_MAX_RETRIES {
+            break;
+        }
+    }
+    Err(lastError)
+}
+
+/// Downloads a range-capable package across parallel segments with resume, then merges and hashes atomically.
+async fn downloadParallelFromSource<F>(
+    url: &str,
+    out: &str,
+    name: &str,
+    context: &HostManager,
+    control: HttpDownloadControl,
+    expectedHash: Option<&str>,
+    onEvent: F,
+) -> Result<bool, String>
+where
+    F: Fn(FullUpdateProgressEvent) + Send + Sync + 'static,
+{
+    use futures_util::{stream::FuturesUnordered, StreamExt};
+
+    let http = context
+        .httpHost
+        .as_ref()
+        .ok_or("HttpHost is required for updates")?
+        .clone();
+    let storage = context
+        .runtimeStorageHost
+        .as_ref()
+        .ok_or("RuntimeStorageHost is required for parallel updates")?
+        .clone();
+    let scheduler = context
+        .hostRuntimeTaskSchedulerHost
+        .as_ref()
+        .ok_or("Host clock is required for updates")?
+        .clone();
+    let writes = context
+        .runtimeStorageWriteHost
+        .as_ref()
+        .ok_or("RuntimeStorageWriteHost is required for updates")?
+        .clone();
+
+    let Some(preflight) = preflightRangeSource(&http, url, control.clone()).await? else {
+        return Ok(false);
+    };
+    let total = preflight.totalBytes;
+    if total < PARALLEL_MIN_PACKAGE_BYTES {
+        return Ok(false);
+    }
+    let mut segmentCount = ((total + PARALLEL_TARGET_PART_BYTES - 1) / PARALLEL_TARGET_PART_BYTES) as usize;
+    segmentCount = segmentCount.clamp(2, PARALLEL_MAX_SEGMENTS);
+    while segmentCount > 1 && (total / segmentCount as u64) < PARALLEL_MIN_PART_BYTES {
+        segmentCount -= 1;
+    }
+    if segmentCount < 2 {
+        return Ok(false);
+    }
+    let partSize = (total + segmentCount as u64 - 1) / segmentCount as u64;
+    let ranges: Vec<(u64, u64)> = (0..segmentCount)
+        .map(|i| {
+            let start = (i as u64) * partSize;
+            let end = (start + partSize).min(total).saturating_sub(1);
+            (start, end)
+        })
+        .filter(|(start, end)| start <= end)
+        .collect();
+    let actualSegments = ranges.len();
+    if actualSegments < 2 {
+        return Ok(false);
+    }
+
+    cleanupParallelParts(context, out);
+    struct PartsGuard {
+        storage: Arc<dyn RuntimeStorageHost>,
+        dir: String,
+        keep: bool,
+    }
+    impl Drop for PartsGuard {
+        fn drop(&mut self) {
+            if !self.keep {
+                let _ = self.storage.delete(&self.dir, true);
+            }
+        }
+    }
+    let mut partsGuard = PartsGuard {
+        storage: storage.clone(),
+        dir: format!("{out}.parts"),
+        keep: false,
+    };
+    let partsDir = partsGuard.dir.clone();
+    crate::AppLogger::AppLogger::i(
+        "ApplicationUpdate",
+        &format!(
+            "Parallel download: {} range segments over {} bytes",
+            actualSegments, total
+        ),
+    );
+
+    let segmentOffsets = Arc::new(Mutex::new(vec![0u64; actualSegments]));
+    let onEventArc: Arc<dyn Fn(FullUpdateProgressEvent) + Send + Sync> = Arc::new(onEvent);
+    let mut nextSegment = 0usize;
+    let mut active: FuturesUnordered<SegmentFuture> = FuturesUnordered::new();
+    let mut completed = vec![false; actualSegments];
+
+    let launchNext = |next: &mut usize,
+                      futures: &mut FuturesUnordered<SegmentFuture>|
+     -> bool {
+        if *next >= ranges.len() {
+            return false;
+        }
+        let index = *next;
+        *next += 1;
+        let (rangeStart, rangeEnd) = ranges[index];
+        let future = downloadSegmentWithRetries(
+            http.clone(),
+            storage.clone(),
+            scheduler.clone(),
+            partsDir.clone(),
+            format!("{partsDir}/part-{index}"),
+            url.to_string(),
+            rangeStart,
+            rangeEnd,
+            total,
+            segmentOffsets.clone(),
+            index,
+            onEventArc.clone(),
+            control.clone(),
+        );
+        futures.push(Box::pin(future));
+        true
+    };
+
+    for _ in 0..actualSegments {
+        if !launchNext(&mut nextSegment, &mut active) {
+            break;
+        }
+    }
+
+    let mut firstError: Option<String> = None;
+    while let Some(result) = active.next().await {
+        ensureDownloadActive(&control)?;
+        match result {
+            Ok(index) => completed[index] = true,
+            Err(error) => {
+                if error == "UPDATE_CANCELLED" || control.isCancelled() {
+                    drop(active);
+                    cleanupParallelParts(context, out);
+                    return Err("UPDATE_CANCELLED".into());
+                }
+                if firstError.is_none() {
+                    firstError = Some(error);
+                }
+            }
+        }
+        launchNext(&mut nextSegment, &mut active);
+    }
+    ensureDownloadActive(&control)?;
+    if !completed.iter().all(|done| *done) {
+        cleanupParallelParts(context, out);
+        return Err(firstError.unwrap_or_else(|| "Parallel update segments incomplete".into()));
+    }
+
+    // Merge parts in order through the atomic write session while computing SHA-256.
+    let mut session = writes
+        .createWriteSession(out)
+        .map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut prefixBuf: Vec<u8> = Vec::with_capacity(8);
+    let mut merged = 0u64;
+    for index in 0..actualSegments {
+        let partPath = format!("{partsDir}/part-{index}");
+        let size = partSizeBytes(storage.as_ref(), &partsDir, &partPath);
+        let mut offset = 0u64;
+        while offset < size {
+            let want = (size - offset).min(512 * 1024) as usize;
+            let bytes = readPartSlice(storage.as_ref(), &partPath, offset, want)?;
+            if bytes.is_empty() {
+                cleanupParallelParts(context, out);
+                return Err(format!("Unexpected EOF in segment {partPath}"));
+            }
+            session.writeChunk(&bytes).map_err(|e| e.to_string())?;
+            hasher.update(&bytes);
+            if prefixBuf.len() < 8 {
+                let need = 8 - prefixBuf.len();
+                prefixBuf.extend_from_slice(&bytes[..bytes.len().min(need)]);
+            }
+            offset += bytes.len() as u64;
+            merged += bytes.len() as u64;
+        }
+    }
+    if merged != total {
+        cleanupParallelParts(context, out);
+        return Err(format!("Parallel merged size {merged} != {total}"));
+    }
+    validateDownloadedUpdatePackage(&prefixBuf, name)?;
+    if let Some(expected) = expectedHash {
+        let digest = format!("{:x}", hasher.finalize());
+        if digest != expected {
+            cleanupParallelParts(context, out);
+            return Err(format!(
+                "UPDATE_INTEGRITY: parallel download SHA-256 mismatch ({digest} != {expected})"
+            ));
+        }
+    }
+    session.commit().map_err(|e| e.to_string())?;
+    cleanupParallelParts(context, out);
+    partsGuard.keep = true;
+    crate::AppLogger::AppLogger::i(
+        "ApplicationUpdate",
+        &format!("Parallel download verified and merged {} bytes", total),
+    );
+    Ok(true)
 }
 
 /// Streams one resource transactionally and commits only a complete response.
