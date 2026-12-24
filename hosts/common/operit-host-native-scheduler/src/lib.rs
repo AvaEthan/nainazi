@@ -5,6 +5,7 @@ mod javascript_engine;
 mod javascript_interrupt;
 pub use javascript_interrupt::JavaScriptInterrupt;
 mod javascript_runtime;
+pub mod owner_diag;
 #[cfg(feature = "javascript")]
 mod javascript_values;
 mod runtime_event_scheduler;

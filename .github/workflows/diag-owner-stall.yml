@@ -1,0 +1,433 @@
+name: Diag Owner Stall Prerelease
+
+on:
+  push:
+    branches: [diag/owner-stall-2087]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Android terminal runtime
+        uses: actions/cache@v4
+        id: runtime-cache
+        with:
+          path: |
+            apps/flutter/app/android/app/src/main/jniLibs/arm64-v8a/*.so
+            apps/flutter/app/android/app/src/main/assets/android-runtime/arm64-v8a/rootfs.tar.gz.bin*
+          key: nova-prerelease-runtime-v1-${{ hashFiles('tools/runtime/android/**') }}
+
+      - name: Install Android runtime build tools
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bison \
+            build-essential \
+            bzip2 \
+            ca-certificates \
+            curl \
+            diffutils \
+            flex \
+            gawk \
+            gzip \
+            patch \
+            pkg-config \
+            tar \
+            unzip \
+            xz-utils
+
+      - name: Verify Android source download guards
+        run: python3 -B tools/tests/test_android_source_fetch.py
+
+      - name: Fetch Android runtime sources
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: pwsh -NoProfile -File tools/runtime/android/fetch_sources.ps1
+
+      - name: Fetch Android NDK
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
+        run: bash tools/runtime/android/fetch_ndk_wsl.sh
+
+      - name: Build Android terminal runtime
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
+        run: |
+          export ANDROID_NDK_HOME="$HOME/.cache/operit-android-runtime/android-ndk-r29-beta4"
+          bash tools/runtime/android/build_android_tools_wsl.sh
+          bash tools/runtime/android/build_alpine_rootfs_wsl.sh
+
+      - name: Upload Android terminal runtime
+        uses: actions/upload-artifact@v4
+        with:
+          name: operit2-android-runtime-${{ github.sha }}
+          path: |
+            apps/flutter/app/android/app/src/main/jniLibs/arm64-v8a/libbash.so
+            apps/flutter/app/android/app/src/main/jniLibs/arm64-v8a/liboperit_busybox.so
+            apps/flutter/app/android/app/src/main/jniLibs/arm64-v8a/liboperit_loader.so
+            apps/flutter/app/android/app/src/main/jniLibs/arm64-v8a/liboperit_proot.so
+            apps/flutter/app/android/app/src/main/assets/android-runtime/arm64-v8a/rootfs.tar.gz.bin
+            apps/flutter/app/android/app/src/main/assets/android-runtime/arm64-v8a/rootfs.tar.gz.bin.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  # Fail fast on update-check regressions before the long APK build publishes.
+  core-update-regressions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Verify release tag parsing and scan resilience
+        run: cargo test --locked --manifest-path core/Cargo.toml -p operit-util --test github_release_update
+      - name: Verify operit-util unit suites
+        run: cargo test --locked --manifest-path core/Cargo.toml -p operit-util --lib
+
+  diag-unit-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: hosts/common/operit-host-native-scheduler
+      - name: Run G1-G5 owner diagnostics unit and owner-loop tests
+        working-directory: hosts/common/operit-host-native-scheduler
+        run: |
+          cargo test --locked --no-default-features owner_diag
+          # Run the full non-V8 suite serially: baseline cooperative_factory_panic_does_not_kill_its_owner_thread
+          # assumes 64 submissions only advance its own round-robin cursor, which concurrent tests also advance.
+          cargo test --locked --no-default-features -- --test-threads=1
+
+  core-diag-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      RUST_TOOLCHAIN_VERSION: 1.95.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare plugin build dependencies
+        run: |
+          python -m venv .venv
+          corepack enable pnpm
+          npm install --prefix .ci-tools/typescript --no-audit --no-fund typescript@5.9.3
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends emscripten lld
+      - name: Generate runtime assets
+        run: |
+          python plugins/tools/sync_plugin_packages.py --source runtime --no-hot-reload
+          python tools/build_scripts/models_dev_bundle.py
+      - name: Check instrumented JS bridge and runtime crates
+        run: cargo check --locked --manifest-path core/Cargo.toml -p operit-js-bridge -p operit-runtime
+
+  build-android:
+    needs: [build-android-runtime, core-update-regressions, diag-unit-tests, core-diag-check]
+    runs-on: windows-2025
+    timeout-minutes: 180
+    env:
+      RUSTFLAGS: -Awarnings
+      RUST_TOOLCHAIN_VERSION: 1.95.0
+      FVM_VERSION: 4.3.0
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify Nova release guard regressions
+        shell: pwsh
+        run: |
+          python tools/tests/test_nova_release.py
+
+      - name: Download Android terminal runtime
+        uses: actions/download-artifact@v4
+        with:
+          name: operit2-android-runtime-${{ github.sha }}
+          path: apps/flutter/app/android/app/src/main
+
+      - name: Install bootstrap Dart
+        uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.11.5
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install Emscripten
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: 4.0.10
+          actions-cache-folder: emsdk-cache
+
+      - name: Install plugin build tools
+        shell: pwsh
+        run: |
+          npm install --prefix .ci-tools/typescript --no-audit --no-fund typescript@5.9.3
+
+      - name: Install Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Flutter SDK (fvm)
+        uses: actions/cache@v4
+        with:
+          path: ~/fvm/versions
+          key: ${{ runner.os }}-fvm-${{ hashFiles('apps/flutter/app/.fvmrc') }}
+
+      - name: Cache Dart pub packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/AppData/Roaming/Pub/Cache
+            ~/AppData/Local/Pub/Cache
+          key: ${{ runner.os }}-pub-${{ hashFiles('apps/flutter/app/pubspec.lock') }}
+          restore-keys: ${{ runner.os }}-pub-
+
+      - name: Install FVM
+        shell: pwsh
+        run: |
+          dart pub global activate fvm $env:FVM_VERSION
+          "$env:APPDATA\Pub\Cache\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Install project Flutter SDK
+        working-directory: apps/flutter/app
+        shell: pwsh
+        run: fvm install --skip-pub-get
+
+      - name: Install Android SDK cmake for boring-sys
+        shell: pwsh
+        run: |
+          $sdk = $env:ANDROID_HOME
+          if ([string]::IsNullOrWhiteSpace($sdk)) { $sdk = $env:ANDROID_SDK_ROOT }
+          if ([string]::IsNullOrWhiteSpace($sdk)) {
+            throw "ANDROID_HOME and ANDROID_SDK_ROOT are both unset on this runner"
+          }
+          $cmake = Join-Path $sdk "cmake/3.22.1/bin/cmake.exe"
+          if (Test-Path -LiteralPath $cmake) {
+            Write-Host "cmake 3.22.1 already present at $cmake"
+            exit 0
+          }
+          $sdkmanager = Get-ChildItem -Path (Join-Path $sdk "cmdline-tools") -Recurse -Filter "sdkmanager.bat" -ErrorAction SilentlyContinue |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $sdkmanager) {
+            throw "sdkmanager was not found under $(Join-Path $sdk 'cmdline-tools'); cannot install cmake;3.22.1"
+          }
+          Write-Host "Installing cmake;3.22.1 using $sdkmanager"
+          # boring-sys 5.6.1 builds BoringSSL with cmake and resolves it from the SDK path.
+          # Without this step the bridge crate fails with "is `cmake` not installed?" whenever
+          # the V8 source cache misses, so the failure looks intermittent but is deterministic.
+          "y`ny`ny`ny`ny`n" | & $sdkmanager "cmake;3.22.1"
+          if (-not (Test-Path -LiteralPath $cmake)) {
+            throw "cmake 3.22.1 was not installed at $cmake"
+          }
+          Write-Host "cmake 3.22.1 installed at $cmake"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+          targets: aarch64-linux-android
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('apps/flutter/app/android/**/*.gradle*', 'apps/flutter/app/android/**/gradle-wrapper.properties', 'apps/flutter/app/android/**/gradle.properties') }}
+          restore-keys: ${{ runner.os }}-gradle-
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-deps-${{ hashFiles('apps/flutter/native/operit-flutter-bridge/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-deps-
+
+      - name: Prepare Android bindgen libclang
+        shell: pwsh
+        run: |
+          $version = "21.1.8"
+          $packageName = "libclang.runtime.win-x64.$version"
+          $toolsDir = "target/operit-build-tools"
+          $packageDir = Join-Path $toolsDir $packageName
+          $archive = Join-Path $toolsDir "$packageName.nupkg"
+          New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/libclang.runtime.win-x64/$version" -OutFile $archive
+          Expand-Archive -Path $archive -DestinationPath $packageDir -Force
+          $libclang = Join-Path $packageDir "runtimes/win-x64/native/libclang.dll"
+          if (-not (Test-Path -LiteralPath $libclang)) {
+            throw "Android bindgen libclang was not prepared at $libclang"
+          }
+
+      - name: Restore Android signing material
+        shell: pwsh
+        env:
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          ANDROID_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+          ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+        run: python tools/build_scripts/nova_release_support.py --restore-signing
+
+      - name: Cache source-built Android V8
+        uses: actions/cache@v4
+        with:
+          path: tools/release/work/android-v8
+          key: ${{ runner.os }}-${{ runner.arch }}-android-v8-${{ hashFiles('tools/build_scripts/prepare_android_v8.py', 'apps/flutter/native/operit-flutter-bridge/Cargo.lock') }}
+
+      - name: Resolve Nova release version and build number
+        id: nova_version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path apps/flutter/app/pubspec.yaml -Pattern '^version:\s*(\d+\.\d+\.\d+)\+(\d+)\s*$').Matches
+          if ($version.Count -ne 1) {
+            throw "apps/flutter/app/pubspec.yaml must contain exactly one release version line"
+          }
+          $release = python -c "import sys; sys.path.insert(0, 'tools/build_scripts'); from release_artifacts import release_version; print(release_version())"
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($release)) {
+            throw "Cannot resolve the shared release version from the Cargo manifests"
+          }
+          $release = $release.Trim()
+          if ($version[0].Groups[1].Value -ne $release.Split('-')[0]) {
+            throw "pubspec build name $($version[0].Groups[1].Value) does not match release version $release"
+          }
+          "release_version=$release" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "build_name=$($version[0].Groups[1].Value)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "build_number=$($version[0].Groups[2].Value)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $tagVersion = python -c "import sys; sys.path.insert(0, 'tools/build_scripts'); from release_artifacts import release_version; from stage_nova_release_assets import tag_version; print(tag_version(release_version(), $($version[0].Groups[2].Value), ${{ github.run_number }}))"
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($tagVersion)) {
+            throw "Cannot resolve the per-run tag version"
+          }
+          "tag_version=$($tagVersion.Trim())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build and package Android app
+        shell: pwsh
+        env:
+          # Bake the full per-run version into CORE_VERSION so the installed
+          # build compares equal to its release tag (no perpetual update nag).
+          OPERIT_RELEASE_VERSION: ${{ steps.nova_version.outputs.tag_version }}
+        run: python tools/build_scripts/build_flutter_android.py --build-name ${{ steps.nova_version.outputs.build_name }} --build-number ${{ steps.nova_version.outputs.build_number }} --enforce-lockfile --nova-release
+
+      - name: Verify Nova package identity and save provenance
+        shell: pwsh
+        run: python tools/build_scripts/verify_nova_release.py --build-number ${{ steps.nova_version.outputs.build_number }}
+
+      - name: Stage release assets under the full per-run tag version
+        id: nova_assets
+        shell: pwsh
+        run: python tools/build_scripts/stage_nova_release_assets.py --build-number ${{ steps.nova_version.outputs.build_number }} --run-number ${{ github.run_number }}
+
+      - name: Export diagnostic patch, checksums and release notes
+        shell: bash
+        env:
+          BASE_SHA: 86954827ab5001831f357a77c2ef6938bffca530
+        run: |
+          set -euo pipefail
+          PATCH_FILE="tools/release/dist/diag-owner-stall.patch"
+          git diff "$BASE_SHA" "${{ github.sha }}" -- . ':!tools/release/dist' > "$PATCH_FILE"
+          test -s "$PATCH_FILE"
+          cd tools/release/dist
+          PATCH_NAME="$(basename "$PATCH_FILE")"
+          sha256sum "$PATCH_NAME" >> SHA256SUMS
+          cat SHA256SUMS
+          cd - >/dev/null
+          {
+            echo ""
+            echo "## 诊断包说明（只观测、不改超时/调度行为）"
+            echo ""
+            echo "- 精确基线: \`86954827ab5001831f357a77c2ef6938bffca530\` (versionCode 2087) + G1–G6 纯观测插桩"
+            echo "- 诊断补丁: \`diag-owner-stall.patch\`（已计入 SHA256SUMS）"
+            echo "- 观测输出: 日志 tag \`OwnerStallDiag\` / \`NotificationQueueStall\` / \`HostEventDiag\` / \`HostEventScheduleReceiver\`，同时写入 logcat"
+            echo "- Actions run: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "- 本次不覆盖任何既有 release；是否安装做 30 分钟息屏对照由 owner 另行拍板。"
+          } >> tools/release/dist/nova-release-notes.md
+
+      - name: Run focused Flutter regressions
+        working-directory: apps/flutter/app
+        shell: pwsh
+        run: fvm flutter test test/structured_message_part_renderer_test.dart test/update/
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: operit2-android-${{ github.sha }}
+          path: |
+            tools/release/dist/operit2-app-android-arm64-v8a-*.apk
+            tools/release/dist/nova-provenance.json
+            tools/release/dist/SHA256SUMS
+            tools/release/dist/diag-owner-stall.patch
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish Nova prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          # Per-run tag: never overwrite a same-named release, so the
+          # timestamp and tag always match the APK actually shipped.
+          tag_name: v${{ steps.nova_assets.outputs.tag_version }}
+          name: Operit Nova ${{ steps.nova_version.outputs.release_version }} b${{ steps.nova_version.outputs.build_number }}.${{ github.run_number }} (${{ github.sha }})
+          target_commitish: ${{ github.sha }}
+          # Per-run tags always carry prerelease identifiers (rc….b… or -b…);
+          # the updater's channel marker requires the GitHub flag to match.
+          prerelease: true
+          make_latest: 'false'
+          draft: false
+          fail_on_unmatched_files: true
+          body_path: tools/release/dist/nova-release-notes.md
+          files: |
+            tools/release/dist/operit2-app-android-arm64-v8a-*.apk
+            tools/release/dist/nova-provenance.json
+            tools/release/dist/SHA256SUMS
+            tools/release/dist/diag-owner-stall.patch
+
+      - name: Build and package Android module
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: python tools/build_scripts/build_android_module_release.py --enforce-lockfile
+
+      - name: Upload Android module artifact
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: operit2-android-module-${{ github.sha }}
+          path: tools/release/dist/operit2-module-android-arm64-v8a-*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

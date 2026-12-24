@@ -443,6 +443,7 @@ impl JsEngineWorker {
             let taskWakeSlot = wakeSlot.clone();
             let taskAlive = wakeAlive.clone();
             let task: operit_host_api::HostJavaScriptRuntimeStateAsyncTask = Box::new(move |state, interrupt| Box::pin(scopedJavaScriptTask(async move {
+                operit_host_api::markHostOwnerTaskKind("BgWake", "");
                 if !taskAlive.load(Ordering::Acquire) {
                     return Ok(Box::new(()) as HostJavaScriptRuntimeStateOutput);
                 }
@@ -500,10 +501,18 @@ impl JsEngineWorker {
             "kind=js_cancel callId={callId} timedOut={} runtimeAlive={}",
             interrupt.didTimeOut(), self.alive.load(Ordering::Acquire),
         ));
+        let cancelCallId = callId.clone();
+        let innerCancel = scriptRequestStepTask(JsScriptRequestStep::Cancel(callId));
+        let cancelTask: operit_host_api::HostJavaScriptRuntimeStateAsyncTask = Box::new(move |state, interrupt| {
+            Box::pin(async move {
+                operit_host_api::markHostOwnerTaskKind("Cancel", &cancelCallId);
+                innerCancel(state, interrupt).await
+            })
+        });
         let result = self.runtimeHost.enqueueHostJavaScriptRuntimeStateTask(
             self.stateHandle,
             HostJavaScriptExecutionInterrupt::unlimited(),
-            scriptRequestStepTask(JsScriptRequestStep::Cancel(callId)),
+            cancelTask,
         );
         if let Err(error) = result {
             AppLogger::e(
@@ -609,11 +618,13 @@ impl JsEngineWorker {
             };
             let completionForStart = completion.clone();
             let timingForStart = request.ipcTiming.clone();
+            let callIdForMark = request.callId.clone();
             let aliveForStart = worker.alive.clone();
             let task = scriptRequestStepTask(JsScriptRequestStep::Start(request));
             worker.runtimeHost.enqueueHostJavaScriptRuntimeStateTask(
                 worker.stateHandle, interrupt,
                 Box::new(move |state, interrupt| Box::pin(scopedJavaScriptTask(async move {
+                    operit_host_api::markHostOwnerTaskKind("Start", &callIdForMark);
                     let result = async {
                         if let Some(timing) = &timingForStart {
                             timing.mark("schedulerWaitMs").map_err(javaScriptExecutionErrorFromHost)?;
@@ -684,10 +695,12 @@ impl JsEngineWorker {
         let params = params.clone();
         Box::pin(async move {
             let (sender, receiver) = tokio::sync::oneshot::channel();
+            let functionNameForMark = functionName.clone();
             worker.runtimeHost.enqueueHostJavaScriptRuntimeStateTask(
                 worker.stateHandle,
                 HostJavaScriptExecutionInterrupt::unlimited(),
                 Box::new(move |state, interrupt| Box::pin(scopedJavaScriptTask(async move {
+                    operit_host_api::markHostOwnerTaskKind("Registration", &functionNameForMark);
                     let state = state.downcast_mut::<JsEngineState>().ok_or_else(|| {
                         HostError::new("JavaScript runtime state type does not match")
                     })?;
@@ -945,6 +958,7 @@ impl PreparedJsEngine {
                 HostJavaScriptExecutionInterrupt::unlimited(),
                 Box::new(move |state, _interrupt| {
                     Box::pin(async move {
+                        operit_host_api::markHostOwnerTaskKind("Binding", "");
                         let state = state.downcast_mut::<JsEngineState>().ok_or_else(|| {
                             HostError::new("JavaScript runtime state type does not match")
                         })?;
@@ -1438,11 +1452,12 @@ impl JsEngineState {
             )).await;
             let completedAtMs = currentTimeMillisU128();
             AppLogger::trace("JsExecutionTiming", &format!(
-                "kind=js_start callId={} function={} scriptBytes={} sourceRegistered={} queueMs={} initializeMs={} invokeMs={}",
+                "kind=js_start callId={} function={} scriptBytes={} sourceRegistered={} queueMs={} initializeMs={} invokeMs={}{}",
                 callId, functionName, scriptBytes, sourceRegistered,
                 startedAtMs.saturating_sub(submittedAtMs),
                 invokeAtMs.saturating_sub(startedAtMs),
                 completedAtMs.saturating_sub(invokeAtMs),
+                operit_host_api::hostOwnerDiagFields(),
             ));
             if let Err(error) = invocation {
                 self.cancelJavaScriptExecutionAsync(&callId).await;

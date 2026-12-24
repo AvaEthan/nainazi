@@ -6,10 +6,13 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+
+private const val HOST_EVENT_DIAG_TAG: String = "HostEventDiag"
 
 internal data class AndroidHostEventSchedule(
     val scheduleId: String,
@@ -181,7 +184,14 @@ object AndroidHostEventScheduler {
                 schedules[scheduleId] = nextSchedule
                 scheduleAlarm(applicationContext, nextSchedule)
             }
+            val nextComputed = schedules[scheduleId]?.nextFireAtMillis ?: -1L
             writeSchedules(applicationContext, schedules)
+            Log.i(
+                HOST_EVENT_DIAG_TAG,
+                "kind=HostAlarmConsumeFire scheduleId=${schedule.scheduleId} firedNextFireAtMillis=${schedule.nextFireAtMillis} " +
+                    "nextComputedNextFireAtMillis=$nextComputed nowMillis=${System.currentTimeMillis()} " +
+                    "elapsedRealtimeMillis=${SystemClock.elapsedRealtime()}",
+            )
             return schedule
         }
     }
@@ -394,6 +404,11 @@ object AndroidHostEventScheduler {
             schedule.nextFireAtMillis,
             pendingIntent(context, schedule.scheduleId),
         )
+        Log.i(
+            HOST_EVENT_DIAG_TAG,
+            "kind=HostAlarmSchedule scheduleId=${schedule.scheduleId} nextFireAtMillis=${schedule.nextFireAtMillis} " +
+                "nowMillis=${System.currentTimeMillis()} elapsedRealtimeMillis=${SystemClock.elapsedRealtime()} kind=${schedule.kind}",
+        )
     }
 
     /** Cancels one previously registered Android system alarm. */
@@ -444,6 +459,10 @@ class HostEventScheduleReceiver : BroadcastReceiver() {
     /** Consumes one alarm and finishes the broadcast after Android accepts the service intent. */
     override fun onReceive(context: Context, intent: Intent) {
         val pendingResult = goAsync()
+        Log.i(
+            HOST_EVENT_DIAG_TAG,
+            "kind=HostAlarmBroadcastReceived scheduleId=${intent.getStringExtra("scheduleId")} nowMillis=${System.currentTimeMillis()} elapsedRealtimeMillis=${SystemClock.elapsedRealtime()}",
+        )
         try {
             val scheduleId = intent.getStringExtra("scheduleId")
             if (scheduleId.isNullOrBlank()) {

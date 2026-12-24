@@ -10,7 +10,19 @@ use operit_host_api::{
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, Once};
+
+use crate::owner_diag::StateOwnerDiagFuture;
+
+fn installOwnerDiagHooksOnce() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        operit_host_api::installHostOwnerDiagHooks(
+            crate::owner_diag::markCurrentOwnerTask,
+            crate::owner_diag::currentOwnerDiagFields,
+        );
+    });
+}
 use std::time::Duration;
 
 enum NativeJavaScriptStateRequest {
@@ -105,52 +117,74 @@ impl HostJavaScriptRuntimeHost for JavaScriptRuntimeHost {
         let (requestSender, mut requestReceiver) =
             tokio::sync::mpsc::unbounded_channel::<NativeJavaScriptStateRequest>();
         let (createdSender, createdReceiver) = mpsc::channel::<HostResult<()>>();
-        crate::NativeHostRuntimeTaskSchedulerHost::new().scheduleJavaScriptStateTask(
+        installOwnerDiagHooksOnce();
+        let diag = crate::owner_diag::registerState(stateId);
+        let diagForLoop = diag.clone();
+        let scheduleResult = crate::NativeHostRuntimeTaskSchedulerHost::new().scheduleJavaScriptStateTask(
             taskName,
             kind,
             Box::new(move || {
-                Box::pin(async move {
-                    let mut state = match factory() {
-                        Ok(state) => {
-                            let _ = createdSender.send(Ok(()));
-                            state
-                        }
-                        Err(error) => {
-                            let _ = createdSender.send(Err(error));
-                            return;
-                        }
-                    };
-                    while let Some(request) = requestReceiver.recv().await {
-                        match request {
-                            NativeJavaScriptStateRequest::Enqueue { task, interrupt } => {
-                                if let Err(error) = task(state.as_mut(), interrupt).await {
-                                    operit_host_api::logHostError(
-                                        "JavaScriptRuntime",
-                                        &error.to_string(),
-                                    );
+                Box::pin(StateOwnerDiagFuture {
+                    diag: diagForLoop.clone(),
+                    inner: Box::pin(async move {
+                        let mut state = match factory() {
+                            Ok(state) => {
+                                let _ = createdSender.send(Ok(()));
+                                state
+                            }
+                            Err(error) => {
+                                let _ = createdSender.send(Err(error));
+                                crate::owner_diag::unregisterState(stateId);
+                                return;
+                            }
+                        };
+                        loop {
+                            diagForLoop.recordBeforeRecv();
+                            let received = requestReceiver.recv().await;
+                            let Some(request) = received else { break; };
+                            diagForLoop.recordDequeue();
+                            match request {
+                                NativeJavaScriptStateRequest::Enqueue { task, interrupt } => {
+                                    if let Err(error) = task(state.as_mut(), interrupt).await {
+                                        operit_host_api::logHostError(
+                                            "JavaScriptRuntime",
+                                            &error.to_string(),
+                                        );
+                                    }
+                                    diagForLoop.recordDone();
+                                }
+                                NativeJavaScriptStateRequest::Execute {
+                                    task,
+                                    interrupt,
+                                    response,
+                                } => {
+                                    let _ = response.send(task(state.as_mut(), interrupt));
+                                    diagForLoop.recordDone();
+                                }
+                                NativeJavaScriptStateRequest::ExecuteAsync {
+                                    task,
+                                    interrupt,
+                                    response,
+                                } => {
+                                    let result = task(state.as_mut(), interrupt).await;
+                                    let _ = response.send(result);
+                                    diagForLoop.recordDone();
+                                }
+                                NativeJavaScriptStateRequest::Shutdown => {
+                                    diagForLoop.recordDone();
+                                    break;
                                 }
                             }
-                            NativeJavaScriptStateRequest::Execute {
-                                task,
-                                interrupt,
-                                response,
-                            } => {
-                                let _ = response.send(task(state.as_mut(), interrupt));
-                            }
-                            NativeJavaScriptStateRequest::ExecuteAsync {
-                                task,
-                                interrupt,
-                                response,
-                            } => {
-                                let result = task(state.as_mut(), interrupt).await;
-                                let _ = response.send(result);
-                            }
-                            NativeJavaScriptStateRequest::Shutdown => break,
                         }
-                    }
+                        crate::owner_diag::unregisterState(stateId);
+                    }),
                 })
             }),
-        )?;
+        );
+        if scheduleResult.is_err() {
+            crate::owner_diag::unregisterState(stateId);
+        }
+        scheduleResult?;
         createdReceiver.recv().map_err(|error| {
             HostError::new(format!(
                 "JavaScript runtime state creation disconnected: {error}"
@@ -179,6 +213,7 @@ impl HostJavaScriptRuntimeHost for JavaScriptRuntimeHost {
                 response,
             })
             .map_err(|error| HostError::new(error.to_string()))?;
+        crate::owner_diag::recordStateSend(handle.id);
         receiver
             .recv()
             .map_err(|_| HostError::new("JavaScript runtime state worker disconnected"))?
@@ -194,7 +229,9 @@ impl HostJavaScriptRuntimeHost for JavaScriptRuntimeHost {
         let worker = self.stateWorker(handle)?;
         worker
             .send(NativeJavaScriptStateRequest::Enqueue { task, interrupt })
-            .map_err(|error| HostError::new(error.to_string()))
+            .map_err(|error| HostError::new(error.to_string()))?;
+        crate::owner_diag::recordStateSend(handle.id);
+        Ok(())
     }
 
     /// Executes one asynchronous operation on a native JavaScript state thread.
@@ -215,6 +252,7 @@ impl HostJavaScriptRuntimeHost for JavaScriptRuntimeHost {
                     response,
                 })
                 .map_err(|error| HostError::new(error.to_string()))?;
+            crate::owner_diag::recordStateSend(handle.id);
             receiver
                 .await
                 .map_err(|_| HostError::new("JavaScript runtime state worker disconnected"))?
@@ -730,5 +768,151 @@ mod bridge_tests {
         assert!(interrupt.didTimeOut());
         controller.replace(Vec::new());
         assert_eq!(runtime.evaluateHostJavaScriptString("resumed", "String(1+1)").unwrap(), "2");
+    }
+}
+
+#[cfg(test)]
+mod owner_diag_integration_tests {
+    use super::*;
+    use crate::owner_diag::{classifyOwner, OwnerClass, PHASE_INSIDE_TASK};
+    use operit_host_api::{
+        HostJavaScriptExecutionInterrupt, HostJavaScriptRuntimeHost, HostJavaScriptRuntimeStateKind,
+        HostJavaScriptRuntimeStateOutput,
+    };
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn waitUntil(timeoutMs: u64, predicate: impl Fn() -> bool) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed().as_millis() < u128::from(timeoutMs) {
+            if predicate() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        predicate()
+    }
+
+    /// Exercises the real JavaScriptRuntimeHost owner mpsc loop without V8.
+    #[test]
+    fn real_owner_loop_distinguishes_closure_pending_from_idle_recv() {
+        let host = JavaScriptRuntimeHost::withRuntimeFactory(Arc::new(|_, _| {
+            unreachable!("factory is not used when state factory is supplied directly")
+        }));
+        let handle = host
+            .createHostJavaScriptRuntimeState(
+                "OwnerDiagTestState",
+                HostJavaScriptRuntimeStateKind::Execution,
+                Box::new(|| Ok(Box::new(41usize) as operit_host_api::HostJavaScriptRuntimeState)),
+            )
+            .expect("create state");
+        let stateId = handle.id;
+
+        let (releaseTx, releaseRx) = tokio::sync::oneshot::channel::<()>();
+        let (startedTx, startedRx) = mpsc::channel::<String>();
+        let completed = Arc::new(AtomicU32::new(0));
+
+        // Task 1: simulates a closure suspended on an unresolved inner await.
+        host.enqueueHostJavaScriptRuntimeStateTask(
+            handle,
+            HostJavaScriptExecutionInterrupt::unlimited(),
+            Box::new(move |state, _interrupt| {
+                Box::pin(async move {
+                    assert_eq!(*state.downcast_ref::<usize>().unwrap(), 41);
+                    operit_host_api::markHostOwnerTaskKind("Start", "c83aa204abcd");
+                    let fields = operit_host_api::hostOwnerDiagFields();
+                    let _ = startedTx.send(fields);
+                    let _ = releaseRx.await;
+                    Ok(Box::new(()) as HostJavaScriptRuntimeStateOutput)
+                })
+            }),
+        )
+        .expect("enqueue hanging task");
+
+        // Tasks 2 and 3: pile up behind the pending closure (Enqueue channel).
+        for _ in 0..2 {
+            let completed = completed.clone();
+            host.enqueueHostJavaScriptRuntimeStateTask(
+                handle,
+                HostJavaScriptExecutionInterrupt::unlimited(),
+                Box::new(move |_state, _interrupt| {
+                    Box::pin(async move {
+                        completed.fetch_add(1, Ordering::SeqCst);
+                        Ok(Box::new(()) as HostJavaScriptRuntimeStateOutput)
+                    })
+                }),
+            )
+            .expect("enqueue trailing task");
+        }
+
+        let diagFields = startedRx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("owner started first closure");
+        assert!(
+            diagFields.contains(&format!("stateId={stateId}")),
+            "expected stateId in diag fields, got: {diagFields}"
+        );
+
+        // While closure #1 is still pending, assert exact real counters and classification.
+        assert!(waitUntil(2_000, || {
+            crate::owner_diag::snapshotForTest(stateId)
+                .map(|s| s.sendSeq == 3 && s.dequeueSeq == 1 && s.doneSeq == 0)
+                .unwrap_or(false)
+        }), "expected real counters send=3 dequeue=1 done=0");
+        let stalled = crate::owner_diag::snapshotForTest(stateId).unwrap();
+        assert_eq!(stalled.phase, PHASE_INSIDE_TASK);
+        assert_eq!(stalled.kind, "Start");
+        assert_eq!(stalled.callIdShort, "c83aa204");
+        let stalledWithAge = crate::owner_diag::OwnerStallSnapshot {
+            sinceProgressMs: crate::owner_diag::STALL_THRESHOLD_MS + 1,
+            ..stalled
+        };
+        assert_eq!(classifyOwner(&stalledWithAge, crate::owner_diag::STALL_THRESHOLD_MS), OwnerClass::InsideTaskPending);
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+
+        // Unblock closure #1 and verify FIFO drain + completion accounting.
+        let _ = releaseTx.send(());
+        assert!(waitUntil(5_000, || completed.load(Ordering::SeqCst) == 2));
+
+        // Verify ExecuteAsync path also tracks send/dequeue/done and returns result.
+        let fut = host.executeHostJavaScriptRuntimeStateAsyncTask(
+            handle,
+            HostJavaScriptExecutionInterrupt::unlimited(),
+            Box::new(|state, _interrupt| {
+                let value = *state.downcast_ref::<usize>().unwrap() + 1;
+                Box::pin(async move { Ok(Box::new(value) as HostJavaScriptRuntimeStateOutput) })
+            }),
+        );
+        let rt = tokio::runtime::Builder::new_current_thread().build().expect("test runtime");
+        let asyncOut = rt.block_on(fut).expect("async execute");
+        assert_eq!(*asyncOut.downcast::<usize>().unwrap(), 42);
+        let out = host
+            .executeHostJavaScriptRuntimeStateTask(
+                handle,
+                HostJavaScriptExecutionInterrupt::unlimited(),
+                Box::new(|state, _| {
+                    let v = *state.downcast_ref::<usize>().unwrap() + 1;
+                    Ok(Box::new(v) as HostJavaScriptRuntimeStateOutput)
+                }),
+            )
+            .expect("sync execute");
+        assert_eq!(*out.downcast::<usize>().unwrap(), 42);
+
+        // Now state is idle at recv with no backlog: real counters must match send==dequeue==done and classify Healthy.
+        assert!(waitUntil(2_000, || {
+            crate::owner_diag::snapshotForTest(stateId)
+                .map(|s| s.sendSeq == 5 && s.dequeueSeq == 5 && s.doneSeq == 5)
+                .unwrap_or(false)
+        }), "expected drained counters send=dequeue=done=5");
+        let idle = crate::owner_diag::snapshotForTest(stateId).unwrap();
+        let idleWithLongQuiet = crate::owner_diag::OwnerStallSnapshot {
+            sinceProgressMs: 3_600_000,
+            ..idle
+        };
+        assert_eq!(classifyOwner(&idleWithLongQuiet, crate::owner_diag::STALL_THRESHOLD_MS), OwnerClass::Healthy);
+
+        host.destroyHostJavaScriptRuntimeState(handle).expect("shutdown state");
+        assert!(waitUntil(5_000, || {
+            crate::owner_diag::snapshotForTest(stateId).is_none()
+        }), "state diag unregistered after owner loop exit");
     }
 }

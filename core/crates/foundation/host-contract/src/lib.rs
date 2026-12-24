@@ -106,6 +106,30 @@ pub fn tryLogHostConsole(priority: i32, tag: &str, message: &str) -> bool {
     }
 }
 
+static HOST_OWNER_TASK_MARK_HOOK: std::sync::OnceLock<fn(&str, &str)> = std::sync::OnceLock::new();
+static HOST_OWNER_DIAG_FIELDS_HOOK: std::sync::OnceLock<fn() -> String> = std::sync::OnceLock::new();
+
+/// Installs read-only owner task diagnostics callbacks once (no-op when unset).
+pub fn installHostOwnerDiagHooks(mark: fn(&str, &str), fields: fn() -> String) {
+    let _ = HOST_OWNER_TASK_MARK_HOOK.set(mark);
+    let _ = HOST_OWNER_DIAG_FIELDS_HOOK.set(fields);
+}
+
+/// Marks the closure kind currently executing on an owner loop, if instrumented.
+pub fn markHostOwnerTaskKind(kind: &str, callId: &str) {
+    if let Some(hook) = HOST_OWNER_TASK_MARK_HOOK.get() {
+        hook(kind, callId);
+    }
+}
+
+/// Returns diagnostic owner identity fields for timing logs, or an empty string.
+pub fn hostOwnerDiagFields() -> String {
+    HOST_OWNER_DIAG_FIELDS_HOOK
+        .get()
+        .map(|hook| hook())
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostEnvironmentDescriptor {
     pub id: String,

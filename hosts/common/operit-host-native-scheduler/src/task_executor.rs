@@ -80,6 +80,7 @@ struct Worker {
     retiring: bool,
     inbox: Option<ReadyTask>,
     stackSize: usize,
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -560,6 +561,11 @@ impl Executor {
             return Ok(None);
         }
         let index = slot.unwrap_or(state.workers.len());
+        let generation = state
+            .workers
+            .get(index)
+            .map(|worker| worker.generation.wrapping_add(1))
+            .unwrap_or(1);
         let (updates, receiver) = watch::channel(());
         let shared = self.clone();
         let stackSize = self.stackFor(class);
@@ -570,7 +576,7 @@ impl Executor {
             } else {
                 stackSize
             })
-            .spawn(move || shared.runWorker(index, receiver))?;
+            .spawn(move || shared.runWorker(index, generation, receiver))?;
         let worker = Worker {
             thread: Some(thread),
             updates,
@@ -581,6 +587,7 @@ impl Executor {
             retiring: false,
             inbox: None,
             stackSize,
+            generation,
         };
         if index == state.workers.len() {
             state.workers.push(worker);
@@ -591,7 +598,8 @@ impl Executor {
     }
 
     /// Runs a LocalSet against the central driver without creating a per-worker runtime.
-    fn runWorker(self: Arc<Self>, index: usize, updates: watch::Receiver<()>) {
+    fn runWorker(self: Arc<Self>, index: usize, generation: u64, updates: watch::Receiver<()>) {
+        crate::owner_diag::recordWorkerStart(index, generation);
         let stack = {
             let state = self.state.lock().expect("Host executor state");
             state.workers[index].stackSize
@@ -613,6 +621,7 @@ impl Executor {
         crate::withStackBudget(stack, execute).expect("Host worker stack allocation failed");
         #[cfg(not(feature = "esp32-compat"))]
         execute();
+        crate::owner_diag::recordWorkerExit(index, generation);
         let mut state = self.state.lock().expect("Host executor state");
         let worker = &mut state.workers[index];
         worker.retiring = true;
@@ -629,7 +638,15 @@ impl Executor {
         local: &tokio::task::LocalSet,
     ) {
         let mut stopping = self.stopping.clone();
+        let diagSlot = crate::owner_diag::workerSlot(index);
         loop {
+            if let Some(slot) = &diagSlot {
+                slot.loopIter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                slot.loopLastMonoMs.store(
+                    crate::owner_diag::monotonicNowMs(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             let task = self.state.lock().expect("Host executor state").workers[index]
                 .inbox
                 .take();
@@ -640,6 +657,7 @@ impl Executor {
                             future: Some(Box::pin(async move { factory().await })),
                             executor: self.clone(),
                             worker: index,
+                            diagSlot: diagSlot.clone(),
                         });
                     }
                     ReadyTask::Pooled(id, future, wake) => self.pollPooled(index, id, future, wake),
@@ -696,6 +714,7 @@ impl Executor {
         let lease = PollLease {
             executor: self,
             worker,
+            diagSlot: crate::owner_diag::workerSlot(worker),
         };
         let waker = Waker::from(wake);
         let mut cx = Context::from_waker(&waker);
@@ -928,11 +947,15 @@ impl SyncPoolShared {
 struct PollLease<'a> {
     executor: &'a Executor,
     worker: usize,
+    diagSlot: Option<Arc<crate::owner_diag::WorkerDiagSlot>>,
 }
 
 impl Drop for PollLease<'_> {
     /// Releases execution accounting after success, suspension or unwinding.
     fn drop(&mut self) {
+        if let Some(slot) = &self.diagSlot {
+            slot.trackedExit.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.executor.finishPoll(self.worker);
     }
 }
@@ -941,6 +964,7 @@ struct TrackedTask {
     future: Option<Pin<Box<dyn Future<Output = ()>>>>,
     executor: Arc<Executor>,
     worker: usize,
+    diagSlot: Option<Arc<crate::owner_diag::WorkerDiagSlot>>,
 }
 
 impl Future for TrackedTask {
@@ -949,16 +973,24 @@ impl Future for TrackedTask {
     /// Announces synchronous execution before entering application code.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
-        this.executor
-            .state
-            .lock()
-            .expect("Host executor state")
-            .workers[this.worker]
-            .polling = true;
+        if let Some(slot) = &this.diagSlot {
+            slot.trackedBeforeLock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let activeCount = {
+            let mut guard = this.executor.state.lock().expect("Host executor state");
+            let slot = &mut guard.workers[this.worker];
+            slot.polling = true;
+            slot.active
+        };
+        if let Some(slot) = &this.diagSlot {
+            slot.trackedAfterLock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            slot.activeHint.store(activeCount as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         this.executor.changed.notify_one();
         let _lease = PollLease {
             executor: &this.executor,
             worker: this.worker,
+            diagSlot: this.diagSlot.clone(),
         };
         this.future
             .as_mut()
