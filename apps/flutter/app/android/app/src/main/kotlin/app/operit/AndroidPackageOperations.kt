@@ -9,12 +9,19 @@ import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Process
+import android.os.ParcelFileDescriptor
 import android.provider.Settings
+import android.util.Log
 import app.operit.core.tools.system.AndroidPrivilegedCommandExecutor
 import app.operit.core.tools.system.AndroidPrivilegedCommandTarget
 import java.io.File
+import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import moe.shizuku.server.IShizukuService
 import org.json.JSONArray
 import org.json.JSONObject
+import rikka.shizuku.Shizuku
 
 /** Android package operations invoked through the owner interaction channel. */
 internal class AndroidPackageOperations(
@@ -59,6 +66,12 @@ internal class AndroidPackageOperations(
         require(file.isAbsolute && file.isFile && file.canRead()) { "APK is not a readable absolute file: $path" }
         val info = pm.getPackageArchiveInfo(file.absolutePath, 0)
             ?: throw IllegalArgumentException("File is not a valid APK: $path")
+        if (info.packageName == context.packageName) {
+            runCatching { installSelfWithPrivilegedPm(file) }
+                .onFailure { Log.w(TAG, "Privileged self-update failed; falling back to system installer", it) }
+                .getOrNull()
+                ?.let { return it }
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !pm.canRequestPackageInstalls()) {
             context.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${context.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -70,6 +83,82 @@ internal class AndroidPackageOperations(
         return result("install_app", info.packageName, context.getString(app.operit.R.string.operit_confirm_system_installer))
             .put("installState", "installer_opened")
     }
+
+    /**
+     * Installs an update for this app silently through an authorized Shizuku shell, bypassing the
+     * system package-installer prompts. Returns null to fall back to the system installer.
+     *
+     * The APK is staged into /data/local/tmp (readable by shell) via Shizuku stdin because the
+     * shell user cannot read the app's private storage. Installation and relaunch then run in a
+     * detached session so killing this app during replacement cannot abort the follow-up launch.
+     */
+    private fun installSelfWithPrivilegedPm(file: File): JSONObject? {
+        if (!AndroidPrivilegeAuthorization.isShizukuAuthorized()) return null
+        val server = Shizuku.getBinder() ?: return null
+        val token = UUID.randomUUID().toString().replace("-", "").take(12)
+        val stagedApk = "/data/local/tmp/.operit-update-$token.apk"
+        val logFile = "/data/local/tmp/.operit-update-$token.log"
+        val pkg = context.packageName
+
+        // Stage the APK through a Shizuku-owned process stdin into /data/local/tmp.
+        val copyService = Executors.newCachedThreadPool()
+        try {
+            val copyProcess = IShizukuService.Stub.asInterface(server).newProcess(
+                arrayOf("/system/bin/sh", "-c", "cat > '$stagedApk' && chmod 644 '$stagedApk'"),
+                null, "/",
+            )
+            try {
+                val stderrFuture = copyService.submit<String> {
+                    ParcelFileDescriptor.AutoCloseInputStream(copyProcess.errorStream).use { stream ->
+                        stream.readBytes().toString(Charsets.UTF_8)
+                    }
+                }
+                val copyFuture = copyService.submit {
+                    file.inputStream().use { input ->
+                        ParcelFileDescriptor.AutoCloseOutputStream(copyProcess.outputStream).use { output ->
+                            input.copyTo(output, 256 * 1024)
+                            output.flush()
+                        }
+                    }
+                    true
+                }
+                copyFuture.get(120, TimeUnit.SECONDS)
+                val exitFuture = copyService.submit<Int> { copyProcess.waitFor() }
+                val exitCode = exitFuture.get(30, TimeUnit.SECONDS)
+                val stderrText = runCatching { stderrFuture.get(5, TimeUnit.SECONDS) }.getOrDefault("")
+                check(exitCode == 0) { "Failed to stage APK for shell installation (exit=$exitCode): $stderrText" }
+            } finally {
+                runCatching { copyProcess.destroy() }
+            }
+        } finally {
+            copyService.shutdownNow()
+        }
+
+        // Detached session (setsid): survives Shizuku client cleanup and app process death.
+        val installScript = "sleep 1; " +
+            "/system/bin/pm install -r -d '$stagedApk' > '$logFile' 2>&1; " +
+            "echo PM_EXIT:$? >> '$logFile'; " +
+            "/system/bin/monkey -p '$pkg' -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; " +
+            "rm -f '$stagedApk'"
+        val launchCommand = "setsid /system/bin/sh -c ${shellQuote(installScript)} </dev/null >/dev/null 2>&1 &"
+        val launcherProcess = IShizukuService.Stub.asInterface(server).newProcess(
+            arrayOf("/system/bin/sh", "-c", launchCommand),
+            null, "/",
+        )
+        try {
+            launcherProcess.outputStream.close()
+            ParcelFileDescriptor.AutoCloseInputStream(launcherProcess.errorStream).use { it.readBytes() }
+            val code = launcherProcess.waitFor()
+            check(code == 0) { "Failed to launch detached pm install script (exit=$code)" }
+        } finally {
+            runCatching { launcherProcess.destroy() }
+        }
+
+        return result("install_app", pkg, "Installing update silently via shell; the app will restart automatically")
+            .put("installState", "completed")
+    }
+
+    private fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
     /** Reports success only after system confirmation and package removal verification. */
     private fun uninstall(name: String): JSONObject {
@@ -155,4 +244,8 @@ internal class AndroidPackageOperations(
 
     private fun isSystem(info: ApplicationInfo): Boolean =
         info.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+
+    private companion object {
+        const val TAG = "AndroidPackageOperations"
+    }
 }
