@@ -185,6 +185,7 @@ jobs:
         run: fvm install --skip-pub-get
 
       - name: Install Android SDK cmake for boring-sys
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $sdk = $env:ANDROID_HOME
@@ -263,8 +264,10 @@ jobs:
             sudo apt-get install -y --no-install-recommends libclang-21-dev llvm-21-dev lld-21 ninja-build
           fi
           echo "OPERIT_LIBCLANG_DIR=/usr/lib/llvm-21/lib" >> "$GITHUB_ENV"
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "cmake;3.22.1" "platform-tools"
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 3 -name sdkmanager | sort -V | tail -1)
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "cmake;3.22.1" "platform-tools"
+          test -x "$ANDROID_HOME/cmake/3.22.1/bin/cmake"
 
       - name: Restore Android signing material
         shell: pwsh
