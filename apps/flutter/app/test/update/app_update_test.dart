@@ -340,10 +340,11 @@ void main() {
     'missing originals follow the mobile-data switch on the full package',
     () async {
       for (final allowed in [true, false]) {
+        final network = StreamController<AppUpdateNetwork>.broadcast();
         final backend = Backend()
           ..mode = AppUpdateMode.needsBase
           ..fullBytes = 120000000
-          ..network = Stream.value(AppUpdateNetwork.restricted);
+          ..network = network.stream;
         final controller = AppUpdateController(
           backend: backend,
           loadSettings: () async => <String, Object?>{
@@ -351,12 +352,27 @@ void main() {
           },
           saveSettings: (values) async {},
         );
-        await controller.check();
-        await Future<void>.delayed(Duration.zero);
-        expect(controller.plan!.mode, AppUpdateMode.full);
-        expect(backend.downloads, allowed ? 1 : 0);
-        expect(backend.installs, 0);
-        controller.dispose();
+        try {
+          await controller.check();
+          network.add(AppUpdateNetwork.restricted);
+          await Future<void>.delayed(Duration.zero);
+          if (!allowed) {
+            // Metered-off skips background planning entirely until allowed.
+            expect(backend.plans, 0);
+            expect(controller.plan, isNull);
+            expect(controller.phase, AppUpdatePhase.available);
+            expect(backend.downloads, 0);
+          }
+          network.add(AppUpdateNetwork.unmetered);
+          await Future<void>.delayed(Duration.zero);
+          expect(backend.plans, 1);
+          expect(controller.plan!.mode, AppUpdateMode.full);
+          expect(backend.downloads, 1);
+          expect(backend.installs, 0);
+        } finally {
+          controller.dispose();
+          await network.close();
+        }
       }
     },
   );
