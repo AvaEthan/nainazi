@@ -87,6 +87,11 @@ function verifyRegistrationNamespace(): void {
   void registerToolPkgToolLifecycleHook;
   // @ts-expect-error Short global registration aliases are not part of the SDK.
   void registerToolLifecycleHook;
+  void ToolPkg.registerToolLifecycleObserver;
+  // @ts-expect-error Standalone registration aliases are not part of the SDK.
+  void registerToolPkgToolLifecycleObserver;
+  // @ts-expect-error Short global registration aliases are not part of the SDK.
+  void registerToolLifecycleObserver;
   void ToolPkg.registerPromptInputHook;
   // @ts-expect-error Standalone registration aliases are not part of the SDK.
   void registerToolPkgPromptInputHook;

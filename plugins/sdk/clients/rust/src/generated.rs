@@ -461,6 +461,8 @@ pub struct SdkToolPkgContainerRuntime {
     pub hostEventHooks: Vec<SdkToolPkgHostEventHookRuntime>,
     #[serde(rename = "toolLifecycleHooks")]
     pub toolLifecycleHooks: Vec<SdkToolPkgFunctionHookRuntime>,
+    #[serde(rename = "toolLifecycleObservers")]
+    pub toolLifecycleObservers: Vec<SdkToolPkgFunctionHookRuntime>,
     #[serde(rename = "toolPermissionHooks")]
     pub toolPermissionHooks: Vec<SdkToolPkgFunctionHookRuntime>,
     #[serde(rename = "networkTlsProfiles")]

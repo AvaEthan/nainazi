@@ -3826,6 +3826,10 @@ pub trait ToolPkgRegistryMethods: Send + Sync {
     ) -> ();
     /// Registers a callback for tool permission and execution stages.
     fn registerToolLifecycleHook(&self, definition: ToolPkgToolLifecycleHookRegistration) -> ();
+    /// Registers a non-intercepting tool lifecycle observer for execution progress and results only.
+    ///
+    /// Observers never participate in `tool_call_intercept` admission and their return values are ignored.
+    fn registerToolLifecycleObserver(&self, definition: ToolPkgToolLifecycleHookRegistration) -> ();
     /// Observes pending approval changes; enables the package's permission presentation API.
     fn registerToolPermissionHook(&self, definition: ToolPkgToolPermissionHookRegistration) -> ();
     /// Registers a callback around user-input processing.

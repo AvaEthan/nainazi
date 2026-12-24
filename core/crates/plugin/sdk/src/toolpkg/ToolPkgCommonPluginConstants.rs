@@ -75,6 +75,7 @@ pub const TOOLPKG_EVENT_CHAT_RESPONSE: &str = "chat_response";
 pub const TOOLPKG_REGISTRATION_CHAT_RUNTIME_HOOK: &str = "ToolPkg.registerChatRuntimeHook";
 pub const TOOLPKG_REGISTRATION_HOST_EVENT_HOOK: &str = "ToolPkg.registerHostEventHook";
 pub const TOOLPKG_REGISTRATION_TOOL_LIFECYCLE_HOOK: &str = "ToolPkg.registerToolLifecycleHook";
+pub const TOOLPKG_REGISTRATION_TOOL_LIFECYCLE_OBSERVER: &str = "ToolPkg.registerToolLifecycleObserver";
 pub const TOOLPKG_REGISTRATION_TOOL_PERMISSION_HOOK: &str = "ToolPkg.registerToolPermissionHook";
 pub const TOOLPKG_REGISTRATION_PROMPT_INPUT_HOOK: &str = "ToolPkg.registerPromptInputHook";
 pub const TOOLPKG_REGISTRATION_PROMPT_HISTORY_HOOK: &str = "ToolPkg.registerPromptHistoryHook";

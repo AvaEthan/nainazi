@@ -230,6 +230,11 @@ fn parseCapturedRegistration(
             TOOLPKG_REGISTRATION_TOOL_LIFECYCLE_HOOK,
             toolPkgId,
         )?,
+        toolLifecycleObservers: parseRegisteredItems(
+            &captured.toolLifecycleObservers,
+            TOOLPKG_REGISTRATION_TOOL_LIFECYCLE_OBSERVER,
+            toolPkgId,
+        )?,
         toolPermissionHooks: parseRegisteredItems(
             &captured.toolPermissionHooks,
             TOOLPKG_REGISTRATION_TOOL_PERMISSION_HOOK,
@@ -925,6 +930,26 @@ mod tests {
             ).unwrap();
             assert_eq!(entries[0].action.as_ref().unwrap().function, "existingAction");
         }
+    }
+
+    /// Separates explicit non-intercepting observers from policy hooks at capture parse time.
+    #[test]
+    fn captures_lifecycle_observers_separately_from_policy_hooks() {
+        let captured = ToolPkgMainRegistrationCapture {
+            toolLifecycleHooks: vec![
+                r#"{"id":"sbx_gate","function":"onIntercept"}"#.to_string(),
+            ],
+            toolLifecycleObservers: vec![
+                r#"{"id":"coding_coach_activity","function":"onToolLifecycle"}"#.to_string(),
+            ],
+            ..Default::default()
+        };
+        let registration = parseCapturedRegistration(captured, "sample").unwrap();
+        assert_eq!(registration.toolLifecycleHooks.len(), 1);
+        assert_eq!(registration.toolLifecycleHooks[0].id, "sbx_gate");
+        assert_eq!(registration.toolLifecycleObservers.len(), 1);
+        assert_eq!(registration.toolLifecycleObservers[0].id, "coding_coach_activity");
+        assert_eq!(registration.toolLifecycleObservers[0].function, "onToolLifecycle");
     }
 
     /// Supplies captured route and navigation JSON to the actual registration parser without a JavaScript or host substitute.

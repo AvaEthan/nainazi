@@ -893,6 +893,7 @@ class ToolPkgContainerRuntime {
     required this.chatResponseHooks,
     required this.hostEventHooks,
     required this.toolLifecycleHooks,
+    required this.toolLifecycleObservers,
     required this.toolPermissionHooks,
     required this.networkTlsProfiles,
     required this.promptInputHooks,
@@ -955,6 +956,7 @@ class ToolPkgContainerRuntime {
     chatResponseHooks: (value['chatResponseHooks'] as List<Object?>).map((item) => ToolPkgFunctionHookRuntime.fromMessagePackValue(item as Map<String, Object?>)).toList(growable: false),
     hostEventHooks: (value['hostEventHooks'] as List<Object?>).map((item) => ToolPkgHostEventHookRuntime.fromMessagePackValue(item as Map<String, Object?>)).toList(growable: false),
     toolLifecycleHooks: (value['toolLifecycleHooks'] as List<Object?>).map((item) => ToolPkgFunctionHookRuntime.fromMessagePackValue(item as Map<String, Object?>)).toList(growable: false),
+    toolLifecycleObservers: (value['toolLifecycleObservers'] as List<Object?>).map((item) => ToolPkgFunctionHookRuntime.fromMessagePackValue(item as Map<String, Object?>)).toList(growable: false),
     toolPermissionHooks: (value['toolPermissionHooks'] as List<Object?>).map((item) => ToolPkgFunctionHookRuntime.fromMessagePackValue(item as Map<String, Object?>)).toList(growable: false),
     networkTlsProfiles: value['networkTlsProfiles'] as bool,
     promptInputHooks: (value['promptInputHooks'] as List<Object?>).map((item) => ToolPkgFunctionHookRuntime.fromMessagePackValue(item as Map<String, Object?>)).toList(growable: false),
@@ -1017,6 +1019,7 @@ class ToolPkgContainerRuntime {
     'chatResponseHooks': chatResponseHooks.map((item) => item.toMessagePackValue()).toList(growable: false),
     'hostEventHooks': hostEventHooks.map((item) => item.toMessagePackValue()).toList(growable: false),
     'toolLifecycleHooks': toolLifecycleHooks.map((item) => item.toMessagePackValue()).toList(growable: false),
+    'toolLifecycleObservers': toolLifecycleObservers.map((item) => item.toMessagePackValue()).toList(growable: false),
     'toolPermissionHooks': toolPermissionHooks.map((item) => item.toMessagePackValue()).toList(growable: false),
     'networkTlsProfiles': networkTlsProfiles,
     'promptInputHooks': promptInputHooks.map((item) => item.toMessagePackValue()).toList(growable: false),
@@ -1077,6 +1080,7 @@ class ToolPkgContainerRuntime {
   final List<ToolPkgFunctionHookRuntime> chatResponseHooks;
   final List<ToolPkgHostEventHookRuntime> hostEventHooks;
   final List<ToolPkgFunctionHookRuntime> toolLifecycleHooks;
+  final List<ToolPkgFunctionHookRuntime> toolLifecycleObservers;
   final List<ToolPkgFunctionHookRuntime> toolPermissionHooks;
   final bool networkTlsProfiles;
   final List<ToolPkgFunctionHookRuntime> promptInputHooks;

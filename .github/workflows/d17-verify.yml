@@ -1,0 +1,56 @@
+name: D17 Lifecycle Observer Verify
+
+on:
+  push:
+    branches: [feat/tool-lifecycle-observer-d17]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-lifecycle-observer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUST_TOOLCHAIN_VERSION: 1.95.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install plugin TypeScript toolchain
+        run: npm install --prefix .ci-tools/typescript --no-audit --no-fund typescript@5.9.3
+      - name: Verify registration surface with TypeScript compiler
+        run: |
+          node .ci-tools/typescript/node_modules/typescript/bin/tsc --noEmit --strict --target ES2020 --moduleResolution node --skipLibCheck false tools/tests/toolpkg_registration_types.ts
+      - name: Run JavaScript observer registration tests
+        run: |
+          node --test tools/tests/toolpkg_lifecycle_observer.test.mjs tools/tests/toolpkg_api_compatibility.test.mjs
+          # automatic_ui_base.test.mjs resolves typescript from the built-in workflow package root.
+          mkdir -p plugins/packages/buildin/workflow/node_modules
+          ln -sfn "$GITHUB_WORKSPACE/.ci-tools/typescript/node_modules/typescript" plugins/packages/buildin/workflow/node_modules/typescript
+          node --test tools/tests/automatic_ui_base.test.mjs
+          rm -f plugins/packages/buildin/workflow/node_modules/typescript
+      - name: Run Rust Plugin SDK parser and observer tests
+        run: |
+          # Two unrelated baseline tests (bundled_script_packages_explicitly_use_current_api_version,
+          # bundled_terminal_tools_declare_display_in_every_platform_state) fail on bd620ad already
+          # because super_admin/tools.ts declares api_version 2.0.1 and a different display icon.
+          cargo test --locked --manifest-path core/Cargo.toml -p operit-plugin-sdk --lib toolpkg::ToolPkgParser
+          cargo test --locked --manifest-path core/Cargo.toml -p operit-plugin-sdk --lib toolpkg::ToolPkgMainRegistrationScriptParser
+          cargo test --locked --manifest-path core/Cargo.toml -p operit-plugin-sdk --lib toolpkg_lifecycle
+          cargo test --locked --manifest-path core/Cargo.toml -p operit-plugin-sdk --lib captures_lifecycle_observers
+      - name: Prepare models catalog for runtime tests
+        run: python3 tools/build_scripts/models_dev_bundle.py
+      - name: Run lifecycle bridge tests
+        run: |
+          cargo test --locked --manifest-path core/Cargo.toml -p operit-runtime --lib ToolPkgToolLifecycleBridge
+          cargo test --locked --manifest-path core/Cargo.toml -p operit-runtime --lib plugins::toolpkg

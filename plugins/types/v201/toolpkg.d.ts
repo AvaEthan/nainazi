@@ -4990,6 +4990,12 @@ export namespace ToolPkg {
      */
     registerToolLifecycleHook(definition: ToolLifecycleHookRegistration): void;
     /**
+     * Registers a non-intercepting tool lifecycle observer for execution progress and results only.
+     *
+     * Observers never participate in `tool_call_intercept` admission and their return values are ignored.
+     */
+    registerToolLifecycleObserver(definition: ToolLifecycleHookRegistration): void;
+    /**
      * Observes pending approval changes; enables the package's permission presentation API.
      */
     registerToolPermissionHook(definition: ToolPermissionHookRegistration): void;
@@ -5209,6 +5215,12 @@ export namespace ToolPkg {
    * Registers a callback for tool permission and execution stages.
    */
   function registerToolLifecycleHook(definition: ToolLifecycleHookRegistration): void;
+  /**
+   * Registers a non-intercepting tool lifecycle observer for execution progress and results only.
+   *
+   * Observers never participate in `tool_call_intercept` admission and their return values are ignored.
+   */
+  function registerToolLifecycleObserver(definition: ToolLifecycleHookRegistration): void;
   /**
    * Observes pending approval changes; enables the package's permission presentation API.
    */

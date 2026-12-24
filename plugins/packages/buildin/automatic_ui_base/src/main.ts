@@ -26,7 +26,11 @@ export function registerToolPkg(): boolean {
   for (const event of ["application_on_foreground", "application_on_background", "application_on_terminate"] as const) {
     ToolPkg.registerAppLifecycleHook({ id: event, event, function: onAppLifecycle });
   }
-  ToolPkg.registerToolLifecycleHook({ id: "track-automation", function: onToolLifecycle });
+  if (typeof ToolPkg.registerToolLifecycleObserver === "function") {
+    ToolPkg.registerToolLifecycleObserver({ id: "track-automation", function: onToolLifecycle });
+  } else {
+    ToolPkg.registerToolLifecycleHook({ id: "track-automation", function: onToolLifecycle });
+  }
   ToolPkg.registerChatRuntimeHook({ id: "finish-automation", function: onChatState });
   return true;
 }

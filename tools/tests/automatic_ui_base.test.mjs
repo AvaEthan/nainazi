@@ -68,6 +68,16 @@ test('the ToolPkg preserves the existing namespace, default disabled state and t
   assert.equal(metadata.tools.find(tool => tool.name === 'get_page_info').parameters[0].name, 'window_id');
 });
 
+
+test('track-automation lifecycle observation registers through observer channel when available and falls back on legacy hosts', () => {
+  const modern = indicatorRuntime({ observerApi: true });
+  assert.equal(modern.hooks.get('tool_lifecycle_api'), 'observer');
+  assert.equal(typeof modern.hooks.get('tool_lifecycle'), 'function');
+  const legacy = indicatorRuntime({ observerApi: false });
+  assert.equal(legacy.hooks.get('tool_lifecycle_api'), 'hook');
+  assert.equal(typeof legacy.hooks.get('tool_lifecycle'), 'function');
+});
+
 test('window discovery and focus preserve identities while model results contain only the compact summary', async () => {
   const calls = [];
   const page = {windowId: 'native:42', scope: 'window', truncated: false, summary: 'Button "Save" id="save" [0,0][10,10]', uiElements: {children: Array.from({length: 4501}, (_, index) => ({text: `node-${index}`}))}};
@@ -164,7 +174,7 @@ test('provider failures remain errors and package main performs no input', async
 });
 
 /** Loads the actual plugin modules with a recorded floating-window host. */
-function indicatorRuntime({ scope = 'system', permissionGranted = true, closeFailures = 0, screenCloseFailures = 0, register = true, nativeWindows = [], onQuery } = {}) {
+function indicatorRuntime({ scope = 'system', permissionGranted = true, closeFailures = 0, screenCloseFailures = 0, register = true, nativeWindows = [], onQuery, observerApi = true } = {}) {
   const routes = new Map();
   const navigation = new Map();
   const hooks = new Map();
@@ -189,7 +199,8 @@ function indicatorRuntime({ scope = 'system', permissionGranted = true, closeFai
     registerNavigationEntry(entry) { navigation.set(entry.surface, entry.route); },
     registerAppLifecycleHook(definition) { hooks.set(definition.event, definition.function); },
     registerChatRuntimeHook(definition) { hooks.set('state_changed', definition.function); },
-    registerToolLifecycleHook(definition) { hooks.set('tool_lifecycle', definition.function); },
+    registerToolLifecycleHook(definition) { hooks.set('tool_lifecycle', definition.function); hooks.set('tool_lifecycle_api', 'hook'); },
+    ...(observerApi ? { registerToolLifecycleObserver(definition) { hooks.set('tool_lifecycle', definition.function); hooks.set('tool_lifecycle_api', 'observer'); } } : {}),
     ui: { floatingWindows: {
       async list() { return [...windows.values()]; },
       async capabilities() { return { scope, permissionGranted, supported: scope !== 'unsupported', clickThrough: true }; },

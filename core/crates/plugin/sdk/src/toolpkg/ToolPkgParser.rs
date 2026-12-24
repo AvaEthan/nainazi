@@ -581,6 +581,8 @@ pub struct ToolPkgMainRegistration {
     pub hostEventHooks: Vec<ToolPkgRegisteredHostEventHook>,
     #[serde(rename = "toolLifecycleHooks", default)]
     pub toolLifecycleHooks: Vec<ToolPkgRegisteredFunctionHook>,
+    #[serde(rename = "toolLifecycleObservers", default)]
+    pub toolLifecycleObservers: Vec<ToolPkgRegisteredFunctionHook>,
     #[serde(default)]
     pub toolPermissionHooks: Vec<ToolPkgRegisteredFunctionHook>,
     #[serde(rename = "promptInputHooks", default)]
@@ -709,6 +711,9 @@ pub struct ToolPkgContainerRuntime {
     pub hostEventHooks: Vec<ToolPkgHostEventHookRuntime>,
     #[serde(rename = "toolLifecycleHooks")]
     pub toolLifecycleHooks: Vec<ToolPkgFunctionHookRuntime>,
+    /// Explicit non-intercepting observers; older serialized runtimes default to an empty list.
+    #[serde(rename = "toolLifecycleObservers", default)]
+    pub toolLifecycleObservers: Vec<ToolPkgFunctionHookRuntime>,
     #[serde(default)]
     pub toolPermissionHooks: Vec<ToolPkgFunctionHookRuntime>,
     /// The manifest's `network.tls_profiles`: whether this package's HTTP calls may name a TLS profile.
@@ -1743,6 +1748,10 @@ impl ToolPkgArchiveParser {
             &mainRegistration.toolLifecycleHooks,
             TOOLPKG_REGISTRATION_TOOL_LIFECYCLE_HOOK,
         )?;
+        let toolLifecycleObservers = validateFunctionHooks(
+            &mainRegistration.toolLifecycleObservers,
+            TOOLPKG_REGISTRATION_TOOL_LIFECYCLE_OBSERVER,
+        )?;
         let toolPermissionHooks = validateFunctionHooks(
             &mainRegistration.toolPermissionHooks,
             TOOLPKG_REGISTRATION_TOOL_PERMISSION_HOOK,
@@ -1845,6 +1854,7 @@ impl ToolPkgArchiveParser {
             chatResponseHooks,
             hostEventHooks,
             toolLifecycleHooks,
+            toolLifecycleObservers,
             toolPermissionHooks,
             networkTlsProfiles: manifest.network.as_ref().is_some_and(|network| network.tlsProfiles),
             promptInputHooks,
@@ -2909,6 +2919,7 @@ fn duplicateLabel(registryName: &str) -> &'static str {
         TOOLPKG_REGISTRATION_CHAT_RUNTIME_HOOK => "chat runtime hook",
         TOOLPKG_REGISTRATION_HOST_EVENT_HOOK => "host event hook",
         TOOLPKG_REGISTRATION_TOOL_LIFECYCLE_HOOK => "tool lifecycle hook",
+        TOOLPKG_REGISTRATION_TOOL_LIFECYCLE_OBSERVER => "tool lifecycle observer",
         TOOLPKG_REGISTRATION_PROMPT_INPUT_HOOK => "prompt input hook",
         TOOLPKG_REGISTRATION_PROMPT_HISTORY_HOOK => "prompt history hook",
         TOOLPKG_REGISTRATION_PROMPT_ESTIMATE_HISTORY_HOOK => "prompt estimate history hook",
@@ -3724,5 +3735,117 @@ mod installation_scope_tests {
         for scope in [serde_json::json!("workspace"), serde_json::json!("local"), serde_json::json!("SPACE"), serde_json::json!(true), serde_json::json!(1)] {
             assert!(parseToolPkgManifest(&serde_json::json!({"toolpkg_id":"scope.fixture", "main":"main.js", "installation_scope":scope}).to_string(), "manifest.json").is_err());
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tool_lifecycle_observer_tests {
+    use super::*;
+
+    fn minimal_registration() -> ToolPkgMainRegistration {
+        ToolPkgMainRegistration {
+            toolLifecycleHooks: vec![ToolPkgRegisteredFunctionHook {
+                id: "sbx_gate".to_string(),
+                function: "onIntercept".to_string(),
+                ..Default::default()
+            }],
+            toolLifecycleObservers: vec![ToolPkgRegisteredFunctionHook {
+                id: "coding_coach_activity".to_string(),
+                function: "onToolLifecycle".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn parseWithMain(manifest_json: &str, main: ToolPkgMainRegistration) -> ToolPkgContainerRuntime {
+        let sources = BTreeMap::from([
+            ("manifest.json".to_string(), manifest_json.to_string()),
+            ("main.js".to_string(), "exports.registerToolPkg = function() { return true; };".to_string()),
+        ]);
+        let index = ToolPkgEntryIndex {
+            entryNames: sources.keys().cloned().collect(),
+            entryNamesByNormalizedLowercase: sources.keys().map(|name| (name.clone(), name.clone())).collect(),
+        };
+        let loaded = finishArchiveFixture(ToolPkgArchiveParser::parseToolPkgFromIndexedEntries(
+            &index,
+            |name| sources.get(name).cloned(),
+            |_| None,
+            ToolPkgSourceType::EXTERNAL,
+            "d17_fixture.toolpkg",
+            false,
+            |_, _, _| panic!("fixture has no subpackages"),
+            move |_, _, _, _, _| std::future::ready(ToolPkgMainRegistrationParseResult::Success {
+                registration: main.clone(),
+            }),
+            |name, message| panic!("unexpected package error {name}: {message}"),
+        )).expect("fixture package parses");
+        loaded.containerRuntime
+    }
+
+    #[test]
+    fn keeps_policy_hooks_and_observers_in_separate_runtime_buckets() {
+        let runtime = parseWithMain(
+            r#"{"toolpkg_id":"d17_fixture","api_version":"2.0.0","main":"main.js"}"#,
+            minimal_registration(),
+        );
+        assert_eq!(runtime.toolLifecycleHooks.len(), 1);
+        assert_eq!(runtime.toolLifecycleHooks[0].id, "sbx_gate");
+        assert_eq!(runtime.toolLifecycleObservers.len(), 1);
+        assert_eq!(runtime.toolLifecycleObservers[0].id, "coding_coach_activity");
+        assert_eq!(runtime.toolLifecycleObservers[0].function, "onToolLifecycle");
+    }
+
+    #[test]
+    fn legacy_serialized_runtime_without_observer_field_deserializes_empty() {
+        let runtime = parseWithMain(
+            r#"{"toolpkg_id":"d17_fixture","api_version":"2.0.0","main":"main.js"}"#,
+            minimal_registration(),
+        );
+        let mut value: Value = serde_json::to_value(&runtime).expect("serialize runtime");
+        value.as_object_mut().unwrap().remove("toolLifecycleObservers");
+        let decoded: ToolPkgContainerRuntime =
+            serde_json::from_value(value).expect("legacy runtime without observer field");
+        assert!(decoded.toolLifecycleObservers.is_empty());
+        assert_eq!(decoded.toolLifecycleHooks.len(), 1);
+    }
+
+    #[test]
+    fn duplicate_observer_ids_are_rejected() {
+        let mut main = minimal_registration();
+        main.toolLifecycleObservers.push(ToolPkgRegisteredFunctionHook {
+            id: "CODING_COACH_ACTIVITY".to_string(),
+            function: "otherObserver".to_string(),
+            ..Default::default()
+        });
+        let manifest = r#"{"toolpkg_id":"d17_fixture","api_version":"2.0.0","main":"main.js"}"#;
+        let sources = BTreeMap::from([
+            ("manifest.json".to_string(), manifest.to_string()),
+            ("main.js".to_string(), "exports.registerToolPkg = function() { return true; };".to_string()),
+        ]);
+        let index = ToolPkgEntryIndex {
+            entryNames: sources.keys().cloned().collect(),
+            entryNamesByNormalizedLowercase: sources.keys().map(|name| (name.clone(), name.clone())).collect(),
+        };
+        let result = finishArchiveFixture(ToolPkgArchiveParser::parseToolPkgFromIndexedEntries(
+            &index,
+            |name| sources.get(name).cloned(),
+            |_| None,
+            ToolPkgSourceType::EXTERNAL,
+            "d17_fixture.toolpkg",
+            false,
+            |_, _, _| panic!("fixture has no subpackages"),
+            move |_, _, _, _, _| {
+                let cloned = ToolPkgMainRegistration {
+                    toolLifecycleHooks: main.toolLifecycleHooks.clone(),
+                    toolLifecycleObservers: main.toolLifecycleObservers.clone(),
+                    ..Default::default()
+                };
+                std::future::ready(ToolPkgMainRegistrationParseResult::Success { registration: cloned })
+            },
+            |_, _| {},
+        ));
+        assert!(result.is_err(), "duplicate observer ids must be rejected");
     }
 }

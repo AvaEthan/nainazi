@@ -634,6 +634,8 @@ pub struct ToolPkgMainRegistrationCapture {
     pub hostEventHooks: Vec<String>,
     #[serde(rename = "toolLifecycleHooks", default)]
     pub toolLifecycleHooks: Vec<String>,
+    #[serde(rename = "toolLifecycleObservers", default)]
+    pub toolLifecycleObservers: Vec<String>,
     #[serde(default)]
     pub toolPermissionHooks: Vec<String>,
     #[serde(rename = "promptInputHooks", default)]

@@ -210,6 +210,56 @@ fn build_base_payload(tool: &AITool) -> Value {
     })
 }
 
+/// Selects handlers for fail-closed interception: policy hooks only, never observers.
+#[cfg(test)]
+fn interception_hooks(
+    containers: impl IntoIterator<Item = operit_plugin_sdk::toolpkg::ToolPkgParser::ToolPkgContainerRuntime>,
+) -> Vec<ToolPkgToolLifecycleHookRegistration> {
+    containers
+        .into_iter()
+        .flat_map(|container| {
+            container.toolLifecycleHooks.into_iter().map(move |hook| ToolPkgToolLifecycleHookRegistration {
+                containerPackageName: container.packageName.clone(),
+                hookId: hook.id,
+                functionName: hook.function,
+                functionSource: hook.functionSource,
+            })
+        })
+        .collect()
+}
+
+/// Selects handlers for non-intercepting notifications: legacy lifecycle hooks keep
+/// receiving notifications for backward compatibility, and explicit observers are
+/// appended afterwards. Neither group is ever routed into `tool_call_intercept` via this list.
+fn non_intercept_notification_handlers(
+    containers: impl IntoIterator<Item = operit_plugin_sdk::toolpkg::ToolPkgParser::ToolPkgContainerRuntime>,
+) -> (Vec<ToolPkgToolLifecycleHookRegistration>, Vec<ToolPkgToolLifecycleHookRegistration>) {
+    let containers: Vec<_> = containers.into_iter().collect();
+    let legacy = containers
+        .iter()
+        .flat_map(|container| {
+            container.toolLifecycleHooks.iter().map(move |hook| ToolPkgToolLifecycleHookRegistration {
+                containerPackageName: container.packageName.clone(),
+                hookId: hook.id.clone(),
+                functionName: hook.function.clone(),
+                functionSource: hook.functionSource.clone(),
+            })
+        })
+        .collect();
+    let observers = containers
+        .into_iter()
+        .flat_map(|container| {
+            container.toolLifecycleObservers.into_iter().map(move |hook| ToolPkgToolLifecycleHookRegistration {
+                containerPackageName: container.packageName.clone(),
+                hookId: hook.id,
+                functionName: hook.function,
+                functionSource: hook.functionSource,
+            })
+        })
+        .collect();
+    (legacy, observers)
+}
+
 /// Delivers lifecycle notifications to their actual registered main-runtime handlers.
 fn deliver(runtime: &ToolPkgBridgeRuntime, eventName: &str, eventPayload: Value) {
     let runtime = runtime.to_owned();
@@ -233,14 +283,12 @@ fn deliver(runtime: &ToolPkgBridgeRuntime, eventName: &str, eventPayload: Value)
                         return;
                     }
                 };
-                let hooks = manager.getEnabledToolPkgContainerRuntimes().into_iter()
-                    .flat_map(|container| container.toolLifecycleHooks.into_iter().map(move |hook| ToolPkgToolLifecycleHookRegistration {
-                        containerPackageName: container.packageName.clone(),
-                        hookId: hook.id,
-                        functionName: hook.function,
-                        functionSource: hook.functionSource,
-                    }));
-                for hook in hooks {
+                let (legacy, observers) = non_intercept_notification_handlers(
+                    manager.getEnabledToolPkgContainerRuntimes(),
+                );
+                let ordered = legacy.into_iter().map(|hook| (hook, false))
+                    .chain(observers.into_iter().map(|hook| (hook, true)));
+                for (hook, isObserver) in ordered {
                     let ownerContext = match ToolPkgToolLifecycleBridge::executionContextForOwner(
                         &manager, executionContext.as_ref(), &hook.containerPackageName,
                     ) {
@@ -252,6 +300,7 @@ fn deliver(runtime: &ToolPkgBridgeRuntime, eventName: &str, eventPayload: Value)
                     };
                     let mut payload = eventPayload.clone();
                     payload["runtimeContext"] = ownerContext;
+                    let stageKind = if isObserver { "observer" } else { "hook" };
                     ChainLogger::verbose_with_level(
                         PLUGIN_CHAIN,
                         "plugin.toolpkg.tool_lifecycle.run.start",
@@ -260,10 +309,11 @@ fn deliver(runtime: &ToolPkgBridgeRuntime, eventName: &str, eventPayload: Value)
                             ("package", hook.containerPackageName.clone()),
                             ("hookId", hook.hookId.clone()),
                             ("function", hook.functionName.clone()),
+                            ("kind", stageKind.to_string()),
                         ],
                         operit_util::AppLogger::VERBOSE_LEVEL_3,
                     );
-                    match manager
+                    let result = manager
                         .runToolPkgMainHook(
                             &hook.containerPackageName,
                             &hook.functionName,
@@ -276,8 +326,8 @@ fn deliver(runtime: &ToolPkgBridgeRuntime, eventName: &str, eventPayload: Value)
                             None,
                             None,
                         )
-                        .await
-                    {
+                        .await;
+                    match result {
                         Ok(_) => ChainLogger::verbose_with_level(
                             PLUGIN_CHAIN,
                             "plugin.toolpkg.tool_lifecycle.run.done",
@@ -288,6 +338,20 @@ fn deliver(runtime: &ToolPkgBridgeRuntime, eventName: &str, eventPayload: Value)
                             ],
                             operit_util::AppLogger::VERBOSE_LEVEL_3,
                         ),
+                        Err(error) if isObserver => {
+                            // Observer failures are recorded and never stop subsequent handlers.
+                            ChainLogger::error(
+                                PLUGIN_CHAIN,
+                                "plugin.toolpkg.tool_lifecycle_observer.run.error",
+                                &[
+                                    ("event", eventName.to_string()),
+                                    ("package", hook.containerPackageName.clone()),
+                                    ("hookId", hook.hookId.clone()),
+                                    ("function", hook.functionName.clone()),
+                                    ("error", error),
+                                ],
+                            );
+                        }
                         Err(error) => ChainLogger::error(
                             PLUGIN_CHAIN,
                             "plugin.toolpkg.tool_lifecycle.run.error",
@@ -363,6 +427,52 @@ mod interception_tests {
             assert!(decode_intercept_result(Some(raw.to_string())).is_err());
         }
     }
+    use operit_plugin_sdk::toolpkg::ToolPkgParser::{ToolPkgContainerRuntime, ToolPkgFunctionHookRuntime};
+
+    fn hook(id: &str) -> ToolPkgFunctionHookRuntime {
+        ToolPkgFunctionHookRuntime { id: id.to_string(), function: "fn_".to_string() + id, functionSource: None }
+    }
+
+    fn container(name: &str, hooks: Vec<ToolPkgFunctionHookRuntime>, observers: Vec<ToolPkgFunctionHookRuntime>) -> ToolPkgContainerRuntime {
+        ToolPkgContainerRuntime {
+            packageName: name.to_string(),
+            toolLifecycleHooks: hooks,
+            toolLifecycleObservers: observers,
+            ..Default::default()
+        }
+    }
+
+    /// D17: explicit observers must never enter the fail-closed interception list.
+    #[test]
+    fn observers_never_participate_in_interception_decisions() {
+        let containers = vec![
+            container(
+                "com.dev.coding_coach",
+                vec![],
+                vec![hook("coding_coach_activity")],
+            ),
+            container(
+                "tool.sandbox",
+                vec![hook("sbx_gate")],
+                vec![hook("sbx_observer")],
+            ),
+            container(
+                "character.cards",
+                vec![hook("participant-tool-execution")],
+                vec![],
+            ),
+        ];
+        let policy = interception_hooks(containers.clone());
+        let ids: Vec<&str> = policy.iter().map(|h| h.hookId.as_str()).collect();
+        assert_eq!(ids, vec!["sbx_gate", "participant-tool-execution"]);
+        assert!(!ids.contains(&"coding_coach_activity"));
+        assert!(!ids.contains(&"sbx_observer"));
+
+        let (legacy, observers) = non_intercept_notification_handlers(containers);
+        assert_eq!(legacy.iter().map(|h| h.hookId.as_str()).collect::<Vec<_>>(), vec!["sbx_gate", "participant-tool-execution"]);
+        assert_eq!(observers.iter().map(|h| h.hookId.as_str()).collect::<Vec<_>>(), vec!["coding_coach_activity", "sbx_observer"]);
+    }
+
     /// Preserves the exact plugin-provided denial message.
     #[test]
     fn preserves_interception_reason() {
