@@ -13,6 +13,11 @@ on:
         options:
           - windows-2025
           - ubuntu-24.04
+      skip_regressions:
+        description: 'Skip Flutter regressions (for quick build/diagnostic packages)'
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -264,6 +269,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends libclang-21-dev llvm-21-dev lld-21 ninja-build
           fi
           echo "OPERIT_LIBCLANG_DIR=/usr/lib/llvm-21/lib" >> "$GITHUB_ENV"
+          echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 3 -name sdkmanager | sort -V | tail -1)
           yes | "$SDKMANAGER" --licenses >/dev/null || true
           "$SDKMANAGER" "cmake;3.22.1" "platform-tools"
@@ -326,11 +332,6 @@ jobs:
         shell: pwsh
         run: python tools/build_scripts/stage_nova_release_assets.py --build-number ${{ steps.nova_version.outputs.build_number }} --run-number ${{ github.run_number }}
 
-      - name: Run focused Flutter regressions
-        working-directory: apps/flutter/app
-        shell: pwsh
-        run: fvm flutter test test/structured_message_part_renderer_test.dart test/update/
-
       - name: Upload Android artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -341,6 +342,13 @@ jobs:
             tools/release/dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 14
+
+      - name: Run focused Flutter regressions
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.skip_regressions }}
+        working-directory: apps/flutter/app
+        shell: pwsh
+        run: fvm flutter test test/structured_message_part_renderer_test.dart test/update/
+
 
       - name: Publish Nova prerelease
         uses: softprops/action-gh-release@v2
