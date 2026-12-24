@@ -44,7 +44,9 @@ class AppUpdateController extends ChangeNotifier {
         deleteAppUpdateBaseSelection,
     Future<Map<String, Object?>> Function()? loadSettings,
     Future<void> Function(Map<String, Object?>)? saveSettings,
-  }) : _backend = backend,
+    DateTime Function()? clock,
+  }) : _clock = clock ?? DateTime.now,
+       _backend = backend,
        _pickBase = pickBase,
        _deleteSelection = deleteSelection,
        _loadSettings = loadSettings ?? _loadUpdateSettings,
@@ -62,6 +64,10 @@ class AppUpdateController extends ChangeNotifier {
   final Future<void> Function(String) _deleteSelection;
   final Future<Map<String, Object?>> Function() _loadSettings;
   final Future<void> Function(Map<String, Object?>) _saveSettings;
+  final DateTime Function() _clock;
+  static const Duration autoCheckInterval = Duration(minutes: 30);
+  static const Duration _initialRetryDelay = Duration(seconds: 30);
+  static const Duration _maxRetryDelay = Duration(minutes: 10);
   AppUpdatePlan? plan;
   AppUpdatePhase phase = AppUpdatePhase.idle;
   AppUpdateRelease? release;
@@ -87,6 +93,9 @@ class AppUpdateController extends ChangeNotifier {
   bool _background = false;
   String? _backgroundAttempt;
   String? _browserDownloadVersion;
+  DateTime? _lastCheckStartedAt;
+  Timer? _retryTimer;
+  Duration _retryDelay = _initialRetryDelay;
 
   bool get visible => release != null;
 
@@ -193,6 +202,8 @@ class AppUpdateController extends ChangeNotifier {
       unawaited(_cancelBackground());
     }
     if (allowed && _network != AppUpdateNetwork.offline) {
+      _retryTimer?.cancel();
+      _retryTimer = null;
       if (!_cancelRequested) _backgroundAttempt = null;
       unawaited(_prefetch());
     }
@@ -230,6 +241,9 @@ class AppUpdateController extends ChangeNotifier {
     } finally {
       _settingsLoaded = true;
       _emit();
+      if (!_disposed && phase == AppUpdatePhase.available && _backgroundAllowed) {
+        unawaited(_prefetch());
+      }
     }
   }
 
@@ -303,16 +317,39 @@ class AppUpdateController extends ChangeNotifier {
         );
       },
     );
-    if (!force && (phase == AppUpdatePhase.failed || release != null)) return;
     if (busy || phase == AppUpdatePhase.checking || packageReceipt != null) {
       return;
     }
+    if (!force &&
+        (phase == AppUpdatePhase.awaitingBase ||
+            phase == AppUpdatePhase.awaitingPermission ||
+            phase == AppUpdatePhase.awaitingInstall)) {
+      // Periodic/foreground refreshes must not interrupt a step waiting on the user.
+      return;
+    }
+    final now = _clock();
+    if (!force &&
+        _lastCheckStartedAt != null &&
+        now.difference(_lastCheckStartedAt!) < autoCheckInterval) {
+      return;
+    }
+    _lastCheckStartedAt = now;
+    final previousVersion = release?.version;
     phase = AppUpdatePhase.checking;
     _emit();
     try {
-      release = await _backend.check(force: force);
+      final next = await _backend.check(force: force);
+      if (_disposed) return;
+      release = next;
       error = null;
       phase = release == null ? AppUpdatePhase.idle : AppUpdatePhase.available;
+      if (force || next?.version != previousVersion || next == null) {
+        _backgroundAttempt = null;
+        _browserDownloadVersion = null;
+        _retryTimer?.cancel();
+        _retryTimer = null;
+        _retryDelay = _initialRetryDelay;
+      }
     } catch (exception, stack) {
       // Network failure must not interrupt startup or erase an already known update.
       error = exception.toString();
@@ -357,6 +394,10 @@ class AppUpdateController extends ChangeNotifier {
       _cancelRequested = true;
       unawaited(_cancelBackground());
     }
+    if (_backgroundAllowed) {
+      _retryTimer?.cancel();
+      _retryTimer = null;
+    }
     if (network != AppUpdateNetwork.offline) unawaited(_prefetch());
   }
 
@@ -374,13 +415,37 @@ class AppUpdateController extends ChangeNotifier {
     }
   }
 
+  /// Schedules a delayed retry after a transient background failure.
+  void _scheduleRetry() {
+    if (_disposed ||
+        _retryTimer != null ||
+        phase == AppUpdatePhase.ready ||
+        release == null) {
+      return;
+    }
+    final delay = _retryDelay;
+    final nextMs = delay.inMilliseconds * 2;
+    _retryDelay = Duration(
+      milliseconds: nextMs > _maxRetryDelay.inMilliseconds
+          ? _maxRetryDelay.inMilliseconds
+          : nextMs,
+    );
+    _retryTimer = Timer(delay, () {
+      _retryTimer = null;
+      if (_disposed || phase == AppUpdatePhase.ready) return;
+      if (!_backgroundAllowed) return;
+      unawaited(_prefetch());
+    });
+  }
+
   /// Prepares one target quietly, without prompting for originals or invoking installation.
   Future<void> _prefetch() async {
     final selected = release;
     if (_disposed ||
-        _network == AppUpdateNetwork.offline ||
+        !_backgroundAllowed ||
         selected == null ||
         busy ||
+        _retryTimer != null ||
         phase != AppUpdatePhase.available ||
         packageReceipt != null ||
         changingDownloadOptions ||
@@ -396,34 +461,58 @@ class AppUpdateController extends ChangeNotifier {
     _emit();
     try {
       plan = await _backend.plan(selected);
+      if (_disposed) return;
       if (plan!.mode == AppUpdateMode.needsBase && plan!.fullAvailable) {
         plan = await _backend.chooseFull(selected);
       }
+      if (_disposed) return;
       if (plan!.mode == AppUpdateMode.needsBase ||
           plan!.mode == AppUpdateMode.unavailable) {
+        // Missing a user-selected base or an unavailable route needs human action,
+        // so keep the attempt marker instead of polling in a loop.
         phase = AppUpdatePhase.available;
         return;
       }
       if (!_backgroundAllowed || _cancelRequested) {
+        if (!_backgroundAllowed && !_cancelRequested) {
+          _backgroundAttempt = null;
+        }
         phase = AppUpdatePhase.available;
         return;
       }
       await _download();
+      if (phase == AppUpdatePhase.ready) {
+        _retryDelay = _initialRetryDelay;
+        _retryTimer?.cancel();
+        _retryTimer = null;
+      }
     } catch (exception, stack) {
+      if (_disposed) return;
       phase = AppUpdatePhase.available;
-      if (exception is! AppUpdateCancelled) {
+      if (exception is AppUpdateCancelled) {
+        // Network-loss or switch-off cancellations keep _backgroundAttempt cleared
+        // by _networkChanged / setter and resume immediately; manual cancels keep it.
+      } else {
         ClientLogger.w(
           'Background update preparation failed',
           tag: 'AppUpdate',
           error: exception,
           stackTrace: stack,
         );
+        // Transient source/network failures must not pin this version forever.
+        // Retry with bounded backoff once connectivity permits.
+        _backgroundAttempt = null;
+        _scheduleRetry();
       }
     } finally {
       _stopPreparation();
       _background = false;
       _emit();
-      if (_network != AppUpdateNetwork.offline && _backgroundAttempt == null) {
+      if (!_disposed &&
+          _backgroundAllowed &&
+          _backgroundAttempt == null &&
+          _retryTimer == null &&
+          phase != AppUpdatePhase.ready) {
         unawaited(_prefetch());
       }
     }
@@ -644,11 +733,14 @@ class AppUpdateController extends ChangeNotifier {
 
   /// Cancels active download or reconstruction through the same Core token.
   Future<void> cancelDownload() async {
-    if (phase != AppUpdatePhase.selectingSource &&
+    if (phase != AppUpdatePhase.planning &&
+        phase != AppUpdatePhase.selectingSource &&
         phase != AppUpdatePhase.downloading &&
         phase != AppUpdatePhase.reconstructing) {
       return;
     }
+    _retryTimer?.cancel();
+    _retryTimer = null;
     _cancelRequested = true;
     if (_background) _backgroundAttempt = release?.version;
     try {
@@ -684,6 +776,8 @@ class AppUpdateController extends ChangeNotifier {
   @override
   void dispose() {
     _stopPreparation();
+    _retryTimer?.cancel();
+    _retryTimer = null;
     _disposed = true;
     unawaited(_networkSubscription?.cancel());
     unawaited(cancelDownload());

@@ -148,7 +148,7 @@ async fn manifest_and_both_package_routes_work_with_only_a_reachable_mirror() {
             bodies: original
                 .bodies
                 .iter()
-                .map(|(url, bytes)| (format!("https://ghfast.top/{url}"), bytes.clone()))
+                .map(|(url, bytes)| (format!("https://gh-proxy.com/{url}"), bytes.clone()))
                 .collect(),
             requests: std::sync::Mutex::new(Vec::new()),
             failedUrl: std::sync::Mutex::new(None),
@@ -163,7 +163,7 @@ async fn manifest_and_both_package_routes_work_with_only_a_reachable_mirror() {
         assert_eq!(requests.len(), 2);
         assert!(requests
             .iter()
-            .all(|url| url.starts_with("https://ghfast.top/https://github.com/")));
+            .all(|url| url.starts_with("https://gh-proxy.com/https://github.com/")));
         assert!(requests[0].ends_with(".update.json"));
         assert_eq!(requests[1].ends_with(".patch.gz"), retained);
     }

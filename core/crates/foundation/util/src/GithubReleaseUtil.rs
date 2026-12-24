@@ -1211,6 +1211,10 @@ where
             stage: FullUpdateStage::DownloadingPackage,
             message: "Downloading update".into(),
         });
+        crate::AppLogger::AppLogger::i(
+            "ApplicationUpdate",
+            &format!("Trying download source: {candidate}"),
+        );
         let progress = events.clone();
         match downloadPackageFromSource(
             &candidate,
@@ -1247,6 +1251,32 @@ where
         return Ok(false);
     }
     Err("No download source could provide the update".into())
+}
+
+const DOWNLOAD_WINDOW_MS: u64 = 45_000;
+const MIN_DOWNLOAD_BYTES_PER_SEC: u64 = 16 * 1024;
+
+struct DownloadThroughputWindow {
+    windowStartMs: u64,
+    windowStartBytes: u64,
+}
+
+/// Flags a sustained trickle below 16 KiB/s over a full 45-second window.
+/// Silence between chunks is bounded separately by readTimeoutSeconds.
+fn isDownloadWindowTooSlow(
+    window: &mut DownloadThroughputWindow,
+    now: u64,
+    received: u64,
+) -> bool {
+    let elapsed = now.saturating_sub(window.windowStartMs);
+    if elapsed < DOWNLOAD_WINDOW_MS {
+        return false;
+    }
+    let delta = received.saturating_sub(window.windowStartBytes);
+    let bytesPerSec = delta.saturating_mul(1000) / elapsed.max(1);
+    window.windowStartMs = now;
+    window.windowStartBytes = received;
+    bytesPerSec < MIN_DOWNLOAD_BYTES_PER_SEC
 }
 
 /// Streams one resource transactionally and commits only a complete response.
@@ -1286,6 +1316,14 @@ where
         total: 0,
         hash: Sha256::new(),
     }));
+    let progressState = Arc::new(Mutex::new(DownloadThroughputWindow {
+        windowStartMs: scheduler
+            .monotonicTimeMillis()
+            .map_err(|error| error.to_string())?,
+        windowStartBytes: 0,
+    }));
+
+    let progressWindow = progressState.clone();
     let sink = state.clone();
     let mut lastTime = scheduler
         .monotonicTimeMillis()
@@ -1337,7 +1375,17 @@ where
                     totalBytes: state.total,
                     speedBytesPerSec: speed,
                 };
+                let currentReceived = state.received;
                 drop(state);
+                if let Ok(mut window) = progressWindow.lock() {
+                    if isDownloadWindowTooSlow(&mut window, now, currentReceived) {
+                        return Err(format!(
+                            "Download source too slow (below {} KiB/s over {}s)",
+                            MIN_DOWNLOAD_BYTES_PER_SEC / 1024,
+                            DOWNLOAD_WINDOW_MS / 1000,
+                        ));
+                    }
+                }
                 onEvent(event);
             }
         }

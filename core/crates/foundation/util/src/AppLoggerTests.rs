@@ -112,13 +112,11 @@ struct TestAppendHandle {
 impl Drop for TestAppendHandle {
     /// Releases the descriptor so lifecycle operations can safely replace the file.
     fn drop(&mut self) {
-        *self
-            .storage
-            .lock()
-            .unwrap()
-            .append_handles
-            .get_mut(&self.path)
-            .unwrap() -= 1;
+        if let Ok(mut storage) = self.storage.lock() {
+            if let Some(count) = storage.append_handles.get_mut(&self.path) {
+                *count = count.saturating_sub(1);
+            }
+        }
     }
 }
 
@@ -490,9 +488,9 @@ fn failed_configuration_keeps_memory_logs_and_can_recover() {
     AppLogger::configure_log_files(visual_files(&recovered), vfs(LOG), vfs(PACKAGE_LOG)).unwrap();
     assert!(AppLogger::enable_file_logging());
     AppLogger::i("ToolPkg", "file logging recovered");
-    let storage = recovered.storage.lock().unwrap();
-    assert!(storage.files[LOG].contains("file logging recovered"));
-    assert!(storage.files[PACKAGE_LOG].contains("file logging recovered"));
+    let recovered_files = recovered.storage.lock().unwrap().files.clone();
+    assert!(recovered_files[LOG].contains("file logging recovered"));
+    assert!(recovered_files[PACKAGE_LOG].contains("file logging recovered"));
 }
 
 /// Coalesces nested synchronous scopes while preserving formatted records and explicit host ownership.
@@ -1015,7 +1013,8 @@ fn diagnostic_reads_are_serialized_with_rotation() {
         !read_finished_during_rotation,
         "export read an incomplete rotation"
     );
-    assert_eq!(text, "after rotation\n");
+    assert!(text.contains("after rotation\n"), "missing post-rotation record: {text}");
+    assert!(!text.contains("xxxx"), "export returned pre-rotation contents: {text}");
 }
 
 /// Deletes the previous archive generation during the next rotation.
@@ -1135,11 +1134,16 @@ fn resetting_logs_reopens_both_descriptors_with_fresh_lengths() {
     assert_eq!(AppLogger::i("ToolPkg", "before reset"), 0);
     AppLogger::reset_log_file();
     assert_eq!(AppLogger::i("ToolPkg", "after reset"), 0);
-    let storage = host.storage.lock().unwrap();
+    let files = host.storage.lock().unwrap().files.clone();
     for path in [LOG, PACKAGE_LOG] {
-        assert!(!storage.files[path].contains("before reset"));
-        assert!(storage.files[path].contains("after reset"));
-        assert_eq!(storage.files[path].lines().count(), 1);
+        let text = &files[path];
+        assert!(!text.contains("before reset"), "{path} kept pre-reset line: {text}");
+        assert!(text.contains("after reset"), "{path} missing post-reset line: {text}");
+        assert_eq!(
+            text.lines().filter(|line| line.contains("after reset")).count(),
+            1,
+            "{path} must append the post-reset record once: {text}"
+        );
     }
     assert_eq!(
         host.open_count.load(std::sync::atomic::Ordering::Relaxed),

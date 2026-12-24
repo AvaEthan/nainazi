@@ -136,14 +136,17 @@ impl RuntimeEventIngressService {
 
 /// Retains all connections while identifying those allowing large unattended transfers.
 fn updateNetwork(network: &ToolPkgBroadcastNetworkChangedData) -> ApplicationUpdateNetwork {
+    // A VPN tunnel over Wi-Fi reports transport "vpn" even though the underlying
+    // link is unmetered; trust the explicit cost flag instead of penalizing VPN.
+    let unmeteredTransport = matches!(
+        network.networkType,
+        ToolPkgBroadcastNetworkType::Wifi
+            | ToolPkgBroadcastNetworkType::Ethernet
+            | ToolPkgBroadcastNetworkType::Vpn
+    );
     ApplicationUpdateNetwork {
         connected: network.connected,
-        unmetered: network.connected
-            && network.metered == Some(false)
-            && matches!(
-                network.networkType,
-                ToolPkgBroadcastNetworkType::Wifi | ToolPkgBroadcastNetworkType::Ethernet
-            ),
+        unmetered: network.connected && network.metered == Some(false) && unmeteredTransport,
     }
 }
 
@@ -202,7 +205,7 @@ mod tests {
                         state.unmetered,
                         connected
                             && metered == Some(false)
-                            && matches!(transport, "wifi" | "ethernet")
+                            && matches!(transport, "wifi" | "ethernet" | "vpn")
                     );
                 }
             }

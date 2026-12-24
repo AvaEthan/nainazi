@@ -67,6 +67,7 @@ impl HostRuntimeTaskSchedulerHost for Clock {
     /// Exposes a controllable Host deadline without waiting for wall-clock time.
     fn waitForHostRuntimeDelay(&self, delayMs: u64) -> HostRuntimeTurnFuture {
         assert_eq!(delayMs, 10_000);
+        self.1.store(false, Ordering::SeqCst);
         let elapsed = self.1.clone();
         let waker = self.2.clone();
         Box::pin(std::future::poll_fn(move |context| {

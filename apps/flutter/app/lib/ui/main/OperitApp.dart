@@ -14,6 +14,7 @@ import '../../core/update/AppUpdateController.dart';
 import '../../data/preferences/UserPreferencesManager.dart';
 import 'package:operit2/l10n/AppLocalization.dart';
 import '../features/packages/screens/ToolPkgComposeDslWebView.dart';
+import '../features/update/AppUpdateReminderHost.dart';
 import '../theme/OperitTheme.dart';
 import '../common/AppPeerDialogHost.dart';
 import '../common/LocalDirectoryPickerCopy.dart';
@@ -108,7 +109,9 @@ class _OperitAppState extends State<OperitApp> {
         stringsFor: localDirectoryPickerCopy,
         child: _AppDialogHost(
           startupWebAccessError: _startupWebAccessError,
-          child: AppStartupRouteHost(key: ValueKey<int>(_startupRouteEpoch)),
+          child: AppUpdateReminderHost(
+            child: AppStartupRouteHost(key: ValueKey<int>(_startupRouteEpoch)),
+          ),
         ),
       ),
     );

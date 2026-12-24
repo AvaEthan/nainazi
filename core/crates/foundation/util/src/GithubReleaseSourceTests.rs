@@ -109,7 +109,7 @@ impl HttpStreamHost for SourcesHost {
             };
             self.clock.0.fetch_add(source.delay, Ordering::SeqCst);
             onHead(head(sample.len()));
-            onBytes(sample.clone());
+            onBytes(sample[..sample.len().min(8)].to_vec());
             onClosed(Ok(()));
         } else {
             match &source.reply {
@@ -166,24 +166,84 @@ fn source(delay: usize, reply: Reply) -> Source {
     }
 }
 
-/// Fast source interruptions and valid-looking corrupt packages advance once to the next fastest source.
+/// Automatic selection prefers documented mirrors first, falls back past unreachable ones,
+/// and never reorders reachable sources by measured speed.
 #[tokio::test]
-async fn retries_in_speed_order_and_discards_failed_files_before_switching() {
+async fn fixed_priority_picks_first_reachable_source_and_falls_back_on_failure() {
     let fixture = Fixture::new();
     let original = packageUrl();
-    let mirror1 = format!("https://ghfast.top/{original}");
-    let mirror2 = format!("https://gh.dpik.top/{original}");
-    let unused = format!("https://ghproxy.net/{original}");
-    let html = format!("https://gh-proxy.com/{original}");
+    let preferred1 = format!("https://gh-proxy.com/{original}");
+    let preferred2 = format!("https://v4.gh-proxy.org/{original}");
+    let ghfast = format!("https://ghfast.top/{original}");
+    let mirror1 = format!("https://ghproxy.net/{original}");
     let host = Arc::new(SourcesHost {
         sources: BTreeMap::from([
-            (original.clone(), source(1, Reply::Interrupted)),
+            // preferred1 ping fails fast (HTML gateway) -> must fall back to preferred2
             (
-                mirror1.clone(),
-                source(40, Reply::Bytes([MSI, b"corrupt"].concat())),
+                preferred1.clone(),
+                Source {
+                    sample: Some(b"<html>gateway</html>".to_vec()),
+                    delay: 0,
+                    reply: Reply::Interrupted,
+                },
             ),
-            (mirror2.clone(), source(100, Reply::Bytes(MSI.to_vec()))),
-            (unused, source(200, Reply::Bytes(MSI.to_vec()))),
+            (preferred2.clone(), source(5_000, Reply::Bytes(MSI.to_vec()))),
+            (ghfast.clone(), source(1, Reply::Bytes(MSI.to_vec()))),
+            (mirror1.clone(), source(1, Reply::Bytes(MSI.to_vec()))),
+            (original.clone(), source(1, Reply::Bytes(MSI.to_vec()))),
+        ]),
+        ..Default::default()
+    });
+    let context = fixture
+        .context
+        .clone()
+        .withHttpHost(host.clone())
+        .withHostRuntimeTaskSchedulerHost(host.clock.clone());
+    let output = format!("{RUNTIME_APPLICATION_UPDATES_DIR_PATH}/source-test/{NAME}");
+    let hash = format!("{:x}", Sha256::digest(MSI));
+    downloadUpdatePackage(
+        &original,
+        &output,
+        NAME,
+        &context,
+        HttpDownloadControl::new(),
+        Some(&hash),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    // Preferred2 ping succeeds (even with a 5s simulated ping delay vs ghfast 1ms)
+    // and must be chosen without speed ranking.
+    assert_eq!(
+        *host.downloads.lock().unwrap(),
+        vec![preferred2]
+    );
+    assert_eq!(fixture.storage.readBytes(&output).unwrap(), MSI);
+    assert_eq!(fixture.storage.discarded.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        host.opened.load(Ordering::SeqCst),
+        host.closed.load(Ordering::SeqCst)
+    );
+}
+
+/// Corrupt or interrupted downloads on a reachable preferred source advance to the next reachable source.
+#[tokio::test]
+async fn retries_in_fixed_order_and_discards_failed_files_before_switching() {
+    let fixture = Fixture::new();
+    let original = packageUrl();
+    let preferred1 = format!("https://gh-proxy.com/{original}");
+    let preferred2 = format!("https://v4.gh-proxy.org/{original}");
+    let direct = original.clone();
+    let html = format!("https://ghfast.top/{original}");
+    let host = Arc::new(SourcesHost {
+        sources: BTreeMap::from([
+            (preferred1.clone(), source(10, Reply::Interrupted)),
+            (
+                preferred2.clone(),
+                source(1, Reply::Bytes([MSI, b"corrupt"].concat())),
+            ),
+            (direct.clone(), source(1, Reply::Bytes(MSI.to_vec()))),
+            (format!("https://ghproxy.net/{original}"), source(1, Reply::Bytes(MSI.to_vec()))),
             (
                 html,
                 Source {
@@ -217,7 +277,7 @@ async fn retries_in_speed_order_and_discards_failed_files_before_switching() {
     .unwrap();
     assert_eq!(
         *host.downloads.lock().unwrap(),
-        [original, mirror1, mirror2]
+        [preferred1, preferred2, direct]
     );
     assert_eq!(fixture.storage.readBytes(&output).unwrap(), MSI);
     assert_eq!(fixture.storage.pending.load(Ordering::SeqCst), 0);
@@ -225,21 +285,6 @@ async fn retries_in_speed_order_and_discards_failed_files_before_switching() {
     assert_eq!(
         host.opened.load(Ordering::SeqCst),
         host.closed.load(Ordering::SeqCst)
-    );
-    assert_eq!(
-        events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|event| matches!(
-                event,
-                FullUpdateProgressEvent::StageChanged {
-                    stage: FullUpdateStage::SelectingSource,
-                    ..
-                }
-            ))
-            .count(),
-        3
     );
 }
 
@@ -259,7 +304,7 @@ async fn cancellation_stops_parallel_probes_without_starting_a_download() {
                 },
             ),
             (
-                format!("https://ghfast.top/{url}"),
+                format!("https://gh-proxy.com/{url}"),
                 Source {
                     sample: None,
                     delay: 0,
@@ -283,13 +328,9 @@ async fn cancellation_stops_parallel_probes_without_starting_a_download() {
         |_| {},
     ));
     assertPending(pending.as_mut());
-    assert_eq!(host.pending.lock().unwrap().len(), 2);
-    // Every catalog source is probed exactly once; derive the count from the
-    // production catalog so mirror-list edits cannot rot this assertion.
-    assert_eq!(
-        host.opened.load(Ordering::SeqCst),
-        crate::UpdateSources::downloadSources().len()
-    );
+    // Sequential ping checks one source at a time and stops immediately on cancel.
+    assert_eq!(host.pending.lock().unwrap().len(), 1);
+    assert_eq!(host.opened.load(Ordering::SeqCst), 1);
     control.cancel();
     assert_eq!(pending.await.unwrap_err(), "UPDATE_CANCELLED");
     assert!(host.pending.lock().unwrap().is_empty());
@@ -333,20 +374,25 @@ async fn exhausted_corrupt_sources_leave_no_installable_package() {
     fixture.assertOnlyOtherTask();
 }
 
-/// A Host deadline terminates an unresponsive probe even when the transport emits no callbacks.
+/// A Host deadline skips an unresponsive ping and falls through to the next fixed source.
 #[tokio::test]
 async fn host_deadline_closes_a_stalled_probe() {
     let fixture = Fixture::new();
     let url = packageUrl();
+    let stalled = format!("https://gh-proxy.com/{url}");
+    let healthy = format!("https://v4.gh-proxy.org/{url}");
     let host = Arc::new(SourcesHost {
-        sources: BTreeMap::from([(
-            url.clone(),
-            Source {
-                sample: None,
-                delay: 0,
-                reply: Reply::Interrupted,
-            },
-        )]),
+        sources: BTreeMap::from([
+            (
+                stalled.clone(),
+                Source {
+                    sample: None,
+                    delay: 0,
+                    reply: Reply::Interrupted,
+                },
+            ),
+            (healthy.clone(), source(5, Reply::Bytes(MSI.to_vec()))),
+        ]),
         ..Default::default()
     });
     let context = fixture
@@ -364,8 +410,8 @@ async fn host_deadline_closes_a_stalled_probe() {
     assertPending(pending.as_mut());
     assert_eq!(host.pending.lock().unwrap().len(), 1);
     host.clock.expire();
-    let error = pending.await.unwrap_err();
-    assert!(error.starts_with("Download source timed out"));
+    let ranked = pending.await.unwrap();
+    assert_eq!(ranked, vec![healthy]);
     assert!(host.pending.lock().unwrap().is_empty());
     assert_eq!(
         host.opened.load(Ordering::SeqCst),
@@ -373,18 +419,79 @@ async fn host_deadline_closes_a_stalled_probe() {
     );
 }
 
-/// A valid package header followed by a deadline must never qualify a source for download.
+/// When every ping stalls past the host deadline, ranked fails without starting a download.
 #[tokio::test]
-async fn timed_out_partial_200_sample_is_excluded_from_ranked_sources() {
+async fn all_stalled_pings_fail_without_starting_download() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
     let fixture = Fixture::new();
     let url = packageUrl();
-    let mirror = format!("https://ghfast.top/{url}");
+    let mut sources_map = BTreeMap::new();
+    for mirror in crate::UpdateSources::downloadSources() {
+        let candidate = if mirror == "direct" {
+            url.clone()
+        } else {
+            format!("{mirror}{url}")
+        };
+        sources_map.insert(
+            candidate,
+            Source {
+                sample: None,
+                delay: 0,
+                reply: Reply::Interrupted,
+            },
+        );
+    }
+    let host = Arc::new(SourcesHost {
+        sources: sources_map,
+        ..Default::default()
+    });
+    let context = fixture
+        .context
+        .clone()
+        .withHttpHost(host.clone())
+        .withHostRuntimeTaskSchedulerHost(host.clock.clone());
+    let mut future = Box::pin(crate::UpdateSources::ranked(
+        &url,
+        NAME,
+        &context,
+        HttpDownloadControl::new(),
+        false,
+    ));
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(&waker);
+    let mut steps = 0;
+    let result = loop {
+        assert!(steps < 500, "stalled ping loop did not finish: opened={} pending={}", host.opened.load(Ordering::SeqCst), host.pending.lock().unwrap().len());
+        steps += 1;
+        host.clock.expire();
+        if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
+            break result;
+        }
+    };
+    let error = result.unwrap_err();
+    assert!(error.contains("no reachable download source"), "{error}");
+    assert!(host.pending.lock().unwrap().is_empty());
+    assert!(host.downloads.lock().unwrap().is_empty());
+    assert_eq!(
+        host.opened.load(Ordering::SeqCst),
+        host.closed.load(Ordering::SeqCst)
+    );
+}
+
+/// An HTML gateway never passes the 8-byte magic ping even when it answers immediately.
+#[tokio::test]
+async fn html_ping_response_is_rejected_and_next_source_wins() {
+    let fixture = Fixture::new();
+    let url = packageUrl();
+    let html = format!("https://gh-proxy.com/{url}");
+    let mirror = format!("https://v4.gh-proxy.org/{url}");
     let host = Arc::new(SourcesHost {
         sources: BTreeMap::from([
             (
-                url.clone(),
+                html,
                 Source {
-                    sample: None,
+                    sample: Some(b"<html>gateway</html>".to_vec()),
                     delay: 0,
                     reply: Reply::Interrupted,
                 },
@@ -398,126 +505,17 @@ async fn timed_out_partial_200_sample_is_excluded_from_ranked_sources() {
         .clone()
         .withHttpHost(host.clone())
         .withHostRuntimeTaskSchedulerHost(host.clock.clone());
-    let mut pending = Box::pin(crate::UpdateSources::ranked(
+    let ranked = crate::UpdateSources::ranked(
         &url,
         NAME,
         &context,
         HttpDownloadControl::new(),
         false,
-    ));
-    assertPending(pending.as_mut());
-    let callbacks = host
-        .pending
-        .lock()
-        .unwrap()
-        .values()
-        .next()
-        .unwrap()
-        .clone();
-    (callbacks.head)(head(65536));
-    (callbacks.bytes)(MSI[..8].to_vec());
-    host.clock.expire();
-    assert_eq!(pending.await.unwrap(), [mirror]);
-    assert!(host.pending.lock().unwrap().is_empty());
+    )
+    .await
+    .unwrap();
+    assert_eq!(ranked, vec![mirror]);
     assert!(host.downloads.lock().unwrap().is_empty());
-    assert_eq!(
-        host.opened.load(Ordering::SeqCst),
-        host.closed.load(Ordering::SeqCst)
-    );
-}
-
-/// Even a clean EOF cannot validate an HTTP 200 sample shorter than its declared size.
-#[tokio::test]
-async fn truncated_200_sample_is_rejected_before_a_package_download() {
-    let fixture = Fixture::new();
-    let url = packageUrl();
-    let host = Arc::new(SourcesHost {
-        sources: BTreeMap::from([(
-            url.clone(),
-            Source {
-                sample: None,
-                delay: 0,
-                reply: Reply::Interrupted,
-            },
-        )]),
-        ..Default::default()
-    });
-    let context = fixture
-        .context
-        .clone()
-        .withHttpHost(host.clone())
-        .withHostRuntimeTaskSchedulerHost(host.clock.clone());
-    let mut pending = Box::pin(crate::UpdateSources::ranked(
-        &url,
-        NAME,
-        &context,
-        HttpDownloadControl::new(),
-        false,
-    ));
-    assertPending(pending.as_mut());
-    let callbacks = host
-        .pending
-        .lock()
-        .unwrap()
-        .values()
-        .next()
-        .unwrap()
-        .clone();
-    (callbacks.head)(head(65536));
-    (callbacks.bytes)(MSI[..8].to_vec());
-    (callbacks.closed)(Ok(()));
-    assert!(pending
-        .await
-        .unwrap_err()
-        .starts_with("Incomplete download source sample"));
-    assert!(host.downloads.lock().unwrap().is_empty());
-    assert!(host.pending.lock().unwrap().is_empty());
-}
-
-/// A slow HTTP 200 response that ignores Range qualifies after delivering the entire bounded sample.
-#[tokio::test]
-async fn complete_200_sample_is_accepted_without_waiting_for_the_full_package() {
-    let fixture = Fixture::new();
-    let url = packageUrl();
-    let host = Arc::new(SourcesHost {
-        sources: BTreeMap::from([(
-            url.clone(),
-            Source {
-                sample: None,
-                delay: 0,
-                reply: Reply::Interrupted,
-            },
-        )]),
-        ..Default::default()
-    });
-    let context = fixture
-        .context
-        .clone()
-        .withHttpHost(host.clone())
-        .withHostRuntimeTaskSchedulerHost(host.clock.clone());
-    let mut pending = Box::pin(crate::UpdateSources::ranked(
-        &url,
-        NAME,
-        &context,
-        HttpDownloadControl::new(),
-        false,
-    ));
-    assertPending(pending.as_mut());
-    let callbacks = host
-        .pending
-        .lock()
-        .unwrap()
-        .values()
-        .next()
-        .unwrap()
-        .clone();
-    host.clock.0.fetch_add(9_000, Ordering::SeqCst);
-    (callbacks.head)(head(1024 * 1024));
-    let mut sample = MSI.to_vec();
-    sample.resize(65536, 0);
-    (callbacks.bytes)(sample);
-    assert_eq!(pending.await.unwrap(), [url]);
-    assert!(host.pending.lock().unwrap().is_empty());
     assert_eq!(
         host.opened.load(Ordering::SeqCst),
         host.closed.load(Ordering::SeqCst)

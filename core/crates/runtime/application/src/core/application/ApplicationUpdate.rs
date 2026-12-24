@@ -82,6 +82,10 @@ impl ApplicationUpdateInstallResult {
         }
     }
 }
+/// Automatic checks reuse a cached verdict for at most 30 minutes so long-lived
+/// foreground sessions still discover and download newly published builds.
+const AUTO_CHECK_FRESHNESS_MS: u64 = 30 * 60 * 1000;
+
 #[derive(Default)]
 struct UpdateState {
     source: Option<String>,
@@ -164,7 +168,7 @@ impl ApplicationUpdateManager {
             if !force
                 && state
                     .checkedAt
-                    .is_some_and(|at| now.saturating_sub(at) < 6 * 60 * 60 * 1000)
+                    .is_some_and(|at| now.saturating_sub(at) < AUTO_CHECK_FRESHNESS_MS)
             {
                 return Ok(state.release.as_ref().map(Self::info));
             }
@@ -452,6 +456,7 @@ impl ApplicationUpdateManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use operit_host_api::HostRuntimeTaskSchedulerHost;
     /// A forced manual check must bypass the freshness window; automatic checks keep it.
     #[tokio::test]
     async fn forced_check_bypasses_the_freshness_cache() {

@@ -4,9 +4,8 @@ use crate::GithubReleaseUtil::{
     validateUpdatePackageSource,
 };
 use crate::UpdateHttp::{requestOptional, UpdateHttpEvent};
-use futures_util::{stream::FuturesUnordered, StreamExt};
 use operit_host_api::{
-    HostManager::HostManager, HostRuntimeTaskSchedulerHost, HttpDownloadControl, HttpHost,
+    HostManager::HostManager, HttpDownloadControl, HttpHost,
 };
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +14,7 @@ const MIRRORS: &[&str] = &[
     "https://ghfast.top/",
     "https://ghproxy.net/",
     "https://gh-proxy.com/",
+    "https://v4.gh-proxy.org/",
     "https://gh.h233.eu.org/",
     "https://ghproxy.1888866.xyz/",
     "https://github.boki.moe/",
@@ -39,9 +39,17 @@ const MIRRORS: &[&str] = &[
     "https://github.boringhex.top/",
     "https://gitproxy.127731.xyz/",
 ];
-const SAMPLE_BYTES: usize = 64 * 1024;
+// Ping requests only the 8-byte magic header and disconnects immediately; it never
+// downloads a sample body to measure throughput.
+const PING_BYTES: usize = 8;
 const UPDATE_PROBE_TIMEOUT_MS: u64 = 10_000;
-const SAMPLE_COMPLETE: &str = "UPDATE_SOURCE_SAMPLE_COMPLETE";
+const PING_COMPLETE: &str = "UPDATE_SOURCE_PING_COMPLETE";
+/// Fixed priority for automatic updates: documented stable mirrors first, then
+/// GitHub direct, then the remaining catalog in its stable order.
+const PREFERRED_MIRRORS: &[&str] = &["https://gh-proxy.com/", "https://v4.gh-proxy.org/"];
+/// Stop probing once enough reachable candidates are known so a few dead
+/// mirrors cannot delay a healthy download.
+const MAX_PINGED_SOURCES: usize = 5;
 
 /// Lists explicit choices from the same catalog used by automatic selection.
 pub fn downloadSources() -> Vec<String> {
@@ -73,7 +81,22 @@ fn sources(url: &str) -> Vec<String> {
         .collect()
 }
 
-/// Checks sample bytes so HTML gateways never win a speed test.
+/// Fixed automatic order: documented mirrors, direct GitHub, remaining mirrors.
+fn automaticSources(url: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    for prefix in PREFERRED_MIRRORS {
+        result.push(format!("{prefix}{url}"));
+    }
+    result.push(url.to_string());
+    for candidate in sources(url) {
+        if !result.contains(&candidate) {
+            result.push(candidate);
+        }
+    }
+    result
+}
+
+/// Checks one byte of sample so HTML gateways and non-archive responses never pass a ping.
 fn validateSample(prefix: &[u8], name: &str) -> Result<(), String> {
     if name.ends_with(".update.json") {
         if prefix
@@ -86,47 +109,37 @@ fn validateSample(prefix: &[u8], name: &str) -> Result<(), String> {
         }
         return Err("Download source returned invalid update metadata".into());
     }
+    if prefix.starts_with(b"\xfd7zXZ\0") || prefix.starts_with(b"PK\x03\x04") {
+        return Ok(());
+    }
     validateDownloadedUpdatePackage(prefix, name)
 }
 
-/// Measures useful bytes including connection time with a bounded sample.
+/// Pings one source for liveness and format only; speed is never ranked.
 async fn probe(
     url: &str,
     http: Arc<dyn HttpHost>,
-    clock: &dyn HostRuntimeTaskSchedulerHost,
     control: HttpDownloadControl,
     expectedRangeTotal: Option<u64>,
     validate: impl Fn(&[u8]) -> Result<(), String> + Send + 'static,
-) -> Result<Option<u64>, String> {
-    let started = clock.monotonicTimeMillis().map_err(|e| e.to_string())?;
-    let sample = Arc::new(Mutex::new((Vec::with_capacity(8), 0usize, SAMPLE_BYTES)));
+) -> Result<Option<()>, String> {
+    let sample = Arc::new(Mutex::new(Vec::with_capacity(PING_BYTES)));
     let sink = sample.clone();
     let mut request = updateHttpRequest(url, "GET");
-    request.connectTimeoutSeconds = 8;
+    request.connectTimeoutSeconds = 4;
+    request.readTimeoutSeconds = 5;
     request.headers.extend([
-        ("Range".into(), format!("bytes=0-{}", SAMPLE_BYTES - 1)),
+        (
+            "Range".into(),
+            format!("bytes=0-{}", PING_BYTES - 1),
+        ),
         ("Accept-Encoding".into(), "identity".into()),
     ]);
     let result = requestOptional(http, request, control, move |event| {
         match event {
             UpdateHttpEvent::Head(head) => {
-                if let Some(total) = expectedRangeTotal {
-                    let range = format!("bytes 0-{}/{total}", SAMPLE_BYTES - 1);
-                    if head.statusCode != 206
-                        || !head.headers.iter().any(|(key, value)| {
-                            key.eq_ignore_ascii_case("content-range") && value == &range
-                        })
-                    {
-                        return Err(
-                            "Download source does not serve the expected archive byte range".into(),
-                        );
-                    }
-                }
-                if !matches!(head.statusCode, 200 | 206) {
-                    return Err(format!(
-                        "Unexpected download source status {}",
-                        head.statusCode
-                    ));
+                if head.statusCode != 200 && head.statusCode != 206 {
+                    return Err(format!("Unexpected download source status {}", head.statusCode));
                 }
                 if head.headers.iter().any(|(key, value)| {
                     key.eq_ignore_ascii_case("content-type")
@@ -137,27 +150,33 @@ async fn probe(
                 }) {
                     return Err("Download source returned HTML".into());
                 }
-                let length = head
-                    .headers
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
-                    .ok_or("Download source has no Content-Length")?
-                    .1
-                    .parse::<u64>()
-                    .map_err(|error| error.to_string())?;
-                if length == 0 {
-                    return Err("Download source Content-Length must be positive".into());
+                if let Some(expected) = expectedRangeTotal {
+                    let total = head
+                        .headers
+                        .iter()
+                        .find(|(key, _)| key.eq_ignore_ascii_case("content-range"))
+                        .and_then(|(_, value)| value.rsplit('/').next())
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .or_else(|| {
+                            head.headers
+                                .iter()
+                                .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                                .and_then(|(_, value)| value.parse::<u64>().ok())
+                        });
+                    if total != Some(expected) {
+                        return Err("Download source asset size does not match expected size".into());
+                    }
                 }
-                sink.lock().map_err(|e| e.to_string())?.2 =
-                    length.min(SAMPLE_BYTES as u64) as usize;
             }
             UpdateHttpEvent::Bytes(bytes) => {
                 let mut sample = sink.lock().map_err(|e| e.to_string())?;
-                let length = bytes.len().min(8 - sample.0.len());
-                sample.0.extend_from_slice(&bytes[..length]);
-                sample.1 = sample.1.saturating_add(bytes.len()).min(sample.2);
-                if sample.1 == sample.2 {
-                    return Err(SAMPLE_COMPLETE.into());
+                if sample.len() < PING_BYTES {
+                    let take = (PING_BYTES - sample.len()).min(bytes.len());
+                    sample.extend_from_slice(&bytes[..take]);
+                }
+                if sample.len() == PING_BYTES {
+                    validate(&sample)?;
+                    return Err(PING_COMPLETE.into());
                 }
             }
         }
@@ -165,27 +184,14 @@ async fn probe(
     })
     .await;
     match result {
-        Ok(false) => return Ok(None),
-        Err(error) if error != SAMPLE_COMPLETE => return Err(error),
-        _ => {}
+        Ok(false) => Ok(None),
+        Err(error) if error == PING_COMPLETE => Ok(Some(())),
+        Err(error) => Err(error),
+        Ok(true) => Err("Download source closed without a complete sample".into()),
     }
-    let sample = sample.lock().map_err(|e| e.to_string())?;
-    if sample.1 != sample.2 {
-        return Err(format!(
-            "Incomplete download source sample: expected {} bytes, received {}",
-            sample.2, sample.1
-        ));
-    }
-    validate(&sample.0)?;
-    let elapsed = clock
-        .monotonicTimeMillis()
-        .map_err(|e| e.to_string())?
-        .saturating_sub(started)
-        .max(1);
-    Ok(Some((sample.1 as u64).saturating_mul(1000) / elapsed))
 }
 
-/// Ranks reachable sources once; failed probes and later failed downloads are never retried in the attempt.
+/// Pings sources in fixed priority order and keeps reachable ones in that order.
 pub(crate) async fn ranked(
     url: &str,
     name: &str,
@@ -207,7 +213,7 @@ pub(crate) async fn ranked(
     .await
 }
 
-/// Selects the fastest range-capable source for a host-pinned Termux XZ release asset.
+/// Selects a reachable range-capable source for a host-pinned Termux XZ release asset.
 pub async fn fastestTermuxRootfsSource(
     url: &str,
     expectedBytes: u64,
@@ -217,7 +223,7 @@ pub async fn fastestTermuxRootfsSource(
     let path = url
         .strip_prefix("https://github.com/termux/proot-distro/releases/download/")
         .ok_or("Rootfs URL must reference a Termux GitHub release asset")?;
-    if expectedBytes < SAMPLE_BYTES as u64
+    if expectedBytes < 64 * 1024
         || !path.ends_with(".tar.xz")
         || path.contains(['?', '#'])
     {
@@ -244,7 +250,7 @@ pub async fn fastestTermuxRootfsSource(
     .ok_or_else(|| "No reachable rootfs download source".into())
 }
 
-/// Ranks concurrent probes that complete before the shared deadline.
+/// Pings sources in fixed priority order; unreachable sources fall through to the next.
 async fn rankSources(
     url: &str,
     context: &HostManager,
@@ -263,49 +269,63 @@ async fn rankSources(
         .hostRuntimeTaskSchedulerHost
         .as_deref()
         .ok_or("Host clock is required for updates")?;
-    let mut deadline = clock.waitForHostRuntimeDelay(timeoutMs);
-    let mut probes = FuturesUnordered::new();
-    for source in sources(url) {
-        let (http, control, validate) = (http.clone(), control.clone(), validate.clone());
-        probes.push(async move {
-            let result = probe(&source, http, clock, control, expectedRangeTotal, validate).await;
-            (source, result)
-        });
-    }
-    let mut available = Vec::new();
+    let fixedOrder = expectedRangeTotal.is_none();
+    let candidates = if fixedOrder {
+        automaticSources(url)
+    } else {
+        sources(url)
+    };
+    let mut reachable = Vec::new();
     let mut absent = false;
-    let mut originalError = "Download source timed out".to_owned();
-    while let Some((source, result)) = tokio::select! {
-        biased;
-        elapsed = &mut deadline => {
-            elapsed.map_err(|e| e.to_string())?;
-            None
-        }
-        next = probes.next() => next,
-    } {
+    let mut consecutiveFailures = 0usize;
+    let mut originalError = format!("Download source ping timed out after {timeoutMs}ms");
+    for source in candidates {
+        ensureDownloadActive(&control)?;
+        let mut deadline = clock.waitForHostRuntimeDelay(timeoutMs);
+        let result = tokio::select! {
+            biased;
+            _ = &mut deadline => Err(format!("Download source ping timed out after {timeoutMs}ms")),
+            result = probe(&source, http.clone(), control.clone(), expectedRangeTotal, validate.clone()) => result,
+        };
         ensureDownloadActive(&control)?;
         match result {
-            Ok(Some(speed)) => available.push((source, speed)),
+            Ok(Some(())) => {
+                consecutiveFailures = 0;
+                reachable.push(source);
+                if fixedOrder && reachable.len() >= MAX_PINGED_SOURCES {
+                    break;
+                }
+            }
             Ok(None) if source == url => {
                 absent = true;
                 originalError = "HTTP 404/410: update asset is unavailable".into();
             }
+            Ok(None) => {}
             Err(error) => {
+                if error == "UPDATE_CANCELLED" || control.isCancelled() {
+                    return Err("UPDATE_CANCELLED".into());
+                }
                 crate::AppLogger::AppLogger::w(
                     "ApplicationUpdate",
-                    &format!("Download source probe failed: {source}: {error}"),
+                    &format!("Download source ping failed: {source}: {error}"),
                 );
                 if source == url {
                     originalError = error;
                 }
+                consecutiveFailures += 1;
+                if consecutiveFailures >= 10 {
+                    crate::AppLogger::AppLogger::w(
+                        "ApplicationUpdate",
+                        "10 consecutive download source pings failed; stopping source selection for this attempt",
+                    );
+                    break;
+                }
             }
-            _ => {}
         }
     }
     ensureDownloadActive(&control)?;
-    if available.is_empty() && !(optional && absent) {
+    if reachable.is_empty() && !(optional && absent) {
         return Err(format!("{originalError}; no reachable download source"));
     }
-    available.sort_by_key(|(_, speed)| std::cmp::Reverse(*speed));
-    Ok(available.into_iter().map(|(source, _)| source).collect())
+    Ok(reachable)
 }
