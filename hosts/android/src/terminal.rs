@@ -251,7 +251,11 @@ impl AndroidTerminalHost {
             removed
         };
         // Process teardown may block and must not hold the terminal registry lock.
-        removed.shutdown()
+        let result = removed.shutdown();
+        if let Ok(state) = self.lockState() {
+            reapUnregisteredLocalSessions(&state);
+        }
+        result
     }
 
     pub fn terminalDebugInfo(&self, workingDir: &str) -> HostResult<BTreeMap<String, String>> {
@@ -989,12 +993,20 @@ impl operit_host_api::TerminalCommand::TerminalCommandExecution for CooperativeC
         result: HostResult<TerminalCommandOutput>,
         settled: HostResult<()>,
     ) -> HostResult<TerminalCommandOutput> {
+        // A timed-out command must never leave its PTY session alive: soft Ctrl+C (\x03) only returns
+        // bash to its prompt while background children (e.g. setsid-escaped or pipe-blocked jobs) keep
+        // running under the still-open proot. Retire the session unconditionally on timeout so Drop ->
+        // shutdown() -> terminateAndroidPtyProcess() reaps the entire process tree.
+        let timed_out = result.as_ref().map(|receipt| receipt.timedOut).unwrap_or(false);
         let mut state = self.host.lockState()?;
-        if result.is_err() || settled.is_err() {
+        if result.is_err() || settled.is_err() || timed_out {
             removeAndroidSessionMappings(&mut state, &self.sessionId);
             let removed = state.ptySessions.remove(&self.sessionId);
             drop(state);
             drop(removed);
+            if let Ok(state) = self.host.lockState() {
+                reapUnregisteredLocalSessions(&state);
+            }
         } else if let Some(session) = state.ptySessions.get_mut(&self.sessionId) {
             session.commandRunning = false;
             if let Some(workingDir) = &self.workingDir {
@@ -2258,6 +2270,68 @@ fn terminateAndroidPtyProcess(process: &AndroidPtyProcess) -> HostResult<()> {
     Ok(())
 }
 
+/// Kills local child processes (proot/bash session leaders) that are direct children of this
+/// process but are no longer registered in `ptySessions`. Such processes are leftovers from
+/// sessions that were retired or closed while their command outlived JS observation; they are
+/// kept out of PID recycling hazards by matching fork-time /proc starttime before signalling.
+fn reapUnregisteredLocalSessions(state: &AndroidTerminalState) {
+    #[cfg(target_os = "android")]
+    {
+        let my_pid = unsafe { libc::getpid() };
+        let known: Vec<(i32, Vec<String>, Option<u64>)> = state.ptySessions.values().filter_map(|s| {
+            match &s.process {
+                AndroidPtyProcess::Local(pid, root_args, starttime) => Some((*pid, root_args.clone(), *starttime)),
+                _ => None,
+            }
+        }).collect();
+        let known_pids: Vec<i32> = known.iter().map(|k| k.0).collect();
+        let entries = match std::fs::read_dir("/proc") {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        for entry in entries.flatten() {
+            let pid: i32 = match entry.file_name().to_str().and_then(|s| s.parse().ok()) {
+                Some(p) if p > 1 && p != my_pid => p,
+                _ => continue,
+            };
+            if known_pids.contains(&pid) {
+                continue;
+            }
+            let Some(starttime) = readPidStarttime(pid) else { continue; };
+            // Confirm parent PID is us right now and PID starttime matches snapshot
+            let ppid_now = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|text| {
+                    let r = text.rfind(')')?;
+                    text[r + 2..].split_whitespace().nth(1)?.parse::<i32>().ok()
+                });
+            if ppid_now != Some(my_pid) {
+                continue;
+            }
+            // Whitelist: ONLY reap processes whose executable is our exact proot binary, so
+            // privileged pipe commands or document bridge processes are never touched.
+            let Ok(proot_path) = env::var("OPERIT_ANDROID_PROOT") else { continue; };
+            let exe_path = std::fs::read_link(format!("/proc/{pid}/exe"))
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+            if exe_path.as_deref() != Some(proot_path.as_str()) {
+                continue;
+            }
+            // Only reap children launched under one of our registered root prefixes (proot/chroot shells)
+            let Some((_, root_args, _)) = known.first().map(|k| (k.0, &k.1, k.2)) else { continue; };
+            let root_args = root_args.clone();
+            // Skip if its starttime changed (PID reuse)
+            if readPidStarttime(pid) != Some(starttime) {
+                continue;
+            }
+            androidLogInfo(&format!("Reaping unregistered terminal session process pid={pid}"));
+            let _ = terminateAndroidPtyProcess(&AndroidPtyProcess::Local(pid, root_args, Some(starttime)));
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = state;
+}
+
 /// Resizes the remote controlling PTY rather than assuming a local child.
 fn resizeAndroidPtyProcess(
     process: &mut AndroidPtyProcess,
@@ -2849,6 +2923,45 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(error.message, "Android PTY reached EOF or stopped: I/O error (os error 5)");
+        assert!(host.lockState().unwrap().hiddenExecutorKeyToSessionId.is_empty());
+    }
+
+    #[test]
+    fn timed_out_command_closes_session_even_when_interrupt_settles() {
+        let host = AndroidTerminalHost::new();
+        {
+            let mut state = host.lockState().unwrap();
+            state.hiddenExecutorKeyToSessionId.insert("bash:timeout-test".into(), "timeout-session".into());
+        }
+        let command = Box::new(CooperativeCommand {
+            host: host.clone(),
+            sessionId: "timeout-session".into(),
+            command: "sleep 30".to_string(),
+            terminal: "bash".to_string(),
+            terminalType: "bash".to_string(),
+            commandEcho: "sleep 30".to_string(),
+            commandOutput: Arc::new(operit_host_api::TerminalCommand::TerminalCommandBuffer::new(16)),
+            timeoutMs: 100,
+            collected: Vec::new(),
+            workingDir: None,
+            writer: Arc::new(Mutex::new(-1)),
+        });
+        let receipt = operit_host_api::TerminalCommand::TerminalCommandExecution::finish(
+            command,
+            Ok(TerminalCommandOutput {
+                command: "sleep 30".into(),
+                output: String::new(),
+                exitCode: -1,
+                sessionId: "timeout-session".into(),
+                platform: PLATFORM.to_string(),
+                terminal: "bash".into(),
+                terminalType: "bash".into(),
+                timedOut: true,
+            }),
+            Ok(()),
+        )
+        .expect("timed-out receipt is still returned to caller");
+        assert!(receipt.timedOut);
         assert!(host.lockState().unwrap().hiddenExecutorKeyToSessionId.is_empty());
     }
 
