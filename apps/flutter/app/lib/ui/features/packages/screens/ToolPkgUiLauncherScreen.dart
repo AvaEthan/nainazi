@@ -1,11 +1,13 @@
 // ignore_for_file: file_names
 
 import 'dart:async';
+import 'dart:convert';
 import '../../../../core/compose/compose_program_buffer.dart' as compose_buffer;
 import 'ComposeDslImageSource.dart';
 import '../../../window/FloatingWindowScope.dart';
 import '../../../window/MediaStage.dart';
 import '../../../../core/application/PluginHotReload.dart';
+import '../../../main/navigation/ToolPkgCatalogChangeBus.dart';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart'
@@ -194,7 +196,13 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
   static const String _logTag = 'ToolPkgUiLauncher';
 
   late final String _executionOwnerId = ComposeDslExecutionOwner.allocate();
-  late final String _selectedRouteId = _initialRouteId();
+  late core_proxy.ToolPkgContainerRuntime _plugin = widget.plugin;
+  core_proxy.ToolPkgContainerRuntime get _activePlugin => _plugin;
+  String? _selectedRouteIdField;
+  String get _selectedRouteId => _selectedRouteIdField ??= _initialRouteId();
+  set _selectedRouteId(String value) => _selectedRouteIdField = value;
+  String? get _selectedRouteIdSafe => _selectedRouteIdField;
+  StreamSubscription<ToolPkgCatalogChange>? _catalogSubscription;
   _ComposeDslRenderResult? _renderResult;
   String? _scriptScreenPath;
   ({
@@ -244,13 +252,22 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
     }
     widget.sessionController?._close = _closeSession;
     ComposeDslWebViewHostRegistry.ensureHostInteractionRegistered();
-    PluginHotReload.revision.addListener(_reloadDevelopmentPackage);
+    PluginHotReload.revision.addListener(_handleForcedCodeReload);
+    _catalogSubscription = ToolPkgCatalogChangeBus.listenChanges((change) {
+      if (change.reloadPluginCode &&
+          change.affectsPackage(widget.plugin.packageName)) {
+        _reloadDevelopmentPackage(forceCodeReload: true);
+      }
+    });
   }
 
   /// Updates an embedded XML screen without destroying its tree or JS context.
   @override
   void didUpdateWidget(covariant ToolPkgUiLauncherScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.plugin, widget.plugin)) {
+      _plugin = widget.plugin;
+    }
     if (!_reloading &&
         (!_composeInputEquals(oldWidget.initialState, widget.initialState) ||
             !_composeInputEquals(oldWidget.initialMemo, widget.initialMemo) ||
@@ -267,48 +284,95 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
   @override
   void reassemble() {
     super.reassemble();
-    _reloadDevelopmentPackage();
+    _reloadDevelopmentPackage(forceCodeReload: true);
+  }
+
+  void _handleForcedCodeReload() {
+    _reloadDevelopmentPackage(forceCodeReload: true);
   }
 
   /// Retires old request ownership before either stream closes during a reload.
-  void _reloadDevelopmentPackage() {
+  void _reloadDevelopmentPackage({bool forceCodeReload = false}) {
     if (!mounted) return;
     final generation = ++_reloadGeneration;
-    _routeLoadGeneration++;
-    _actionOwnerGeneration++;
-    _reloading = true;
-    _failComposeCommands(StateError('Compose session reloading'));
-    setState(() {
-      _renderResult = null;
-      _loading = true;
-      _error = null;
-    });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      // Coalesce notifications in the same frame, and never overlap an old
-      // engine's release with acquisition of its replacement under the same key.
-      _reloadTail = _reloadTail
-          .then((_) async {
-            if (!mounted || generation != _reloadGeneration) return;
-            await _renderTail;
-            if (!mounted || generation != _reloadGeneration) return;
-            final executionContext = _activeExecutionContext;
-            _activeExecutionContext = null;
-            if (executionContext != null) {
-              await _releaseExecutionContext(executionContext);
-            }
-            if (!mounted || generation != _reloadGeneration) return;
-            _reloading = false;
-            await _loadRoute();
-          })
-          .catchError((Object error, StackTrace stackTrace) {
-            if (!mounted || generation != _reloadGeneration) return;
-            _reloading = false;
-            _printComposeError('reload', error, stackTrace);
+    _reloadTail = _reloadTail.catchError((Object _) {}).then((_) async {
+      var enteredReload = false;
+      try {
+        if (!mounted || generation != _reloadGeneration) return;
+
+        // Fetch fresh declarations first. Never fall back to stale metadata on failure.
+        core_proxy.ToolPkgContainerRuntime? fresh;
+        try {
+          fresh = await _packageManager.getToolPkgContainerRuntime(
+            containerPackageName: widget.plugin.packageName,
+          );
+        } catch (error, stackTrace) {
+          if (!mounted || generation != _reloadGeneration) return;
+          setState(() {
+            _error = 'Plugin reload metadata lookup failed: $error';
+            _loading = false;
+          });
+          _printComposeError('reload-metadata', error, stackTrace);
+          return;
+        }
+        if (!mounted || generation != _reloadGeneration) return;
+        if (fresh == null) {
+          setState(() {
+            _error = 'Plugin container no longer installed: '
+                '${widget.plugin.packageName}';
+            _loading = false;
+          });
+          return;
+        }
+
+        _routeLoadGeneration++;
+        _actionOwnerGeneration++;
+        enteredReload = true;
+        _reloading = true;
+        _failComposeCommands(StateError('Compose session reloading'));
+        setState(() {
+          _renderResult = null;
+          _loading = true;
+          _error = null;
+        });
+        await _renderTail;
+        if (!mounted || generation != _reloadGeneration) return;
+        final executionContext = _activeExecutionContext;
+        _activeExecutionContext = null;
+        if (executionContext != null) {
+          await _releaseExecutionContext(executionContext);
+        }
+        if (!mounted || generation != _reloadGeneration) return;
+
+        _plugin = fresh;
+        _selectedRouteId = _initialRouteId();
+        _composeHasRendered = false;
+        _composeScript = null;
+        _scriptScreenPath = null;
+        await _loadRoute();
+      } catch (error, stackTrace) {
+        if (!mounted) return;
+        _printComposeError('reload', error, stackTrace);
+        if (generation == _reloadGeneration) {
+          setState(() {
+            _error = error.toString();
+          });
+        }
+      } finally {
+        // Reset flags unconditionally for this completed queue slot. Any queued
+        // successor runs only after this future completes and sets its own flags.
+        if (mounted) {
+          if (enteredReload) {
             setState(() {
-              _error = error.toString();
+              _reloading = false;
               _loading = false;
             });
-          });
+          } else if (generation == _reloadGeneration && _reloading) {
+            _reloading = false;
+            _loading = false;
+          }
+        }
+      }
     });
   }
 
@@ -375,26 +439,35 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
   }
 
   String _initialRouteId() {
+    final current = _selectedRouteIdSafe;
+    if (current != null && current.isNotEmpty) {
+      if (_embeddedScreenPath() != null) return current;
+      final stillRegistered = _activePlugin.uiRoutes.any(
+            (route) => route.routeId == current || route.id == current,
+          ) ||
+          _activePlugin.uiModules.any((module) => module.id == current);
+      if (stillRegistered) return current;
+    }
     final requested = widget.initialRouteId?.trim();
     if (requested != null && requested.isNotEmpty) {
       if (_embeddedScreenPath() != null) {
         return requested;
       }
-      final matched = widget.plugin.uiRoutes.any(
+      final matched = _activePlugin.uiRoutes.any(
         (route) => route.routeId == requested || route.id == requested,
       );
-      final moduleMatched = widget.plugin.uiModules.any(
+      final moduleMatched = _activePlugin.uiModules.any(
         (module) => module.id == requested,
       );
       if (matched || moduleMatched) {
         return requested;
       }
     }
-    if (widget.plugin.uiRoutes.isNotEmpty) {
-      return widget.plugin.uiRoutes.first.routeId;
+    if (_activePlugin.uiRoutes.isNotEmpty) {
+      return _activePlugin.uiRoutes.first.routeId;
     }
-    if (widget.plugin.uiModules.isNotEmpty) {
-      return widget.plugin.uiModules.first.id;
+    if (_activePlugin.uiModules.isNotEmpty) {
+      return _activePlugin.uiModules.first.id;
     }
     return '';
   }
@@ -546,7 +619,7 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
         cached.embeddedScreenPath == embeddedScreenPath) {
       return cached;
     }
-    final String? script;
+    String? script;
     final String? screenPath;
     if (embeddedScreenPath != null) {
       script = await _packageManager.readToolPkgTextResource(
@@ -554,6 +627,13 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
         resourcePath: embeddedScreenPath,
         preferEnabledContainer: true,
       );
+      if (script != null) {
+        final exportName = _screenExportFor(uiModuleId);
+        if (exportName != null && exportName.trim().isNotEmpty) {
+          final encoded = jsonEncode(exportName);
+          script = '$script\n;Object.defineProperty(module.exports, "__operit_compose_entry_export", {value: $encoded});\n';
+        }
+      }
       screenPath = embeddedScreenPath;
     } else {
       final entry = await Future.wait<String?>([
@@ -893,7 +973,8 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
   @override
   void dispose() {
     widget.sessionController?._close = null;
-    PluginHotReload.revision.removeListener(_reloadDevelopmentPackage);
+    PluginHotReload.revision.removeListener(_handleForcedCodeReload);
+    unawaited(_catalogSubscription?.cancel());
     _programStore.dispose();
     _routeLoadGeneration += 1;
     final executionContext = _activeExecutionContext;
@@ -1067,12 +1148,12 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
   }
 
   String _selectedUiModuleId() {
-    for (final route in widget.plugin.uiRoutes) {
+    for (final route in _activePlugin.uiRoutes) {
       if (route.routeId == _selectedRouteId || route.id == _selectedRouteId) {
         return route.id;
       }
     }
-    for (final module in widget.plugin.uiModules) {
+    for (final module in _activePlugin.uiModules) {
       if (module.id == _selectedRouteId) {
         return module.id;
       }
@@ -1082,7 +1163,7 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
 
   String _selectedRouteInstanceId() {
     final uiModuleId = _selectedUiModuleId();
-    for (final route in widget.plugin.uiRoutes) {
+    for (final route in _activePlugin.uiRoutes) {
       if (route.routeId == _selectedRouteId || route.id == _selectedRouteId) {
         return 'screen:${widget.plugin.packageName}:$uiModuleId';
       }
@@ -1207,40 +1288,54 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
     );
   }
 
+  String? _screenExportFor(String routeId) {
+    for (final route in _activePlugin.uiRoutes) {
+      if (route.routeId == routeId || route.id == routeId) {
+        return route.screenExport;
+      }
+    }
+    for (final module in _activePlugin.uiModules) {
+      if (module.id == routeId) return module.screenExport;
+    }
+    return null;
+  }
+
   Map<String, Object?> _moduleSpec(String routeId) {
     final initialModuleSpec = widget.initialModuleSpec;
-    if (initialModuleSpec != null) {
-      return initialModuleSpec;
-    }
-    for (final route in widget.plugin.uiRoutes) {
+    for (final route in _activePlugin.uiRoutes) {
       if (route.routeId == routeId || route.id == routeId) {
         return <String, Object?>{
           'id': route.id,
           'routeId': route.routeId,
           'runtime': route.runtime,
           'screen': route.screen,
+          if (route.screenExport != null) 'screenExport': route.screenExport,
           'title': localizedText(route.title),
           'toolPkgId': widget.plugin.packageName,
           'keepAlive': route.keepAlive,
+          ...?initialModuleSpec,
         };
       }
     }
-    for (final module in widget.plugin.uiModules) {
+    for (final module in _activePlugin.uiModules) {
       if (module.id == routeId) {
         return <String, Object?>{
           'id': module.id,
           'routeId': module.id,
           'runtime': module.runtime,
           'screen': module.screen,
+          if (module.screenExport != null) 'screenExport': module.screenExport,
           'title': localizedText(module.title),
           'toolPkgId': widget.plugin.packageName,
           'keepAlive': module.keepAlive,
+          ...?initialModuleSpec,
         };
       }
     }
     return <String, Object?>{
       'routeId': routeId,
       'toolPkgId': widget.plugin.packageName,
+      ...?initialModuleSpec,
     };
   }
 
@@ -1298,7 +1393,7 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
       return content;
     }
     return Scaffold(
-      appBar: AppBar(title: Text(toolPkgContainerDisplayName(widget.plugin))),
+      appBar: AppBar(title: Text(toolPkgContainerDisplayName(_activePlugin))),
       body: SafeArea(child: content),
     );
   }
@@ -1307,12 +1402,12 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
     if (_embeddedScreenPath() != null) {
       return true;
     }
-    for (final route in widget.plugin.uiRoutes) {
+    for (final route in _activePlugin.uiRoutes) {
       if (route.routeId == _selectedRouteId || route.id == _selectedRouteId) {
         return true;
       }
     }
-    for (final module in widget.plugin.uiModules) {
+    for (final module in _activePlugin.uiModules) {
       if (module.id == _selectedRouteId) {
         return true;
       }

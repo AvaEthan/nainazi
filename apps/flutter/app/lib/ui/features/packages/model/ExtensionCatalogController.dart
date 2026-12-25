@@ -502,6 +502,7 @@ class ExtensionCatalogController extends ChangeNotifier {
           scope: scope,
         );
       }
+      return result.packageName;
     });
   }
 
@@ -544,6 +545,7 @@ class ExtensionCatalogController extends ChangeNotifier {
     String key,
     Future<void> Function() action, {
     bool reloadPluginCode = true,
+    Set<String>? packageNames,
   }) async {
     if (!_busy.add(key)) {
       return;
@@ -551,9 +553,14 @@ class ExtensionCatalogController extends ChangeNotifier {
     notifyListeners();
     _writesInFlight++;
     try {
-      await action();
+      final dynamic result = await action();
+      final resolvedPackageNames = packageNames ??
+          (result is String && result.trim().isNotEmpty
+              ? <String>{result}
+              : null);
       ToolPkgCatalogChangeBus.notifyCatalogChanged(
         reloadPluginCode: reloadPluginCode,
+        packageNames: resolvedPackageNames,
       );
     } finally {
       _writesInFlight--;
