@@ -228,6 +228,7 @@ pub const JS_TOOL_BINDINGS: &[JsToolBinding] = &[
     JsToolBinding { namespace: "Chat", method: "sendMessage", target: BuiltinToolName::ChatSendMessage, strict_arguments: true, facade: JsToolFacade::Promise, fixed_parameters: &[] },
     JsToolBinding { namespace: "Chat", method: "sendMessageStreaming", target: BuiltinToolName::ChatObserve, strict_arguments: true, facade: JsToolFacade::AsyncIterator, fixed_parameters: &[] },
     JsToolBinding { namespace: "Chat", method: "cancel", target: BuiltinToolName::ChatCancel, strict_arguments: true, facade: JsToolFacade::Promise, fixed_parameters: &[] },
+    JsToolBinding { namespace: "Chat", method: "compact", target: BuiltinToolName::ChatCompact, strict_arguments: false, facade: JsToolFacade::Promise, fixed_parameters: &[] },
     JsToolBinding { namespace: "Chat", method: "readExtension", target: BuiltinToolName::ChatReadExtension, strict_arguments: true, facade: JsToolFacade::Promise, fixed_parameters: &[] },
     JsToolBinding { namespace: "Chat", method: "deliverPrepared", target: BuiltinToolName::ChatDeliverPrepared, strict_arguments: true, facade: JsToolFacade::Promise, fixed_parameters: &[] },
     JsToolBinding { namespace: "Chat", method: "listScheduledMessages", target: BuiltinToolName::ChatListScheduledMessages, strict_arguments: true, facade: JsToolFacade::Promise, fixed_parameters: &[] },

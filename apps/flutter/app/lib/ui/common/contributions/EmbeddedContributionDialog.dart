@@ -1,3 +1,4 @@
+import 'dart:async';
 // ignore_for_file: file_names
 
 import 'package:flutter/material.dart';
@@ -51,19 +52,22 @@ Future<ContributionPresentationResult?> showEmbeddedContributionDialog({
     throw ArgumentError('Host state cannot replace the presentation envelope.');
   }
   final presentation = ContributionPresentationContext.create(input: input);
+  final isFullScreen =
+      (input is Map && input['fullscreen'] == true) ||
+      registered.moduleSpec['fullscreen'] == true;
+  final dialogTitle = isFullScreen ? null : registered.title;
   var completed = false;
   return showDialog<ContributionPresentationResult>(
     context: context,
-    barrierDismissible: false,
-    builder: (dialogContext) => PopScope(
-      canPop: false,
-      child: ToolPkgUiLauncherScreen(
+    barrierDismissible: isFullScreen,
+    builder: (dialogContext) {
+      final screen = ToolPkgUiLauncherScreen(
         clients: clients,
         plugin: plugin,
         initialRouteId: registered.routeId,
         embeddedScreenPath: registered.screen,
         showLauncherChrome: false,
-        dialogTitle: registered.title,
+        dialogTitle: dialogTitle,
         initialState: <String, Object?>{
           ...hostState,
           'presentation': presentation.toJson(),
@@ -74,6 +78,23 @@ Future<ContributionPresentationResult?> showEmbeddedContributionDialog({
         onActionResult: (raw) {
           if (completed || !dialogContext.mounted) {
             return;
+          }
+          if (isFullScreen && raw is Map) {
+            final value = raw['type'] == 'toolpkg.presentation.complete' && raw['value'] is Map
+                ? raw['value'] as Map
+                : raw;
+            if (value['type'] == 'toolpkg.chat.activate' &&
+                value['chatId'] is String &&
+                (value['chatId'] as String).trim().isNotEmpty) {
+              completed = true;
+              final targetChatId = value['chatId'] as String;
+              Navigator.of(dialogContext).pop();
+              if (targetChatId != hostState['chatId']) {
+                unawaited(clients.chatRuntimeHolderMain.switchChat(chatId: targetChatId)
+                    .catchError((Object _) {}));
+              }
+              return;
+            }
           }
           final result = ContributionPresentationResult.fromActionResult(
             raw,
@@ -91,7 +112,12 @@ Future<ContributionPresentationResult?> showEmbeddedContributionDialog({
           completed = true;
           Navigator.of(dialogContext).pop(result);
         },
-      ),
-    ),
+      );
+      if (!isFullScreen) return PopScope(canPop: false, child: screen);
+      return Dialog(
+        insetPadding: EdgeInsets.zero,
+        child: SizedBox.expand(child: screen),
+      );
+    },
   );
 }

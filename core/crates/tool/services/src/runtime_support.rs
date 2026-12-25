@@ -613,6 +613,16 @@ pub trait ToolRuntimeSupport: Send + Sync {
         &self, owner: &str, chatId: &str,
     ) -> Result<operit_plugin_sdk::js_sdk::chat::ChatCancelResult, String>;
 
+    /// Invokes the native compactChat route (execution lease, model binding, summary hooks).
+    #[allow(non_snake_case)]
+    fn compactChat(&self, chatId: Option<String>)
+        -> futures_util::future::BoxFuture<'_, Result<serde_json::Value, String>>
+    {
+        let _ = chatId;
+        Box::pin(async { Err("Native chat compaction is unavailable in this runtime".into()) })
+    }
+
+
     /// Sends a message through the parent-owned chat runtime.
     #[allow(non_snake_case)]
     fn sendChatMessage<'a>(
