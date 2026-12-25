@@ -491,19 +491,25 @@ class ExtensionCatalogController extends ChangeNotifier {
             : l10n.extensionsDropRejected(name),
       );
     }
-    await _mutate('import:$path', () async {
-      final result = await clients.application
-          .packageManager()
-          .addPackageFileFromExternalStorageResult(filePath: path);
-      if (result.packageFormat != 'toolpkg') {
-        await clients.application.setExtensionScope(
-          kind: 'package',
-          id: result.packageName,
-          scope: scope,
-        );
-      }
-      return result.packageName;
-    });
+    String? importedPackageName;
+    await _mutate(
+      'import:$path',
+      () async {
+        final result = await clients.application
+            .packageManager()
+            .addPackageFileFromExternalStorageResult(filePath: path);
+        if (result.packageFormat != 'toolpkg') {
+          await clients.application.setExtensionScope(
+            kind: 'package',
+            id: result.packageName,
+            scope: scope,
+          );
+        }
+        importedPackageName = result.packageName;
+      },
+      packageNamesResolver: () =>
+          importedPackageName == null ? null : <String>{importedPackageName!},
+    );
   }
 
   /// Refreshes bundled updates and asks the marketplace for newer installed versions.
@@ -546,6 +552,7 @@ class ExtensionCatalogController extends ChangeNotifier {
     Future<void> Function() action, {
     bool reloadPluginCode = true,
     Set<String>? packageNames,
+    Set<String>? Function()? packageNamesResolver,
   }) async {
     if (!_busy.add(key)) {
       return;
@@ -553,11 +560,14 @@ class ExtensionCatalogController extends ChangeNotifier {
     notifyListeners();
     _writesInFlight++;
     try {
-      final dynamic result = await action();
-      final resolvedPackageNames = packageNames ??
-          (result is String && result.trim().isNotEmpty
-              ? <String>{result}
-              : null);
+      await action();
+      final rawPackageNames = packageNames ?? packageNamesResolver?.call();
+      final resolvedPackageNames = rawPackageNames == null
+          ? null
+          : <String>{
+              for (final name in rawPackageNames)
+                if (name.trim().isNotEmpty) name.trim(),
+            };
       ToolPkgCatalogChangeBus.notifyCatalogChanged(
         reloadPluginCode: reloadPluginCode,
         packageNames: resolvedPackageNames,
