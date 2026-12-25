@@ -195,6 +195,8 @@ impl ToolPkgHostEventHookBridge {
         hook_id: Option<&str>,
         stage: Option<&str>,
     ) {
+        #[cfg(test)]
+        recordNonFatalTestNotice(category, message);
         let mut payload = serde_json::json!({
             "topic": TOPIC_NONFATAL_ERROR,
             "category": category,
@@ -212,6 +214,17 @@ impl ToolPkgHostEventHookBridge {
         }
         Self::dispatchHostEvent(runtime, "broadcast", payload);
     }
+}
+
+
+#[cfg(test)]
+thread_local! {
+    pub static NONFATAL_TEST_NOTICES: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn recordNonFatalTestNotice(category: &str, message: &str) {
+    NONFATAL_TEST_NOTICES.with(|notices| notices.borrow_mut().push((category.to_string(), message.to_string())));
 }
 
 /// Tests whether one hook accepts the supplied target, topic, and platform.

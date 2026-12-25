@@ -918,14 +918,15 @@ impl MessageProcessingDelegate {
     /// Hook timeouts, policy rejections or other execution errors still surface normally.
     #[allow(non_snake_case)]
     pub(crate) fn isNonFatalToolPkgErrorMessage(message: &str) -> bool {
-        message.contains("ToolPkg main script is unavailable:")
-            || message.contains("ToolPkg container not found:")
-            || message.contains("Enabled ToolPkg container not found:")
+        // Exact anchored prefixes only (optionally after the AIService "request failed: " wrapper).
+        // Substring matching would swallow unrelated provider/gateway errors that merely echo these phrases.
+        let stripped = message.strip_prefix("request failed: ").unwrap_or(message);
+        stripped.starts_with("ToolPkg main script is unavailable:")
+            || stripped.starts_with("ToolPkg container not found:")
     }
 
-    /// Emits a non-fatal error event and stores it in the local event list.
-    #[allow(non_snake_case)]
     /// Publishes a non-fatal ToolPkg notice on the generic broadcast bus for plugin subscribers.
+    #[allow(non_snake_case)]
     fn publishToolPkgNonFatalNotice(&self, message: &str) {
         if let Some(handler) = &self.toolPkgHandler {
             let host_manager = handler.getContext();
@@ -944,6 +945,7 @@ impl MessageProcessingDelegate {
         }
     }
 
+    /// Emits a non-fatal error event and stores it in the local event list.
     pub fn emitNonFatalError(&mut self, message: String) {
         self.nonFatalErrorEvent.push(message.clone());
         self.nonFatalErrorEventFlow.set_value(Some(message));
@@ -3994,26 +3996,79 @@ impl Default for MessageProcessingDelegate {
 
 #[cfg(test)]
 mod nonfatal_toast_tests {
+    use crate::core::application::OperitApplication::OperitApplication;
+    use crate::plugins::toolpkg::ToolPkgHostEventHookBridge::NONFATAL_TEST_NOTICES;
+    use crate::services::core::MessageProcessingDelegate::MessageProcessingDelegate;
+    use operit_host_api::HostManager::HostManager;
+    use operit_model::InputProcessingState::InputProcessingState;
+    use std::sync::Arc;
+
+    fn make_fixture(tag: &str) -> (OperitApplication, MessageProcessingDelegate) {
+        let root = std::env::temp_dir().join(format!("operit-nonfatal-{tag}-{}", uuid::Uuid::new_v4()));
+        let storage = Arc::new(operit_host_native_storage::NativeRuntimeStorageHost::new(
+            root.join("runtime"), root.join("workspaces"),
+        ));
+        let mut host = HostManager::withFileSystemHost(Arc::new(
+            operit_host_native_filesystem::PosixFileSystemHost::new(),
+        ))
+        .withRuntimeStorageHost(storage.clone());
+        host.runtimeSqliteHost = Some(storage);
+        host.hostJavaScriptRuntimeHost = Some(Arc::new(
+            operit_host_native_scheduler::NativeHostJavaScriptRuntimeHost::new(),
+        ));
+        host.hostRuntimeTaskSchedulerHost = Some(Arc::new(
+            operit_host_native_scheduler::NativeHostRuntimeTaskSchedulerHost::new(),
+        ));
+        let app = OperitApplication::newWithContext(host);
+        let mut delegate = MessageProcessingDelegate::default();
+        delegate.toolPkgHandler = Some(app.toolHandler.clone());
+        (app, delegate)
+    }
+
+    fn drain_notices() -> Vec<(String, String)> {
+        NONFATAL_TEST_NOTICES.with(|n| std::mem::take(&mut *n.borrow_mut()))
+    }
+
     #[test]
-    fn nonfatal_toolpkg_errors_do_not_trigger_banner() {
-        assert!(super::MessageProcessingDelegate::isNonFatalToolPkgErrorMessage(
-            "request failed: ToolPkg main script is unavailable: io.github.avaethan.ctx_ledger"
-        ));
-        assert!(super::MessageProcessingDelegate::isNonFatalToolPkgErrorMessage(
-            "ToolPkg container not found: com.example.foo"
-        ));
-        // Real model/provider/network errors must still surface to the user.
-        assert!(!super::MessageProcessingDelegate::isNonFatalToolPkgErrorMessage(
-            "request failed: HTTP 401 invalid api key"
-        ));
-        assert!(!super::MessageProcessingDelegate::isNonFatalToolPkgErrorMessage(
-            "chat.context.limit:131072"
-        ));
-        assert!(!super::MessageProcessingDelegate::isNonFatalToolPkgErrorMessage(
-            "request failed: ToolPkg hook timed out after 10s"
-        ));
-        assert!(!super::MessageProcessingDelegate::isNonFatalToolPkgErrorMessage(
-            "ToolPkg policy rejected tool call"
-        ));
+    fn finish_chat_execution_suppresses_only_script_unavailable_banner() {
+        let (_app, mut delegate) = make_fixture("finish-suppress");
+        delegate.finishChatExecution(
+            "chat-nonfatal".to_string(),
+            InputProcessingState::Error {
+                message: "request failed: ToolPkg main script is unavailable: io.github.avaethan.ctx_ledger".to_string(),
+            },
+        );
+        assert_eq!(
+            delegate.toastEventFlow().value(),
+            None,
+            "script/container unavailable errors must NOT trigger toast banner"
+        );
+        let notices = drain_notices();
+        assert_eq!(notices.len(), 1, "suppressed banner must be broadcast to plugin bus");
+        assert_eq!(notices[0].0, "nonfatal_terminal_state");
+        assert!(notices[0].1.contains("io.github.avaethan.ctx_ledger"));
+    }
+
+    #[test]
+    fn finish_chat_execution_still_shows_toast_for_real_or_timeout_or_embedded_errors() {
+        for bad in [
+            "request failed: HTTP 401 invalid api key",
+            "request failed: ToolPkg hook timed out after 10s",
+            "ToolPkg policy rejected tool call",
+            "upstream gateway echoed error: ToolPkg container not found: embedded-in-middle",
+            "some wrapper failed: ToolPkg main script is unavailable: embedded-not-prefix",
+        ] {
+            let (_app, mut delegate) = make_fixture("finish-show");
+            delegate.finishChatExecution(
+                "chat-real".to_string(),
+                InputProcessingState::Error { message: bad.to_string() },
+            );
+            assert_eq!(
+                delegate.toastEventFlow().value(),
+                Some(bad.to_string()),
+                "error must still show toast banner: {bad}"
+            );
+            assert!(drain_notices().is_empty(), "non-suppressed error must not emit suppression notice");
+        }
     }
 }

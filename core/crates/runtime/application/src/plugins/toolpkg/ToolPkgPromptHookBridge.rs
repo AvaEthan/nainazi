@@ -919,3 +919,58 @@ mod tool_policy_result_tests {
         assert_eq!(mutation.available_tools, Some(Vec::new()));
     }
 }
+
+
+#[cfg(test)]
+mod nonfatal_prompt_isolation_tests {
+    use super::*;
+    use crate::plugins::toolpkg::ToolPkgHostEventHookBridge::NONFATAL_TEST_NOTICES;
+    use operit_plugin_sdk::toolpkg::ToolPkgCommonPluginConstants::TOOLPKG_EVENT_PROMPT_INPUT;
+
+    #[test]
+    fn unavailable_prompt_hooks_are_isolated_and_later_hooks_still_run() {
+        NONFATAL_TEST_NOTICES.with(|n| n.borrow_mut().clear());
+        let root = std::env::temp_dir().join(format!("operit-nonfatal-prompt-{}", uuid::Uuid::new_v4()));
+        let storage = std::sync::Arc::new(operit_host_native_storage::NativeRuntimeStorageHost::new(
+            root.join("runtime"), root.join("workspaces"),
+        ));
+        let mut host = operit_host_api::HostManager::HostManager::withFileSystemHost(
+            std::sync::Arc::new(operit_host_native_filesystem::PosixFileSystemHost::new()),
+        ).withRuntimeStorageHost(storage.clone());
+        host.runtimeSqliteHost = Some(storage);
+        host.hostJavaScriptRuntimeHost = Some(std::sync::Arc::new(
+            operit_host_native_scheduler::NativeHostJavaScriptRuntimeHost::new(),
+        ));
+        host.hostRuntimeTaskSchedulerHost = Some(std::sync::Arc::new(
+            operit_host_native_scheduler::NativeHostRuntimeTaskSchedulerHost::new(),
+        ));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let app = crate::core::application::OperitApplication::OperitApplication::newWithContext(host);
+            let runtime = ToolPkgBridgeRuntime::new(app.toolHandler.clone(), app.toolHandler.getContext());
+            // Neither container is installed, so real runHook returns Err for both.
+            // Under old behavior the first Err aborted the loop and the second was never reached.
+            let hooks = std::sync::Mutex::new(vec![
+                ToolPkgPromptHookRegistration {
+                    containerPackageName: "missing.first".into(),
+                    hookId: "hook-a".into(), functionName: "onPrompt".into(), functionSource: None,
+                },
+                ToolPkgPromptHookRegistration {
+                    containerPackageName: "missing.second".into(),
+                    hookId: "hook-b".into(), functionName: "onPrompt".into(), functionSource: None,
+                },
+            ]);
+            let context = PromptHookContext {
+                stage: "prompt_input_no_deadline".into(),
+                chat_id: Some("chat-iso".into()),
+                ..PromptHookContext::default()
+            };
+            let outcome = dispatch_prompt_hooks(&runtime, &hooks, TOOLPKG_EVENT_PROMPT_INPUT, &context).await;
+            assert!(outcome.is_ok(), "prompt hook errors must not abort the chat turn: {outcome:?}");
+            let seen = NONFATAL_TEST_NOTICES.with(|n| n.borrow().clone());
+            assert_eq!(seen.len(), 2, "both hook A and hook B must execute and report nonfatal notices");
+            assert_eq!(seen[0].0, "toolpkg_prompt_hook");
+            assert_eq!(seen[1].0, "toolpkg_prompt_hook");
+        });
+    }
+}
