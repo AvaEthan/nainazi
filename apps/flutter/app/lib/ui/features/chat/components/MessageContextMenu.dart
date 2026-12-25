@@ -559,19 +559,56 @@ class _MessageContextMenuState extends State<MessageContextMenu> {
         'ToolPkg container not found: ${item.containerPackageName}',
       );
     }
+    final fullscreenDialog = dialogResult['fullscreen'] == true;
+    var dialogClosed = false;
     await showDialog<void>(
       context: context,
-      barrierDismissible: false,
-      builder: (context) => ToolPkgUiLauncherScreen(
-        clients: widget.clients,
-        plugin: plugin,
-        initialRouteId: dialog.screen,
-        embeddedScreenPath: dialog.screen,
-        showLauncherChrome: false,
-        dialogTitle: dialogTitle,
-        initialState: state,
-        initialModuleSpec: moduleSpec,
-      ),
+      barrierDismissible: fullscreenDialog,
+      builder: (dialogContext) {
+        final screen = ToolPkgUiLauncherScreen(
+          clients: widget.clients,
+          plugin: plugin,
+          initialRouteId: dialog.screen,
+          embeddedScreenPath: dialog.screen,
+          showLauncherChrome: false,
+          dialogTitle: fullscreenDialog ? null : dialogTitle,
+          initialState: state,
+          initialModuleSpec: moduleSpec,
+          onActionResult: fullscreenDialog
+              ? (raw) {
+                  if (dialogClosed || !dialogContext.mounted || raw is! Map) return;
+                  final type = raw['type'];
+                  Object? payload = raw;
+                  if (type == 'toolpkg.presentation.complete' && raw['value'] is Map) {
+                    payload = raw['value'] as Map;
+                  }
+                  final isActivate = payload is Map &&
+                      payload['type'] == 'toolpkg.chat.activate' &&
+                      payload['chatId'] is String &&
+                      (payload['chatId'] as String).trim().isNotEmpty;
+                  final shouldClose = type == 'toolpkg.presentation.cancel' ||
+                      type == 'toolpkg.chat.activate' ||
+                      type == 'toolpkg.ui.close' ||
+                      isActivate ||
+                      (type == 'toolpkg.presentation.complete' && payload is Map);
+                  if (!shouldClose) return;
+                  dialogClosed = true;
+                  final targetChatId = isActivate ? payload['chatId'] as String : null;
+                  Navigator.of(dialogContext).pop();
+                  if (targetChatId != null && targetChatId != widget.chatId) {
+                    unawaited(widget.clients.chatRuntimeHolderMain
+                        .switchChat(chatId: targetChatId)
+                        .catchError((Object _) {}));
+                  }
+                }
+              : null,
+        );
+        if (!fullscreenDialog) return screen;
+        return Dialog(
+          insetPadding: EdgeInsets.zero,
+          child: SizedBox.expand(child: screen),
+        );
+      },
     );
   }
 

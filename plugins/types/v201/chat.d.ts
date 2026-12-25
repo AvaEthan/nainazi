@@ -1,7 +1,7 @@
 // Generated from operit-plugin-sdk Rust declarations.
 
 import type { JsonObject } from "./core";
-import type { AgentStatusResultData, ChatCallResultData, ChatCancelResultData, ChatCancelScheduledMessageResultData, ChatCommittedMessage, ChatCreationResultData, ChatDeleteExtensionResultData, ChatDeleteResultData, ChatFindResultData, ChatListResultData, ChatMessagesResultData, ChatPreparedDeliveryResultData, ChatReadExtensionResultData, ChatScheduleMessageResultData, ChatScheduledMessagesResultData, ChatSendMessageResultData, ChatServiceStartResultData, ChatSwitchResultData, ChatTitleUpdateResultData, ChatWriteExtensionResultData, MessageSendResultData } from "./results";
+import type { AgentStatusResultData, ChatCallResultData, ChatCancelResultData, ChatCancelScheduledMessageResultData, ChatCommittedMessage, ChatCreationResultData, ChatDeleteExtensionResultData, ChatDeleteResultData, ChatFindResultData, ChatListResultData, ChatMessagesResultData, ChatPreparedDeliveryResultData, ChatReadExtensionResultData, ChatScheduleMessageResultData, ChatScheduledMessagesResultData, ChatSendMessageResultData, ChatServiceStartResultData, ChatSwitchResultData, ChatTitleUpdateResultData, ChatWriteExtensionResultData, JsonResultData, MessageSendResultData } from "./results";
 
 /**
  * Starts the chat service and manages generic conversations and execution participants.
@@ -332,6 +332,10 @@ export namespace Chat {
    * Cancels this plugin's scheduled message and any associated system notification.
    */
   function cancelScheduledMessage(id: string): Promise<ChatCancelScheduledMessageResultData>;
+  /**
+   * Runs the native manual compaction pipeline for the target chat (or current chat when empty string).
+   */
+  function compact(chatId: string): Promise<JsonResultData>;
   /**
    * Creates a workspace conversation through the registered creation hooks.
    * @param options - Current-chat control, an explicit source chat, and opaque plugin input.

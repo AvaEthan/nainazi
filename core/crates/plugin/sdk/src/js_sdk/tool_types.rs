@@ -210,6 +210,7 @@ pub struct ToolResultMap {
     pub chat_schedule_message: ChatScheduleMessageResultData,
     pub chat_cancel_scheduled_message: ChatCancelScheduledMessageResultData,
     pub chat_cancel: ChatCancelResultData,
+    pub chat_compact: JsonResultData,
     pub chat_read_extension: ChatReadExtensionResultData,
     pub chat_write_extension: ChatWriteExtensionResultData,
     pub chat_delete_extension: ChatDeleteExtensionResultData,

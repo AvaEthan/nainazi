@@ -17,6 +17,7 @@ use crate::tools::ToolResultDataClasses::{
     MessageSendResultData, ToolResultData,
 };
 use crate::ConversationMarkupManager::ToolResult;
+use operit_plugin_sdk::js_sdk::results::JsonResultData;
 use crate::ToolExecutionManager::{
     AITool, AsyncToolExecutor, PreparedToolInvocation, SharedToolExecutor, ToolAccessSpec,
     ToolBoundary, ToolCall, ToolEffect, ToolExecutionManager, ToolInvocationContext,
@@ -1523,6 +1524,23 @@ struct ChatIdArguments {
     chat_id: String,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatCompactToolArguments {
+    #[serde(default, rename = "chatId")]
+    chat_id: String,
+}
+
+/// Resolves the target chat for manual compaction: empty means the current chat, whitespace is rejected.
+fn compactTargetChatId(raw: String) -> Result<Option<String>, String> {
+    if raw.trim().is_empty() {
+        if raw.is_empty() { return Ok(None); }
+        return Err("chatId must not be whitespace".into());
+    }
+    requireExactIdentifier(&raw)?;
+    Ok(Some(raw))
+}
+
 /// Carries the typed chat extension target without any caller identity parameter.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1562,6 +1580,7 @@ pub(crate) enum PluginChatToolOperation {
     SendMessage,
     Observe,
     Cancel,
+    Compact,
     ReadExtension,
     WriteExtension,
     DeleteExtension,
@@ -1671,6 +1690,14 @@ impl SharedToolExecutor for PluginChatToolExecutor {
                         }))
                     },
                 ))
+            }
+            PluginChatToolOperation::Compact => {
+                let args: ChatCompactToolArguments = decodeArguments(request)?;
+                let target_chat_id = compactTargetChatId(args.chat_id)?;
+                Ok(prepareInvocation(request, checkAccess, ToolEffect::WRITE, async move {
+                    let value = context.host().runtimeSupport().compactChat(target_chat_id).await?;
+                    Ok(ToolResultData::JsonResultData(JsonResultData { value }))
+                }))
             }
             PluginChatToolOperation::ReadExtension => {
                 let args: ExtensionArguments = decodeArguments(request)?;
@@ -2114,6 +2141,14 @@ mod sidebar_chat_tool_contract_tests {
         assert!(selectChatListRecords(&request(&[("limit", "invalid")]), vec![1]).is_err());
     }
 
+
+    #[test]
+    fn chat_compact_target_chat_id_rules() {
+        assert_eq!(compactTargetChatId(String::new()).unwrap(), None);
+        assert_eq!(compactTargetChatId("chat-123".into()).unwrap(), Some("chat-123".into()));
+        assert!(compactTargetChatId("   ".into()).is_err());
+        assert!(compactTargetChatId(" chat-123 ".into()).is_err());
+    }
     #[test]
     fn generic_metadata_tools_require_an_existing_chat_identity() {
         for operation in [ChatManagerToolOperation::UpdateChatPinned, ChatManagerToolOperation::UpdateChatLocked] {

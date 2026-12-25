@@ -298,6 +298,27 @@ impl ToolRuntimeSupport for RuntimeToolSupport {
     }
 
     /// Executes one Compose DSL WebView controller command through the attached UI owner.
+    fn compactChat(&self, chatId: Option<String>) -> futures_util::future::BoxFuture<'_, Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            let (future, resolved_chat_id) = {
+                let mut guard = self.chatRuntimeHolder.lock().await;
+                let core = guard.getCore(ChatRuntimeSlot::MAIN);
+                let resolved = match chatId.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+                    Some(id) => id.to_string(),
+                    None => core.chatHistoryDelegate.currentChatIdFlow.value()
+                        .ok_or_else(|| "No chat is active".to_string())?,
+                };
+                (core.__operit_core_local_compactChat(Some(resolved.clone())), resolved)
+            };
+            let compacted = future.await?;
+            Ok(serde_json::json!({
+                "ok": compacted,
+                "compacted": compacted,
+                "chatId": resolved_chat_id,
+            }))
+        })
+    }
+
     fn composeWebViewControllerCommand(&self, payload: serde_json::Value) -> operit_tools::runtime_support::ToolRuntimeSupportFuture<'_, Result<serde_json::Value, String>> {
         Box::pin(async move {
             use crate::services::RuntimeHostInteractionService::{
