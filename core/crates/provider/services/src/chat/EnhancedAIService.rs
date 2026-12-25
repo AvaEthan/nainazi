@@ -2408,6 +2408,10 @@ impl EnhancedAIService {
             )
             .await?;
 
+        self.applyToolRoundPromptHooks(context, options, runtime, &availableTools).await?;
+        if !self.isExecutionContextActive(context) {
+            return Ok(false);
+        }
         let currentChatHistory = &context.conversationHistory;
         let currentTokens = runtime
             .aiService
@@ -2602,6 +2606,74 @@ impl EnhancedAIService {
         );
 
         Ok(true)
+    }
+
+    /// Runs `before_send_to_model` finalize hooks between tool execution and the next provider request.
+    ///
+    /// Without this dispatch, only the first user turn's request passes through prompt hooks; every
+    /// subsequent tool round bypasses context-shaping plugins while still seeing prior slimmed turns.
+    /// When a hook rewrites `prepared_history`, the execution's canonical `conversationHistory` is
+    /// replaced and the incremental request-window counter is reset so estimates and accounting match
+    /// the bytes actually sent to the provider.
+    async fn applyToolRoundPromptHooks(
+        &mut self,
+        context: &mut MessageExecutionContext,
+        options: &SendMessageOptions,
+        runtime: &mut SendMessageRuntime,
+        availableTools: &[ToolPrompt],
+    ) -> Result<(), AiServiceError> {
+        let mut metadata = btree_to_value_map(&runtime.promptMetadata);
+        metadata.extend(self.buildPromptFinalizeMetadata(
+            options.chatId.clone(),
+            Some(runtime.chatConfiguration.profile.id.clone()),
+            context.workspacePath.clone(),
+            &runtime.permissionMode,
+            options.enableThinking,
+            options.stream,
+            options.isSubTask,
+        )?);
+        metadata.insert("toolRound".to_string(), json!(true));
+        metadata.insert("toolRoundIndex".to_string(), json!(context.roundManager.roundIndex));
+        let prompt = PromptHookContext {
+            stage: "before_send_to_model".into(),
+            chat_id: options.chatId.clone(),
+            function_type: Some(function_type_name(&options.functionType).into()),
+            prompt_function_type: Some(prompt_function_type_name(&options.promptFunctionType).into()),
+            raw_input: Some(options.message.clone()),
+            processed_input: None,
+            prepared_history: context.conversationHistory.clone(),
+            model_parameters: serialize_model_parameters(&runtime.modelParameters),
+            available_tools: serialize_tools(availableTools),
+            metadata,
+            ..PromptHookContext::default()
+        };
+        let hooks = self.provider_runtime_context.prompt_hooks();
+        let updated = hooks.dispatchPromptFinalizeHooks(prompt).await.map_err(AiServiceError::RequestFailed)?;
+        Self::applyToolRoundFinalizeResult(context, runtime, updated)
+    }
+
+    fn applyToolRoundFinalizeResult(
+        context: &mut MessageExecutionContext,
+        runtime: &mut SendMessageRuntime,
+        updated: PromptHookContext,
+    ) -> Result<(), AiServiceError> {
+        let historyChanged = updated.prepared_history != context.conversationHistory;
+        if historyChanged {
+            let prefixLen = context.conversationHistory.len().min(updated.prepared_history.len());
+            let prefixUnchanged = context.conversationHistory[..prefixLen] == updated.prepared_history[..prefixLen]
+                && updated.prepared_history.len() >= context.conversationHistory.len();
+            context.conversationHistory = updated.prepared_history;
+            if let Some(window) = context.preparedRequest.as_mut() {
+                // Only reset the incremental counter when an earlier turn was rewritten; pure appends
+                // keep counting only the appended suffix.
+                if !prefixUnchanged {
+                    window.resetHistory();
+                }
+            }
+        }
+        runtime.modelParameters =
+            deserialize_model_parameters(&updated.model_parameters).map_err(AiServiceError::RequestFailed)?;
+        Ok(())
     }
 
     /// Drives model and tool rounds iteratively so completed rounds release their futures.
@@ -4047,5 +4119,104 @@ mod package_proxy_json_tests {
         assert_eq!(parameter.r#type, "object");
         assert!(parameter.description.contains("JSON"));
         assert!(!parameter.description.contains("YAML"));
+    }
+}
+
+#[cfg(test)]
+mod tool_round_prompt_hook_tests {
+    use super::*;
+    use crate::chat::hooks::PromptHookRegistry::PromptHookRegistry;
+
+    struct RewriteHook;
+
+    impl crate::chat::hooks::PromptHookRegistry::PromptFinalizeHook for RewriteHook {
+        fn id(&self) -> &str { "test-tool-round-rewrite" }
+        fn on_event_async<'a>(&'a self, context: &'a PromptHookContext) -> crate::chat::hooks::PromptHookRegistry::PromptHookFuture<'a> {
+            Box::pin(async move {
+                assert_eq!(context.stage, "before_send_to_model");
+                assert_eq!(context.metadata.get("toolRound").and_then(|v| v.as_bool()), Some(true));
+                let mut history = context.prepared_history.clone();
+                for turn in &mut history {
+                    if turn.kind == PromptTurnKind::TOOL_RESULT || !turn.parts.is_empty() {
+                        for part in &mut turn.parts {
+                            if part.kind == operit_model::MessagePart::MessagePartKind::ToolResult {
+                                part.content = "[slimmed]".to_string();
+                                part.attributes.remove("model_content");
+                            }
+                        }
+                    }
+                }
+                Ok(Some(crate::chat::hooks::PromptHookRegistry::PromptHookMutation {
+                    prepared_history: Some(history),
+                    ..Default::default()
+                }))
+            })
+        }
+    }
+
+    fn big_history() -> Vec<PromptTurn> {
+        let mut part = operit_model::MessagePart::MessagePart::toolResult(
+            "p1".into(), 0, Some("call-1".into()), "terminal".into(), "success".into(), "x".repeat(50_000),
+        );
+        part.attributes.insert("model_content".into(), "y".repeat(50_000));
+        vec![
+            PromptTurn::new(PromptTurnKind::SYSTEM, "sys"),
+            PromptTurn::from_parts(PromptTurnKind::TOOL_RESULT, vec![part]),
+        ]
+    }
+
+    #[tokio::test]
+    async fn tool_round_dispatch_mutates_parts_and_resets_incremental_window() {
+        let hooks = PromptHookRegistry::new();
+        hooks.registerPromptFinalizeHook(std::sync::Arc::new(RewriteHook));
+        let mut context = PromptHookContext {
+            stage: "before_send_to_model".into(),
+            prepared_history: big_history(),
+            metadata: HashMap::from([("toolRound".to_string(), json!(true))]),
+            ..Default::default()
+        };
+        context = hooks.dispatchPromptFinalizeHooks(context).await.unwrap();
+        let part = &context.prepared_history[1].parts[0];
+        assert_eq!(part.content, "[slimmed]");
+        assert!(part.attributes.get("model_content").is_none());
+        let projected = crate::chat::llmprovider::StructuredToolCallBridge::StructuredToolCallBridge::compileHistoryForProvider(&context.prepared_history, true);
+        assert_eq!(projected[1].parts[0].content, "[slimmed]");
+
+        let mut window = PreparedRequestWindow::default();
+        let original = big_history();
+        window.advance(&original, Vec::new());
+        let before = window.countedToolResultTokens();
+        window.resetHistory();
+        window.advance(&context.prepared_history, Vec::new());
+        assert!(window.countedToolResultTokens() < before);
+    }
+
+    #[test]
+    fn incremental_window_reset_recounts_rewritten_history() {
+        let original = big_history();
+        let mut rewritten = original.clone();
+        rewritten[1].parts[0].content = "short".into();
+        rewritten[1].parts[0].attributes.remove("model_content");
+
+        let mut window = PreparedRequestWindow::default();
+        let tools = Vec::new();
+        window.advance(&original, tools.clone());
+        // Without reset, appendHistory skips rewritten prefix because historyLength == history.len().
+        let mut stale = window.clone();
+        stale.appendHistory(&rewritten);
+        assert_eq!(stale.countedToolResultTokens(), 12500); // stale cache still counts full payload
+        window.resetHistory();
+        window.advance(&rewritten, tools);
+        assert!(window.countedToolResultTokens() < stale.countedToolResultTokens());
+        assert_eq!(window.countedHistoryLength(), rewritten.len());
+
+        // Pure append (slimmed prefix unchanged) must NOT need reset; incremental count matches reset count.
+        let mut appended = rewritten.clone();
+        appended.push(PromptTurn::new(PromptTurnKind::ASSISTANT, "next assistant round"));
+        let mut incr = window.clone();
+        incr.appendHistory(&appended);
+        let mut full = PreparedRequestWindow::default();
+        full.advance(&appended, Vec::new());
+        assert_eq!(incr.countedToolResultTokens(), full.countedToolResultTokens());
     }
 }
