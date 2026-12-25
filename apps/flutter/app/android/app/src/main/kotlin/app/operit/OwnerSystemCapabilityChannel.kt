@@ -2619,7 +2619,7 @@ class OwnerSystemCapabilityChannel(
     init {
         selfUpdateVerificationReport?.let { report ->
             if (report.startsWith("静默安装未生效")) app.operit.util.AppLogger.e("SelfUpdate", report)
-            else app.operit.util.AppLogger.i("SelfUpdate", report)
+            else app.operit.util.AppLogger.d("SelfUpdate", report)
         }
     }
 }
