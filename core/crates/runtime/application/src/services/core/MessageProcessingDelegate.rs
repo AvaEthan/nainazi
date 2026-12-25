@@ -913,8 +913,47 @@ impl MessageProcessingDelegate {
         self.toastEventFlow.set_value(Some(message));
     }
 
-    /// Emits a non-fatal error event and stores it in the local event list.
+    /// Classifies transient/non-fatal ToolPkg failures that must not raise a chat banner.
+    /// Deliberately narrow: only script/container temporarily unavailable states.
+    /// Hook timeouts, policy rejections or other execution errors still surface normally.
     #[allow(non_snake_case)]
+    pub(crate) fn isNonFatalToolPkgErrorMessage(message: &str) -> bool {
+        // Exact anchored prefixes only (optionally after the AIService "request failed: " wrapper).
+        // Substring matching would swallow unrelated provider/gateway errors that merely echo these phrases.
+        let stripped = message.strip_prefix("request failed: ").unwrap_or(message);
+        stripped.starts_with("ToolPkg main script is unavailable:")
+            || stripped.starts_with("ToolPkg container not found:")
+    }
+
+    /// Publishes a non-fatal ToolPkg notice on the generic broadcast bus for plugin subscribers.
+    /// Returns true only when a bridge runtime (toolPkgHandler) exists to dispatch the notice.
+    #[allow(non_snake_case)]
+    fn publishToolPkgNonFatalNotice(&self, message: &str) -> bool {
+        let Some(handler) = &self.toolPkgHandler else {
+            return false;
+        };
+        let host_manager = handler.getContext();
+        let bridge_runtime = crate::plugins::toolpkg::ToolPkgHookBridgeSupport::ToolPkgBridgeRuntime::new(
+            handler.clone(),
+            host_manager,
+        );
+        let pkg = message
+            .rsplit_once(": ")
+            .map(|(_, tail)| tail.trim())
+            .filter(|tail| !tail.is_empty() && tail.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'))
+            .map(str::to_string);
+        crate::plugins::toolpkg::ToolPkgHostEventHookBridge::ToolPkgHostEventHookBridge::publishNonFatalNotice(
+            &bridge_runtime,
+            "nonfatal_terminal_state",
+            message,
+            pkg.as_deref(),
+            None,
+            None,
+        );
+        true
+    }
+
+    /// Emits a non-fatal error event and stores it in the local event list.
     pub fn emitNonFatalError(&mut self, message: String) {
         self.nonFatalErrorEvent.push(message.clone());
         self.nonFatalErrorEventFlow.set_value(Some(message));
@@ -1518,7 +1557,12 @@ impl MessageProcessingDelegate {
     pub fn finishChatExecution(&mut self, chatId: String, terminalState: InputProcessingState) {
         if let InputProcessingState::Error { message } = &terminalState {
             self.failTurnReceipt(&chatId, message.clone());
-            self.showToast(message.clone());
+            if Self::isNonFatalToolPkgErrorMessage(message) && self.publishToolPkgNonFatalNotice(message) {
+                // Only suppress the banner when the notice was actually dispatched to the bus.
+                AppLogger::e("ToolPkgNonFatal", &format!("non-fatal toolpkg error (no banner, broadcasting): {message}"));
+            } else {
+                self.showToast(message.clone());
+            }
         }
         debug_assert!(matches!(
             &terminalState,
@@ -3953,5 +3997,173 @@ impl Default for MessageProcessingDelegate {
             FunctionalConfigManager::withStorage(operit_store::RuntimeStorageHost::defaultRuntimeStorageHost()),
             ModelConfigManager::withStorage(operit_store::RuntimeStorageHost::defaultRuntimeStorageHost()),
         )
+    }
+}
+
+#[cfg(test)]
+mod nonfatal_toast_tests {
+    use crate::core::application::OperitApplication::OperitApplication;
+    use crate::plugins::toolpkg::ToolPkgHostEventHookBridge::NONFATAL_TEST_NOTICES;
+    use crate::services::core::MessageProcessingDelegate::MessageProcessingDelegate;
+    use operit_host_api::HostManager::HostManager;
+    use operit_model::InputProcessingState::InputProcessingState;
+    use std::sync::Arc;
+
+    fn make_fixture(tag: &str) -> (OperitApplication, MessageProcessingDelegate) {
+        let root = std::env::temp_dir().join(format!("operit-nonfatal-{tag}-{}", uuid::Uuid::new_v4()));
+        let storage = Arc::new(operit_host_native_storage::NativeRuntimeStorageHost::new(
+            root.join("runtime"), root.join("workspaces"),
+        ));
+        let mut host = HostManager::withFileSystemHost(Arc::new(
+            operit_host_native_filesystem::PosixFileSystemHost::new(),
+        ))
+        .withRuntimeStorageHost(storage.clone());
+        host.runtimeSqliteHost = Some(storage);
+        host.hostJavaScriptRuntimeHost = Some(Arc::new(
+            operit_host_native_scheduler::NativeHostJavaScriptRuntimeHost::new(),
+        ));
+        host.hostRuntimeTaskSchedulerHost = Some(Arc::new(
+            operit_host_native_scheduler::NativeHostRuntimeTaskSchedulerHost::new(),
+        ));
+        let app = OperitApplication::newWithContext(host);
+        let mut delegate = MessageProcessingDelegate::default();
+        delegate.toolPkgHandler = Some(app.toolHandler.clone());
+        (app, delegate)
+    }
+
+    fn drain_notices() -> Vec<(String, String)> {
+        let mut guard = NONFATAL_TEST_NOTICES.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    }
+
+    fn clear_notices() {
+        NONFATAL_TEST_NOTICES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    #[test]
+    fn finish_chat_execution_suppresses_only_script_unavailable_banner() {
+        let _serial = crate::plugins::toolpkg::ToolPkgHostEventHookBridge::NONFATAL_TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        drain_notices();
+        let (_app, mut delegate) = make_fixture("finish-suppress");
+        delegate.finishChatExecution(
+            "chat-nonfatal".to_string(),
+            InputProcessingState::Error {
+                message: "request failed: ToolPkg main script is unavailable: io.github.avaethan.ctx_ledger".to_string(),
+            },
+        );
+        assert_eq!(
+            delegate.toastEventFlow().value(),
+            None,
+            "script/container unavailable errors must NOT trigger toast banner"
+        );
+        let notices = drain_notices();
+        assert_eq!(notices.len(), 1, "suppressed banner must be broadcast to plugin bus");
+        assert_eq!(notices[0].0, "nonfatal_terminal_state");
+        assert!(notices[0].1.contains("io.github.avaethan.ctx_ledger"));
+    }
+
+    #[test]
+    fn finish_chat_execution_keeps_toast_when_no_bridge_handler_available() {
+        let _serial = crate::plugins::toolpkg::ToolPkgHostEventHookBridge::NONFATAL_TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        drain_notices();
+        let root = std::env::temp_dir().join(format!("operit-nonfatal-nohandler-{}", uuid::Uuid::new_v4()));
+        let storage = Arc::new(operit_host_native_storage::NativeRuntimeStorageHost::new(
+            root.join("runtime"), root.join("workspaces"),
+        ));
+        let mut delegate = super::MessageProcessingDelegate::new(
+            super::FunctionalConfigManager::withStorage(storage.clone()),
+            super::ModelConfigManager::withStorage(storage),
+        );
+        assert!(delegate.toolPkgHandler.is_none());
+        let msg = "request failed: ToolPkg main script is unavailable: com.example.nohandler";
+        drain_notices();
+        delegate.finishChatExecution(
+            "chat-nohandler".to_string(),
+            InputProcessingState::Error { message: msg.to_string() },
+        );
+        assert_eq!(delegate.toastEventFlow().value(), Some(msg.to_string()),
+            "when broadcast cannot be dispatched, toast must NOT be suppressed");
+        assert!(drain_notices().is_empty());
+    }
+
+    #[tokio::test]
+    async fn nonfatal_notice_reaches_registered_broadcast_subscriber_via_dispatch_host_event() {
+        let _serial = crate::plugins::toolpkg::ToolPkgHostEventHookBridge::NONFATAL_TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        drain_notices();
+        use crate::plugins::toolpkg::ToolPkgHookBridgeSupport::ToolPkgBridgeRuntime;
+        use crate::plugins::toolpkg::ToolPkgHostEventHookBridge::{
+            NONFATAL_DELIVERED_HOOKS, ToolPkgHostEventHookBridge,
+        };
+        let root = std::env::temp_dir().join(format!("operit-nonfatal-sub-{}", uuid::Uuid::new_v4()));
+        let storage = Arc::new(operit_host_native_storage::NativeRuntimeStorageHost::new(
+            root.join("runtime"), root.join("workspaces"),
+        ));
+        let mut host = HostManager::withFileSystemHost(Arc::new(
+            operit_host_native_filesystem::PosixFileSystemHost::new(),
+        )).withRuntimeStorageHost(storage.clone());
+        host.runtimeSqliteHost = Some(storage);
+        host.hostJavaScriptRuntimeHost = Some(Arc::new(
+            operit_host_native_scheduler::NativeHostJavaScriptRuntimeHost::new(),
+        ));
+        host.hostRuntimeTaskSchedulerHost = Some(Arc::new(
+            operit_host_native_scheduler::NativeHostRuntimeTaskSchedulerHost::new(),
+        ));
+        let app = OperitApplication::newWithContext(host);
+        let runtime = ToolPkgBridgeRuntime::new(app.toolHandler.clone(), app.toolHandler.getContext());
+        NONFATAL_DELIVERED_HOOKS.lock().unwrap().clear();
+        // Register a real broadcast hook on a container id; even if JS engine is unavailable in this
+        // minimal fixture, dispatchHostEvent's matching loop must select and attempt delivery to it.
+        ToolPkgHostEventHookBridge::insertTestHookForTest(
+            &runtime,
+            operit_plugin_sdk::toolpkg::ToolPkgHooks::ToolPkgHostEventRegistration {
+                containerPackageName: "subscriber.plugin".into(),
+                hookId: "sub-notices".into(),
+                source: "broadcast".into(),
+                trigger: serde_json::json!({"kind":"broadcast","topic":"operit.nonfatal.error"}),
+                functionName: "onNotice".into(),
+                functionSource: Some("exports.onNotice = function() {}".into()),
+                enabled: true,
+            },
+        );
+        ToolPkgHostEventHookBridge::publishNonFatalNotice(
+            &runtime, "nonfatal_terminal_state",
+            "request failed: ToolPkg main script is unavailable: io.example.broken",
+            Some("io.example.broken"), None, None,
+        );
+        // Drain the scheduled notification queue briefly on this tokio runtime.
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let done = !NONFATAL_DELIVERED_HOOKS.lock().unwrap().is_empty();
+            if done { break; }
+        }
+        let delivered = NONFATAL_DELIVERED_HOOKS.lock().unwrap().clone();
+        assert!(delivered.iter().any(|(pkg, hook, topic)| pkg == "subscriber.plugin" && hook == "sub-notices" && topic == "operit.nonfatal.error"),
+            "broadcast notice must match and be dispatched to registered subscriber hook, got {delivered:?}");
+        ToolPkgHostEventHookBridge::clearTestHooksForTest(&runtime);
+    }
+
+    #[test]
+    fn finish_chat_execution_still_shows_toast_for_real_or_timeout_or_embedded_errors() {
+        let _serial = crate::plugins::toolpkg::ToolPkgHostEventHookBridge::NONFATAL_TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        drain_notices();
+        for bad in [
+            "request failed: HTTP 401 invalid api key",
+            "request failed: ToolPkg hook timed out after 10s",
+            "ToolPkg policy rejected tool call",
+            "upstream gateway echoed error: ToolPkg container not found: embedded-in-middle",
+            "some wrapper failed: ToolPkg main script is unavailable: embedded-not-prefix",
+        ] {
+            let (_app, mut delegate) = make_fixture("finish-show");
+            delegate.finishChatExecution(
+                "chat-real".to_string(),
+                InputProcessingState::Error { message: bad.to_string() },
+            );
+            assert_eq!(
+                delegate.toastEventFlow().value(),
+                Some(bad.to_string()),
+                "error must still show toast banner: {bad}"
+            );
+            assert!(drain_notices().is_empty(), "non-suppressed error must not emit suppression notice");
+        }
     }
 }
