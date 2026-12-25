@@ -11,6 +11,8 @@ import android.os.Build
 import android.os.Process
 import android.os.ParcelFileDescriptor
 import android.provider.Settings
+import app.operit.core.tools.system.AndroidPrivilegedCommandExecutor
+import app.operit.core.tools.system.AndroidPrivilegedCommandTarget
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -145,8 +147,8 @@ internal class AndroidPackageOperations(
         val installScript = "echo 'START:$targetVersionCode' > '$statusFile'; " +
             "sleep 3; " +
             "/system/bin/pm install -r -d '$stagedApk' > '$logFile' 2>&1; " +
-            "__rc=$?; echo PM_EXIT:$__rc >> '$logFile'; " +
-            "if [ $__rc -eq 0 ]; then echo 'OK:$targetVersionCode' >> '$statusFile'; else echo 'FAIL:$__rc' >> '$statusFile'; fi; " +
+            "__rc=$?; echo PM_EXIT:\$__rc >> '$logFile'; " +
+            "if [ \$__rc -eq 0 ]; then echo 'OK:$targetVersionCode' >> '$statusFile'; else echo 'FAIL:\$__rc' >> '$statusFile'; fi; " +
             "/system/bin/monkey -p '$pkg' -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; " +
             "rm -f '$stagedApk'"
         val launchCommand = "setsid /system/bin/sh -c ${shellQuote(installScript)} </dev/null >/dev/null 2>&1 &"
