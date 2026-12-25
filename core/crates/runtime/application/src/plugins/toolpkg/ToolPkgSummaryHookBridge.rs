@@ -282,3 +282,60 @@ mod tests {
         }
     }
 }
+
+
+#[cfg(test)]
+mod nonfatal_summary_isolation_tests {
+    use super::*;
+    use crate::plugins::toolpkg::ToolPkgHostEventHookBridge::NONFATAL_TEST_NOTICES;
+
+    #[test]
+    fn unavailable_summary_hooks_are_isolated_and_both_report() {
+        let _serial = crate::plugins::toolpkg::ToolPkgHostEventHookBridge::NONFATAL_TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        NONFATAL_TEST_NOTICES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        NONFATAL_TEST_NOTICES.lock().unwrap().clear();
+        let root = std::env::temp_dir().join(format!("operit-nonfatal-sum-{}", uuid::Uuid::new_v4()));
+        let storage = std::sync::Arc::new(operit_host_native_storage::NativeRuntimeStorageHost::new(
+            root.join("runtime"), root.join("workspaces"),
+        ));
+        let mut host = operit_host_api::HostManager::HostManager::withFileSystemHost(
+            std::sync::Arc::new(operit_host_native_filesystem::PosixFileSystemHost::new()),
+        ).withRuntimeStorageHost(storage.clone());
+        host.runtimeSqliteHost = Some(storage);
+        host.hostJavaScriptRuntimeHost = Some(std::sync::Arc::new(
+            operit_host_native_scheduler::NativeHostJavaScriptRuntimeHost::new(),
+        ));
+        host.hostRuntimeTaskSchedulerHost = Some(std::sync::Arc::new(
+            operit_host_native_scheduler::NativeHostRuntimeTaskSchedulerHost::new(),
+        ));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let app = crate::core::application::OperitApplication::OperitApplication::newWithContext(host);
+            let runtime = ToolPkgBridgeRuntime::new(app.toolHandler.clone(), app.toolHandler.getContext());
+            let hooks: ToolPkgSummaryHookList = Arc::new(Mutex::new(vec![
+                ToolPkgPromptHookRegistration {
+                    containerPackageName: "missing.sum.a".into(),
+                    hookId: "sa".into(), functionName: "onSummary".into(), functionSource: None,
+                },
+                ToolPkgPromptHookRegistration {
+                    containerPackageName: "missing.sum.b".into(),
+                    hookId: "sb".into(), functionName: "onSummary".into(), functionSource: None,
+                },
+            ]));
+            let bridge = SummaryGenerateBridge { runtime, hooks };
+            let context = SummaryHookContext {
+                stage: "summary_no_deadline".into(),
+                chat_id: Some("chat-sum".into()),
+                use_english: None, previous_summary: None,
+                chat_history: Vec::new(), prepared_history: Vec::new(),
+                system_prompt: None, summary_prompt: None, summary_result: None,
+                model_parameters: Vec::new(), metadata: std::collections::HashMap::new(),
+            };
+            let outcome = bridge.on_event_async(&context).await;
+            assert!(outcome.is_ok(), "summary hook errors must not abort summary: {outcome:?}");
+            let seen = NONFATAL_TEST_NOTICES.lock().unwrap().clone();
+            let cats: Vec<_> = seen.iter().filter(|(c, _)| c == "toolpkg_summary_hook").collect();
+            assert_eq!(cats.len(), 2, "both summary hooks A and B must run and report: {seen:?}");
+        });
+    }
+}

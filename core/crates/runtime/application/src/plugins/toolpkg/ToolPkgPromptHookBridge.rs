@@ -929,7 +929,9 @@ mod nonfatal_prompt_isolation_tests {
 
     #[test]
     fn unavailable_prompt_hooks_are_isolated_and_later_hooks_still_run() {
-        NONFATAL_TEST_NOTICES.with(|n| n.borrow_mut().clear());
+        let _serial = crate::plugins::toolpkg::ToolPkgHostEventHookBridge::NONFATAL_TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        NONFATAL_TEST_NOTICES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        NONFATAL_TEST_NOTICES.lock().unwrap().clear();
         let root = std::env::temp_dir().join(format!("operit-nonfatal-prompt-{}", uuid::Uuid::new_v4()));
         let storage = std::sync::Arc::new(operit_host_native_storage::NativeRuntimeStorageHost::new(
             root.join("runtime"), root.join("workspaces"),
@@ -967,10 +969,161 @@ mod nonfatal_prompt_isolation_tests {
             };
             let outcome = dispatch_prompt_hooks(&runtime, &hooks, TOOLPKG_EVENT_PROMPT_INPUT, &context).await;
             assert!(outcome.is_ok(), "prompt hook errors must not abort the chat turn: {outcome:?}");
-            let seen = NONFATAL_TEST_NOTICES.with(|n| n.borrow().clone());
+            let seen = NONFATAL_TEST_NOTICES.lock().unwrap().clone();
             assert_eq!(seen.len(), 2, "both hook A and hook B must execute and report nonfatal notices");
             assert_eq!(seen[0].0, "toolpkg_prompt_hook");
             assert_eq!(seen[1].0, "toolpkg_prompt_hook");
         });
     }
 }
+
+
+#[cfg(test)]
+mod nonfatal_tool_prompt_isolation_tests {
+    use super::*;
+    struct TpLanguageHost;
+    #[operit_host_api::async_trait]
+    impl operit_host_api::SystemOperationHost for TpLanguageHost {
+        fn getSystemLanguageCode(&self) -> operit_host_api::HostResult<String> { Ok("en".into()) }
+        fn sendNotification(&self, _r: operit_host_api::SystemNotificationRequest) -> operit_host_api::SystemNotificationFuture<'_> { panic!("unexpected") }
+        async fn modifySystemSetting(&self, _ns: &str, _s: &str, _v: &str) -> operit_host_api::HostResult<operit_host_api::SystemSettingData> { panic!("unexpected") }
+        async fn getSystemSetting(&self, _ns: &str, _s: &str) -> operit_host_api::HostResult<operit_host_api::SystemSettingData> { panic!("unexpected") }
+        async fn installApp(&self, _s: &dyn operit_host_api::FileSource, _t: operit_host_api::AppInstallTiming) -> operit_host_api::HostResult<operit_host_api::AppOperationData> { panic!("unexpected") }
+        async fn uninstallApp(&self, _p: &str) -> operit_host_api::HostResult<operit_host_api::AppOperationData> { panic!("unexpected") }
+        async fn listInstalledApps(&self, _s: bool) -> operit_host_api::HostResult<operit_host_api::AppListData> { panic!("unexpected") }
+        async fn startApp(&self, _p: &str) -> operit_host_api::HostResult<operit_host_api::AppOperationData> { panic!("unexpected") }
+        async fn stopApp(&self, _p: &str) -> operit_host_api::HostResult<operit_host_api::AppOperationData> { panic!("unexpected") }
+        async fn getNotifications(&self, _l: i32, _i: bool) -> operit_host_api::HostResult<operit_host_api::NotificationData> { panic!("unexpected") }
+        async fn getAppUsageTime(&self, _p: &str, _s: i32, _l: i32, _i: bool) -> operit_host_api::HostResult<operit_host_api::AppUsageTimeResultData> { panic!("unexpected") }
+        async fn getDeviceLocation(&self, _t: i32, _h: bool, _a: bool) -> operit_host_api::HostResult<operit_host_api::LocationData> { panic!("unexpected") }
+        async fn getDeviceInfo(&self) -> operit_host_api::HostResult<operit_host_api::DeviceInfoData> { panic!("unexpected") }
+        async fn captureScreenshot(&self) -> operit_host_api::HostResult<String> { panic!("unexpected") }
+        async fn recognizeText(&self, _i: &dyn operit_host_api::FileSource, _l: operit_host_api::OCRLanguage, _q: operit_host_api::OCRQuality) -> operit_host_api::HostResult<String> { panic!("unexpected") }
+    }
+    use crate::plugins::toolpkg::ToolPkgHostEventHookBridge::NONFATAL_TEST_NOTICES;
+    use std::io::Write;
+
+    #[tokio::test]
+    async fn unavailable_tool_prompt_compose_hooks_are_isolated_and_continue() {
+        let _serial = crate::plugins::toolpkg::ToolPkgHostEventHookBridge::NONFATAL_TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        NONFATAL_TEST_NOTICES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        NONFATAL_TEST_NOTICES.lock().unwrap().clear();
+        let root = std::env::temp_dir().join(format!("operit-nonfatal-tp-{}", uuid::Uuid::new_v4()));
+        let storage = std::sync::Arc::new(operit_host_native_storage::NativeRuntimeStorageHost::new(
+            root.join("runtime"), root.join("workspaces"),
+        ));
+        let mut host = operit_host_api::HostManager::HostManager::withFileSystemHost(
+            std::sync::Arc::new(operit_host_native_filesystem::PosixFileSystemHost::new()),
+        ).withRuntimeStorageHost(storage.clone());
+        host.runtimeSqliteHost = Some(storage.clone());
+        host.hostJavaScriptRuntimeHost = Some(std::sync::Arc::new(
+            operit_host_native_scheduler::NativeHostJavaScriptRuntimeHost::new(),
+        ));
+        host.systemOperationHost = Some(std::sync::Arc::new(TpLanguageHost));
+        host.hostRuntimeTaskSchedulerHost = Some(std::sync::Arc::new(
+            operit_host_native_scheduler::NativeHostRuntimeTaskSchedulerHost::new(),
+        ));
+        let app = crate::core::application::OperitApplication::OperitApplication::newWithContext(host);
+        let handler = app.toolHandler.clone();
+        let pm = handler.getOrCreatePackageManager();
+        let _ = pm.lock().unwrap().claimInitialPackageRegistryLoad();
+        RuntimePackageManager::reloadRegistry(pm.clone()).await.unwrap();
+        let pkg_dir = root.join("pkgs");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        // Build 2 minimal toolpkgs declaring toolPromptCompose hook, with mainEntry=main.js but zip omits main.js,
+        // or main.js that throws? Missing mainEntry file yields script None -> runHook Err("ToolPkg main script is unavailable").
+        for name in ["tp.missing.a", "tp.missing.b"] {
+            let zip_path = pkg_dir.join(format!("{name}.toolpkg"));
+            let manifest = serde_json::json!({
+                "schema_version": 1, "api_version": "2.0.1", "toolpkg_id": name, "version": "0.1.0",
+                "main": "main.js", "display_name": name, "description": name, "author": ["test"],
+                "enabled_by_default": true,
+                "toolPromptComposeHooks": [{"id":"tp1","function":"onCompose"}]
+            });
+            {
+                let f = std::fs::File::create(&zip_path).unwrap();
+                let mut zip = zip::ZipWriter::new(f);
+                let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+                zip.start_file("manifest.json", opts).unwrap();
+                zip.write_all(manifest.to_string().as_bytes()).unwrap();
+                zip.start_file("main.js", opts).unwrap();
+                zip.write_all(b"exports.registerToolPkg = function() { ToolPkg.registerToolPromptComposeHook({ id: 'tp1', function: exports.onCompose }); }; exports.onCompose = function() { return null; };").unwrap();
+                zip.finish().unwrap();
+            }
+            let fut = pm.lock().unwrap().addPackageFileFromExternalStorageResult(&zip_path.to_string_lossy());
+            let imported = fut.await;
+            assert!(imported.is_ok(), "import of {name} failed: {imported:?}");
+            // Now rewrite the archive WITHOUT main.js to simulate script unavailable after registration.
+            {
+                let f = std::fs::File::create(&zip_path).unwrap();
+                let mut zip = zip::ZipWriter::new(f);
+                let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+                zip.start_file("manifest.json", opts).unwrap();
+                zip.write_all(manifest.to_string().as_bytes()).unwrap();
+                zip.finish().unwrap();
+            }
+        }
+        // Enable both packages via real API
+        for id in ["tp.missing.a", "tp.missing.b"] {
+            let fut = pm.lock().unwrap().enableToolPkgContainer(id);
+            fut.await;
+        }
+        RuntimePackageManager::reloadRegistry(pm.clone()).await.unwrap();
+        for id in ["tp.missing.a", "tp.missing.b"] {
+            let fut = pm.lock().unwrap().enableToolPkgContainer(id);
+            fut.await;
+        }
+        let vfs = handler.getContext().vfs().unwrap();
+        for rt in pm.lock().unwrap().getToolPkgContainerRuntimes() {
+            let sp = rt.sourcePath.clone();
+            let main_rel = rt.mainEntry.clone();
+            if sp.to_ascii_lowercase().ends_with(".toolpkg") {
+                let bytes = vfs.readFileBytes(&sp).unwrap();
+                let mut za = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+                let mut items = Vec::new();
+                for i in 0..za.len() {
+                    let mut e = za.by_index(i).unwrap();
+                    if e.name() != main_rel {
+                        let mut b = Vec::new();
+                        std::io::Read::read_to_end(&mut e, &mut b).unwrap();
+                        items.push((e.name().to_string(), b));
+                    }
+                }
+                let mut out = std::io::Cursor::new(Vec::new());
+                {
+                    let mut zw = zip::ZipWriter::new(&mut out);
+                    for (n, b) in items {
+                        zw.start_file(n, zip::write::SimpleFileOptions::default()).unwrap();
+                        std::io::Write::write_all(&mut zw, &b).unwrap();
+                    }
+                    zw.finish().unwrap();
+                }
+                vfs.writeFileBytes(&sp, &out.into_inner()).unwrap();
+            } else {
+                let target = format!("{}/{}", sp.trim_end_matches('/'), main_rel);
+                let _ = vfs.deleteFile(&target, false);
+            }
+        }
+        let enabled_now: Vec<String> = pm.lock().unwrap().getEnabledPackageNames();
+        let runtimes_dbg: Vec<_> = { let mgr = pm.lock().unwrap(); mgr.getEnabledToolPkgContainerRuntimes().iter().map(|c| (c.packageName.clone(), c.toolPromptComposeHooks.len(), ())).collect::<Vec<_>>() };
+        let runtime = ToolPkgBridgeRuntime::new(handler.clone(), handler.getContext());
+        let bridge = BridgeToolCompose(PromptHookBridge {
+            runtime,
+            lists: ToolPkgPromptHookLists::default(),
+        });
+        let context = PromptHookContext {
+            stage: "build_tool_prompt_no_deadline".into(),
+            chat_id: Some("chat-tp".into()),
+            ..PromptHookContext::default()
+        };
+        let outcome = bridge.on_event_async(&context).await;
+        assert!(outcome.is_ok(), "tool-prompt hook failures must not abort compose: {outcome:?}");
+        let seen = NONFATAL_TEST_NOTICES.lock().unwrap().clone();
+        let cats: Vec<_> = seen.iter().filter(|(c, _)| c == "toolpkg_tool_prompt_hook").collect();
+        assert_eq!(cats.len(), 2, "both tool-prompt hooks must be attempted (enabled={enabled_now:?}), got {seen:?}, runtimes={runtimes_dbg:?}");
+        assert!(seen.iter().any(|(c, m)| c == "toolpkg_tool_prompt_hook" && m.contains("main script is unavailable")),
+            "must exercise the real 'main script is unavailable' error: {seen:?}");
+    }
+}
+
+

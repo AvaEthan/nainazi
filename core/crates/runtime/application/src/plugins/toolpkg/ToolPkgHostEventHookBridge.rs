@@ -129,6 +129,14 @@ impl ToolPkgHostEventHookBridge {
                             ],
                             operit_util::AppLogger::VERBOSE_LEVEL_3,
                         );
+                        #[cfg(test)]
+                        if source == "broadcast" {
+                            NONFATAL_DELIVERED_HOOKS.lock().unwrap().push((
+                                    hook.containerPackageName.clone(),
+                                    hook.hookId.clone(),
+                                eventPayload.get("topic").and_then(Value::as_str).unwrap_or("").to_string(),
+                            ));
+                        }
                         let payload = serde_json::json!({
                             "eventSource": source,
                             "hookId": hook.hookId,
@@ -185,6 +193,18 @@ impl ToolPkgHostEventHookBridge {
 pub const TOPIC_NONFATAL_ERROR: &str = "operit.nonfatal.error";
 
 impl ToolPkgHostEventHookBridge {
+    #[cfg(test)]
+    pub fn insertTestHookForTest(runtime: &ToolPkgBridgeRuntime, hook: ToolPkgHostEventRegistration) {
+        let state = stateForHandler(&runtime.tool_handler());
+        state.hooks.lock().expect("hook mutex").push(hook);
+    }
+
+    #[cfg(test)]
+    pub fn clearTestHooksForTest(runtime: &ToolPkgBridgeRuntime) {
+        let state = stateForHandler(&runtime.tool_handler());
+        state.hooks.lock().expect("hook mutex").clear();
+    }
+
     /// Publishes one non-fatal notice on the generic host-event bus.
     /// Core never hardcodes which plugin (or whether any plugin) displays or routes it.
     pub fn publishNonFatalNotice(
@@ -217,14 +237,19 @@ impl ToolPkgHostEventHookBridge {
 }
 
 
+
+
 #[cfg(test)]
-thread_local! {
-    pub static NONFATAL_TEST_NOTICES: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
+#[cfg(test)]
+pub static NONFATAL_TEST_SERIAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
+pub static NONFATAL_TEST_NOTICES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+pub static NONFATAL_DELIVERED_HOOKS: std::sync::Mutex<Vec<(String, String, String)>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 fn recordNonFatalTestNotice(category: &str, message: &str) {
-    NONFATAL_TEST_NOTICES.with(|notices| notices.borrow_mut().push((category.to_string(), message.to_string())));
+    NONFATAL_TEST_NOTICES.lock().unwrap().push((category.to_string(), message.to_string()));
 }
 
 /// Tests whether one hook accepts the supplied target, topic, and platform.
