@@ -873,7 +873,7 @@ impl RuntimePackageManager {
                     .expect("Compose session registry mutex poisoned");
                 require_owner()?;
                 if let Some(session) = sessions.get(&key) {
-                    if !session.isClosed() {
+                    if !session.isClosed() && session.usesEngine(&engine) {
                         return Ok(session.id());
                     }
                 }
@@ -884,8 +884,9 @@ impl RuntimePackageManager {
                 .expect("Compose session registry mutex poisoned");
             // Recheck ownership after I/O while serialized with context release.
             require_owner()?;
-            openComposeDslSessionForContext(&mut sessions, key, || {
-                Ok(ToolPkgComposeDslSession::new(engine, resources))
+            let session_engine = Arc::clone(&engine);
+            openComposeDslSessionForContext(&mut sessions, key, &engine, || {
+                Ok(ToolPkgComposeDslSession::new(session_engine, resources))
             })
         }
     }
@@ -6151,12 +6152,14 @@ fn sameMarketOrigin(old: &ToolPkgMarketOrigin, new: &ToolPkgMarketOrigin, packag
 pub(crate) fn openComposeDslSessionForContext(
     sessions: &mut BTreeMap<(String, String), ToolPkgComposeDslSession>,
     key: (String, String),
+    expected_engine: &std::sync::Arc<dyn operit_plugin_sdk::javascript::JsExecutionEngine>,
     create: impl FnOnce() -> Result<ToolPkgComposeDslSession, String>,
 ) -> Result<String, String> {
     if let Some(session) = sessions.get(&key) {
-        if !session.isClosed() {
+        if !session.isClosed() && session.usesEngine(expected_engine) {
             return Ok(session.id());
         }
+        session.close();
     }
     // Closing the command producer removes the capability registry entry, but
     // the package manager can survive a Dart isolate and still hold this cache.
