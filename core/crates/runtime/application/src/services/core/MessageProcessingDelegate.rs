@@ -914,16 +914,36 @@ impl MessageProcessingDelegate {
     }
 
     /// Classifies transient/non-fatal ToolPkg failures that must not raise a chat banner.
+    /// Deliberately narrow: only script/container temporarily unavailable states.
+    /// Hook timeouts, policy rejections or other execution errors still surface normally.
     #[allow(non_snake_case)]
-    fn isNonFatalToolPkgErrorMessage(message: &str) -> bool {
-        message.contains("ToolPkg main script is unavailable")
-            || message.contains("ToolPkg container not found")
-            || message.contains("Enabled ToolPkg container not found")
-            || message.starts_with("request failed: ToolPkg")
+    pub(crate) fn isNonFatalToolPkgErrorMessage(message: &str) -> bool {
+        message.contains("ToolPkg main script is unavailable:")
+            || message.contains("ToolPkg container not found:")
+            || message.contains("Enabled ToolPkg container not found:")
     }
 
     /// Emits a non-fatal error event and stores it in the local event list.
     #[allow(non_snake_case)]
+    /// Publishes a non-fatal ToolPkg notice on the generic broadcast bus for plugin subscribers.
+    fn publishToolPkgNonFatalNotice(&self, message: &str) {
+        if let Some(handler) = &self.toolPkgHandler {
+            let host_manager = handler.getContext();
+            let bridge_runtime = crate::plugins::toolpkg::ToolPkgHookBridgeSupport::ToolPkgBridgeRuntime::new(
+                handler.clone(),
+                host_manager,
+            );
+            crate::plugins::toolpkg::ToolPkgHostEventHookBridge::ToolPkgHostEventHookBridge::publishNonFatalNotice(
+                &bridge_runtime,
+                "nonfatal_terminal_state",
+                message,
+                None,
+                None,
+                None,
+            );
+        }
+    }
+
     pub fn emitNonFatalError(&mut self, message: String) {
         self.nonFatalErrorEvent.push(message.clone());
         self.nonFatalErrorEventFlow.set_value(Some(message));
@@ -1530,7 +1550,8 @@ impl MessageProcessingDelegate {
             if Self::isNonFatalToolPkgErrorMessage(message) {
                 // Plugin-related transient/non-fatal failures are routed to subscribed plugins via
                 // the generic host-event bus instead of interrupting the chat screen with a banner.
-                AppLogger::e("ToolPkgNonFatal", &format!("non-fatal toolpkg error (no banner): {message}"));
+                AppLogger::e("ToolPkgNonFatal", &format!("non-fatal toolpkg error (no banner, broadcasting): {message}"));
+                self.publishToolPkgNonFatalNotice(message);
             } else {
                 self.showToast(message.clone());
             }
@@ -3987,6 +4008,12 @@ mod nonfatal_toast_tests {
         ));
         assert!(!super::MessageProcessingDelegate::isNonFatalToolPkgErrorMessage(
             "chat.context.limit:131072"
+        ));
+        assert!(!super::MessageProcessingDelegate::isNonFatalToolPkgErrorMessage(
+            "request failed: ToolPkg hook timed out after 10s"
+        ));
+        assert!(!super::MessageProcessingDelegate::isNonFatalToolPkgErrorMessage(
+            "ToolPkg policy rejected tool call"
         ));
     }
 }
