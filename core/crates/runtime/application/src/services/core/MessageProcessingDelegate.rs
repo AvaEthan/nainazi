@@ -913,6 +913,15 @@ impl MessageProcessingDelegate {
         self.toastEventFlow.set_value(Some(message));
     }
 
+    /// Classifies transient/non-fatal ToolPkg failures that must not raise a chat banner.
+    #[allow(non_snake_case)]
+    fn isNonFatalToolPkgErrorMessage(message: &str) -> bool {
+        message.contains("ToolPkg main script is unavailable")
+            || message.contains("ToolPkg container not found")
+            || message.contains("Enabled ToolPkg container not found")
+            || message.starts_with("request failed: ToolPkg")
+    }
+
     /// Emits a non-fatal error event and stores it in the local event list.
     #[allow(non_snake_case)]
     pub fn emitNonFatalError(&mut self, message: String) {
@@ -1518,7 +1527,13 @@ impl MessageProcessingDelegate {
     pub fn finishChatExecution(&mut self, chatId: String, terminalState: InputProcessingState) {
         if let InputProcessingState::Error { message } = &terminalState {
             self.failTurnReceipt(&chatId, message.clone());
-            self.showToast(message.clone());
+            if Self::isNonFatalToolPkgErrorMessage(message) {
+                // Plugin-related transient/non-fatal failures are routed to subscribed plugins via
+                // the generic host-event bus instead of interrupting the chat screen with a banner.
+                AppLogger::e("ToolPkgNonFatal", &format!("non-fatal toolpkg error (no banner): {message}"));
+            } else {
+                self.showToast(message.clone());
+            }
         }
         debug_assert!(matches!(
             &terminalState,
@@ -3953,5 +3968,25 @@ impl Default for MessageProcessingDelegate {
             FunctionalConfigManager::withStorage(operit_store::RuntimeStorageHost::defaultRuntimeStorageHost()),
             ModelConfigManager::withStorage(operit_store::RuntimeStorageHost::defaultRuntimeStorageHost()),
         )
+    }
+}
+
+#[cfg(test)]
+mod nonfatal_toast_tests {
+    #[test]
+    fn nonfatal_toolpkg_errors_do_not_trigger_banner() {
+        assert!(super::MessageProcessingDelegate::isNonFatalToolPkgErrorMessage(
+            "request failed: ToolPkg main script is unavailable: io.github.avaethan.ctx_ledger"
+        ));
+        assert!(super::MessageProcessingDelegate::isNonFatalToolPkgErrorMessage(
+            "ToolPkg container not found: com.example.foo"
+        ));
+        // Real model/provider/network errors must still surface to the user.
+        assert!(!super::MessageProcessingDelegate::isNonFatalToolPkgErrorMessage(
+            "request failed: HTTP 401 invalid api key"
+        ));
+        assert!(!super::MessageProcessingDelegate::isNonFatalToolPkgErrorMessage(
+            "chat.context.limit:131072"
+        ));
     }
 }
