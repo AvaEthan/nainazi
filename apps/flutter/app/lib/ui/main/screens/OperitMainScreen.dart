@@ -131,7 +131,9 @@ class _OperitMainScreenState extends State<OperitMainScreen> {
         .extensionCatalogRevisionFlow()
         .distinct()
         .listen((_) {
-          ToolPkgCatalogChangeBus.notifyCatalogChanged(reloadPluginCode: false);
+          // Core-side package imports/updates replace the live JS runtime too;
+          // reload open ToolPkg UI surfaces so they never keep destroyed runtimes.
+          ToolPkgCatalogChangeBus.notifyCatalogChanged(reloadPluginCode: true);
         });
     unawaited(_loadSidebarDockPreferences());
     unawaited(_initializeDrawerData());
