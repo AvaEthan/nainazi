@@ -98,9 +98,13 @@ internal class AndroidPackageOperations(
         val server = Shizuku.getBinder() ?: throw IllegalStateException("Shizuku 已授权但 binder 不可用，未执行静默安装")
         val pkgManager = context.packageManager
         val currentVersionCode = pkgManager.getPackageInfo(context.packageName, 0).longVersionCode
-        check(targetVersionCode > currentVersionCode) {
-            "拒绝安装非更高版本 APK（目标 versionCode=$targetVersionCode，当前=$currentVersionCode）"
+        // CI passes fixed --build-number 2087 from pubspec.yaml; the incrementing build identity lives
+        // in CORE_VERSION (e.g. .40/.41). Reject only strictly older versionCode, and verify
+        // post-restart identity by installed APK SHA-256 rather than versionCode.
+        check(targetVersionCode >= currentVersionCode) {
+            "拒绝安装更低版本 APK（目标 versionCode=$targetVersionCode，当前=$currentVersionCode）"
         }
+        val targetApkSha256 = sha256Hex(file)
         val token = UUID.randomUUID().toString().replace("-", "").take(12)
         val stagedApk = "/data/local/tmp/.operit-update-$token.apk"
         val logFile = "/data/local/tmp/.operit-update-$token.log"
@@ -168,6 +172,7 @@ internal class AndroidPackageOperations(
         // Persist intent for post-restart verification (best-effort read on next launch).
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putLong(PREF_PENDING_VERSION_CODE, targetVersionCode)
+            .putString(PREF_TARGET_SHA256, targetApkSha256)
             .putString(PREF_STATUS_PATH, statusFile)
             .putLong(PREF_STARTED_AT, System.currentTimeMillis())
             .commit()
@@ -265,20 +270,33 @@ internal class AndroidPackageOperations(
     companion object {
         private const val PREFS_NAME = "operit_self_update_verify"
         private const val PREF_PENDING_VERSION_CODE = "pending_version_code"
+        private const val PREF_TARGET_SHA256 = "target_sha256"
         private const val PREF_STATUS_PATH = "status_path"
         private const val PREF_STARTED_AT = "started_at"
+
+        internal fun sha256Hex(file: File): String {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(256 * 1024)
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n <= 0) break
+                    digest.update(buffer, 0, n)
+                }
+            }
+            return digest.digest().joinToString("") { "%02x".format(it) }
+        }
     }
 
     /**
-     * Post-restart verification: if a silent self-update was launched previously, verify the running
-     * app's versionCode matches the recorded target and the external PM_EXIT log is clean.
-     * Clears the pending record once settled. Returns null when there is nothing to report.
+     * Post-restart verification: compares the installed APK SHA-256 against the target APK SHA-256
+     * (versionCode stays 2087 across builds, so versionCode equality alone cannot prove an update).
      */
     fun consumeSelfUpdateVerification(): String? {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val pending = prefs.getLong(PREF_PENDING_VERSION_CODE, 0L)
         if (pending <= 0L) return null
-        val current = context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode
+        val targetSha = prefs.getString(PREF_TARGET_SHA256, "") ?: ""
         val statusPath = prefs.getString(PREF_STATUS_PATH, "") ?: ""
         val statusFile = java.io.File(statusPath)
         val statusText = when {
@@ -286,18 +304,28 @@ internal class AndroidPackageOperations(
             !statusFile.canRead() -> "STATUS_FILE_UNREADABLE"
             else -> statusFile.readText(Charsets.UTF_8)
         }
-        val settled = current == pending || statusText.contains("FAIL:")
-        if (!settled) {
+        val pmFailed = statusText.contains("FAIL:")
+        val pmOk = statusText.contains("OK:")
+        if (!pmFailed && !pmOk) {
             if (System.currentTimeMillis() - prefs.getLong(PREF_STARTED_AT, 0L) < 10 * 60 * 1000L) {
-                return "上次静默安装仍在后台进行中（目标 versionCode=$pending，当前=$current）"
+                return "上次静默安装仍在后台进行中（目标 versionCode=$pending）"
             }
         }
         prefs.edit().clear().apply()
-        return if (current == pending) {
-            "静默安装已验证成功：当前版本 versionCode=$current 与目标一致"
+        val currentApkSha = runCatching {
+            sha256Hex(File(context.applicationInfo.sourceDir))
+        }.getOrDefault("")
+        val shaMatched = targetSha.isNotEmpty() && currentApkSha.equals(targetSha, ignoreCase = true)
+        val report = if (shaMatched && pmOk) {
+            "静默安装已验证成功：已安装 APK SHA-256 与目标一致"
         } else {
-            val snippet = if (statusText == "STATUS_FILE_UNREADABLE") "无权限读取状态文件 $statusPath" else statusText.ifBlank { "安装状态文件尚未写入（后台脚本可能未完成）" }.trim()
-            "静默安装未生效：目标 versionCode=$pending，重启后仍为 $current。状态日志：$snippet"
+            val snippet = if (statusText == "STATUS_FILE_UNREADABLE") "无权限读取状态文件 $statusPath" else statusText.ifBlank { "安装状态文件尚未写入" }.trim()
+            "静默安装未生效：目标 APK SHA-256=${targetSha.take(12)}…，当前=${currentApkSha.take(12)}…。状态日志：$snippet"
         }
+        runCatching {
+            val logDir = File(context.filesDir, "logs").apply { mkdirs() }
+            File(logDir, "self-update-verify.log").appendText("${System.currentTimeMillis()} $report\n")
+        }
+        return report
     }
 }
