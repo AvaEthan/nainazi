@@ -1424,12 +1424,13 @@ struct AndroidPtyCommand {
     startupInput: Option<String>,
 }
 
-/// Validates the selected rootfs and keeps the host filesystem itself out of the launcher.
+/// Defers chroot filesystem checks to Root because another app may own the rootfs.
 fn androidProfileRootfs(profile: &operit_host_api::TerminalProfile) -> HostResult<std::path::PathBuf> {
     let rootfs = match (profile.terminal.as_str(), profile.options.get("rootfs")) {
-        (PROOT_TERMINAL | CHROOT_TERMINAL, Some(path)) if Path::new(path).is_absolute() => {
-            Path::new(path).canonicalize()?
+        (CHROOT_TERMINAL, Some(path)) if Path::new(path).is_absolute() && Path::new(path).parent().is_some() => {
+            return Ok(path.into());
         }
+        (PROOT_TERMINAL, Some(path)) if Path::new(path).is_absolute() => Path::new(path).canonicalize()?,
         (PROOT_TERMINAL, None) => requiredAndroidRuntimePath("OPERIT_ANDROID_ROOTFS_DIR")?.canonicalize()?,
         _ => return Err(HostError::new("Android chroot requires an absolute rootfs directory")),
     };
@@ -1691,6 +1692,10 @@ fn buildAndroidProcessCommand(profile: Option<&operit_host_api::TerminalProfile>
     }
     let args = match script { Some(script) => vec!["--noprofile", "--norc", "-c", script], None => vec!["--noprofile", "--norc", "-i"] };
     let mut command = buildAndroidProotPtyCommand(&rootfs, directory, &mounts, &args)?;
+    if script.is_some() {
+        command.envp.retain(|entry| !entry.as_bytes().starts_with(b"GIT_PAGER="));
+        command.envp.push(cstring("GIT_PAGER=cat")?);
+    }
     command.envp.retain(|entry| !entry.as_bytes().starts_with(b"PROMPT_COMMAND=") && !entry.as_bytes().starts_with(b"PS1="));
     Ok(command)
 }
@@ -1782,6 +1787,7 @@ fn buildAndroidSystemShellProcess(
             "LANG=en_US.UTF-8".to_string(),
         ]
     };
+    if command.is_some() { environment.push("GIT_PAGER=cat".into()); }
     let mut startDirectory = workDir.clone();
     let endpoint = match &workspace {
         Some(endpoint) => Some(endpoint.clone()),
