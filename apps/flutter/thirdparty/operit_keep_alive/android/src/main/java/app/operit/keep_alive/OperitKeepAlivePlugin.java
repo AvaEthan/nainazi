@@ -35,6 +35,7 @@ public final class OperitKeepAlivePlugin implements FlutterPlugin, MethodChannel
     private void updateScreen(boolean enabled) {
         if (activityBinding == null) return;
         android.view.Window window = activityBinding.getActivity().getWindow();
+        if (window == null) return;
         android.content.Context ctx = activityBinding.getActivity();
         android.os.PowerManager power = ctx.getSystemService(android.os.PowerManager.class);
         boolean apply = WorkKeepAliveOverlay.shouldKeepScreenOn(enabled, power != null && power.isInteractive());
