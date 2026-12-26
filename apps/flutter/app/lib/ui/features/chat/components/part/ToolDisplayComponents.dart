@@ -14,6 +14,7 @@ import 'package:operit2/core/proxy/ToolArguments.dart';
 import 'package:operit2/l10n/AppLocalization.dart';
 import '../../../../common/interactions/ChainedScrollController.dart';
 import '../../../../common/markdown/StreamMarkdownRenderer.dart';
+import '../style/input/common/ChatAttachmentImagePreview.dart';
 import 'ChatActivityDisclosure.dart';
 import 'ChatActivityRowStyle.dart';
 import 'FileDiffDisplay.dart';
@@ -201,6 +202,20 @@ ToolDisplayDeclaration? toolDisplayFromAttributes(
   return ToolDisplayDeclaration.fromJson(json);
 }
 
+/// Resolves the tool identity and argument scope shared by the row and group header.
+(String, core_proxy.ToolCallArguments?) structuredToolTarget(
+  String name,
+  core_proxy.ToolCallArguments? arguments,
+) {
+  if (name != 'package_proxy') return (name, arguments);
+  final target = arguments?.values['tool_name'];
+  final payload = arguments?.values['params'];
+  if (target?.tag != 'string' || target!.text.trim().isEmpty) {
+    return (name, null);
+  }
+  return (target.text, payload?.tag == 'object' ? payload!.fields : null);
+}
+
 class ToolPresentation {
   const ToolPresentation({
     required this.toolName,
@@ -251,21 +266,7 @@ class ToolPresentation {
     ToolDisplayDeclaration? display,
     Map<String, dynamic>? resultData,
   }) {
-    var name = toolName;
-    core_proxy.ToolCallArguments? parameters = arguments;
-    var detailsUnavailable = false;
-    if (toolName == 'package_proxy') {
-      final target = arguments.values['tool_name'];
-      final payload = arguments.values['params'];
-      final targetName = target?.tag == 'string' ? target!.text.trim() : '';
-      name = targetName.isEmpty ? toolName : target!.text;
-      if (targetName.isEmpty || payload?.tag != 'object') {
-        parameters = null;
-        detailsUnavailable = true;
-      } else {
-        parameters = payload!.fields;
-      }
-    }
+    final (name, parameters) = structuredToolTarget(toolName, arguments);
     return ToolPresentation(
       toolName: name,
       callId: callId,
@@ -275,7 +276,7 @@ class ToolPresentation {
       isSuccess: isSuccess,
       display: display,
       resultData: resultData,
-      detailsStatus: detailsUnavailable ? detailsUnavailableStatus : null,
+      detailsStatus: parameters == null ? detailsUnavailableStatus : null,
       fileDiffs: fileDiffsForResult(result, resultData, display: display),
     );
   }
@@ -325,6 +326,18 @@ class ToolPresentation {
       result.isNotEmpty ||
       resultData != null ||
       fileDiffs.isNotEmpty;
+
+  static final _readImage = RegExp(
+    r'^Content of ([^\r\n]+):\r?\n<link type="image" id="([^"\s]+)"></link>$',
+  );
+
+  /// Matches only the complete direct-image response produced by read_file.
+  ({String path, String id})? get readFileImage {
+    if (toolName != 'read_file' || isSuccess == false) return null;
+    final match = _readImage.firstMatch(result);
+    if (match == null) return null;
+    return (path: match[1]!, id: match[2]!);
+  }
 
   bool get hasDirectoryListing =>
       display?.resultRenderer == ToolResultRenderer.directory &&
@@ -471,6 +484,7 @@ class _ToolCallRowState extends State<ToolCallRow>
   Widget build(BuildContext context) {
     super.build(context);
     final presentation = widget.presentation;
+    final image = _expanded ? presentation.readFileImage : null;
     final theme = Theme.of(context);
     final l10n = context.l10n;
     final title =
@@ -618,14 +632,32 @@ class _ToolCallRowState extends State<ToolCallRow>
                               presentation.resultData!['path'] !=
                               presentation.target,
                         ),
+                      if (image != null)
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxHeight: 240),
+                            child: ChatAttachmentImagePreview(
+                              attachmentPath: image.id,
+                              mediaPoolType: 'image',
+                              fileName: image.path,
+                              fit: BoxFit.contain,
+                            ),
+                          ),
+                        ),
                       if (presentation.result.isNotEmpty)
                         ToolInlineDetailSurface(
-                          title: l10n.toolResultLabel,
-                          text: presentation.result,
+                          title: image == null
+                              ? l10n.toolResultLabel
+                              : '${l10n.toolResultLabel} · ${l10n.settingsModelCapabilityImage}',
+                          text: image == null
+                              ? presentation.result
+                              : '${l10n.settingsModelCapabilityImage} · ${image.path}',
                           isSuccess: presentation.isSuccess,
                           initiallyCollapsed:
                               presentation.fileDiffs.isNotEmpty ||
-                              presentation.hasDirectoryListing,
+                              presentation.hasDirectoryListing ||
+                              image != null,
                         ),
                       if (presentation.result.isEmpty &&
                           presentation.resultData != null)

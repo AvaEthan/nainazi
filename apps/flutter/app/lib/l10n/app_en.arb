@@ -1,4 +1,11 @@
 {
+  "mcpFormWarning": "Only share non-sensitive information. Never enter passwords or access tokens.",
+  "mcpShareRoots": "Share these workspace folders?",
+  "mcpAllowSampling": "Allow this model request? It may incur charges.",
+  "mcpShareResult": "Share this model response?",
+  "mcpAllow": "Allow",
+  "mcpDecline": "Decline",
+  "mcpInvalidValue": "Check this value.",
   "packageAlreadyExistsMessage": "This extension already exists. You can find it in extension management; there is no need to add it again.",
   "terminalProfileSelect": "Choose terminal profile",
   "terminalProfilesUnavailable": "No terminals are available on this device.",
@@ -644,6 +651,17 @@
   "settingsGlobalBehaviorKeepScreenOn": "Keep the screen on while AI works",
   "settingsGlobalBehaviorKeepScreenOnDescription": "Normal screen timeout resumes when tasks finish or wait for your confirmation.",
   "settingsGlobalBehaviorChatInputSection": "Chat input",
+  "settingsSummarySection": "Conversation summary",
+  "settingsSummaryTitle": "Customize summary prompt",
+  "settingsSummaryHint": "Edit sections and rules for manual and automatic summaries.",
+  "settingsSummaryRules": "Additional rules (optional)",
+  "settingsSummaryExample": "For example, quote important user constraints verbatim.",
+  "settingsSummaryHeading": "Section title",
+  "settingsSummaryInstruction": "Instructions",
+  "settingsSummaryPreview": "Preview full prompt",
+  "settingsSummaryReset": "Restore defaults",
+  "settingsSummaryEmpty": "Enable at least one section.",
+  "settingsSummaryRequired": "Fill in the section title and instructions.",
   "settingsGlobalBehaviorChatLayoutSection": "Chat layout",
   "settingsGlobalBehaviorChatScrollNavigatorOnLeft": "Show message navigator on the left",
   "settingsGlobalBehaviorChatScrollNavigatorOnLeftDescription": "Mirror the navigator on the left side of the chat. It appears on the right by default.",
@@ -1189,7 +1207,9 @@
   "settingsModelModelId": "Model ID",
   "settingsModelDuplicateModelId": "This model has already been added to this provider.",
   "settingsModelDuplicateProviderName": "A provider with this name already exists.",
-  "settingsModelMaxTokens": "Max tokens",
+  "settingsModelRequestParameters": "Request parameters",
+  "settingsModelRequestParametersHint": "Leave blank for provider defaults. Only set parameters supported by this model.",
+  "settingsModelMaxTokens": "Max output tokens",
   "settingsModelMaxTokensDescription": "Limit how many tokens one response may generate.",
   "settingsModelTemperature": "Temperature",
   "settingsModelTemperatureDescription": "Controls randomness. Lower is steadier, higher is more varied.",
@@ -1587,6 +1607,16 @@
   "settingsRuntimeRenameDevice": "Rename this device",
   "settingsRuntimeDeviceName": "Device name",
   "settingsRuntimeRenameSpace": "Rename device space",
+  "settingsRuntimeTransactionRetention": "Transaction retention",
+  "settingsRuntimeTransactionRetentionDays": "{days, plural, one{{days} day} other{{days} days}}",
+  "@settingsRuntimeTransactionRetentionDays": {
+    "placeholders": {
+      "days": {
+        "type": "int"
+      }
+    }
+  },
+  "settingsRuntimeTransactionRetentionInvalid": "Enter a whole number from 1 to 4,294,967,295.",
   "settingsRuntimeResetTransactions": "Reset transaction baseline",
   "settingsRuntimeReplaceNodeIdentity": "Change node ID identity",
   "settingsRuntimeReplaceNodeIdentityDescription": "After restarting, this device will receive a new node ID and its device name will be refreshed. Local pairing and device space records will be cleared. Chats, model settings and other app data are kept. Pair devices again afterwards.",
@@ -2250,8 +2280,7 @@
   "settingsDataRecoverySection": "Restore data",
   "settingsDataRestoreDatabaseDescription": "Choose a date. Restored data syncs to other devices.",
   "settingsDataRestoreArchiveDescription": "Replace current runtime data with an Operit2 full snapshot and restart the app.",
-  "settingsDataImportSection": "Import data",
-  "settingsDataImportOperit1Description": "Preview an Operit1 snapshot before migrating chats, model settings, and files.",
+  "settingsDataImportOperit1Description": "Choose what to migrate from an Operit 1 snapshot, including chats, model settings and files.",
   "settingsDataImportChatJson": "Import chat JSON",
   "settingsDataImportChatJsonDescription": "Add chats and update existing chats with matching IDs.",
   "settingsDataImportModelJson": "Import model settings JSON",
@@ -2271,8 +2300,71 @@
     }
   },
   "settingsDataExportSection": "Export files",
-  "settingsDataExportChatJson": "Export chat JSON",
-  "settingsDataExportModelJson": "Export model settings JSON",
+  "settingsDataMaintenance": "Storage and diagnostics",
+  "settingsDataJsonScope": "Chats and models",
+  "settingsDataJsonChatExportHint": "Includes messages and their edit history.",
+  "settingsDataJsonFileHint": "Preview and add chats or model settings without overwriting existing data.",
+  "settingsDataJsonSelectAll": "Select all results",
+  "settingsDataJsonClear": "Clear selection",
+  "settingsDataJsonNothingFound": "No matches",
+  "settingsDataJsonExportSelected": "Export ({count})",
+  "@settingsDataJsonExportSelected": {
+    "placeholders": {
+      "count": {"type": "int"}
+    }
+  },
+  "settingsDataJsonChatsPreview": "{count, plural, one{1 chat} other{{count} chats}} · {messageCount, plural, one{1 message} other{{messageCount} messages}}",
+  "@settingsDataJsonChatsPreview": {
+    "placeholders": {
+      "count": {"type": "int"},
+      "messageCount": {"type": "int"}
+    }
+  },
+  "settingsDataJsonModelsPreview": "{count, plural, one{1 model} other{{count} models}}",
+  "@settingsDataJsonModelsPreview": {
+    "placeholders": {
+      "count": {"type": "int"}
+    }
+  },
+  "settingsDataJsonImportCount": "{count, plural, one{Imported 1 item.} other{Imported {count} items.}}",
+  "@settingsDataJsonImportCount": {
+    "placeholders": {
+      "count": {"type": "int"}
+    }
+  },
+  "settingsDataExportChatJson": "Export chats",
+  "settingsDataExportModelJson": "Export model settings",
+  "settingsDataJsonModelExportHint": "Excludes API keys and authentication headers.",
+  "settingsDataJsonImport": "Import from Operit JSON",
+  "settingsDataJsonNoModels": "No model settings are available for export.",
+  "settingsDataJsonMessageCount": "{count, plural, one{1 message} other{{count} messages}}",
+  "@settingsDataJsonMessageCount": {
+    "placeholders": {
+      "count": {"type": "int"}
+    }
+  },
+  "settingsDataJsonNoChats": "No chats to export.",
+  "settingsDataJsonPreviewTitle": "Operit JSON preview",
+  "settingsDataJsonChatPreview": "Chat • {name}\n{count, plural, one{1 message} other{{count} messages}}",
+  "@settingsDataJsonChatPreview": {
+    "placeholders": {
+      "name": {"type": "String"},
+      "count": {"type": "int"}
+    }
+  },
+  "settingsDataJsonModelPreview": "Model • {name}",
+  "@settingsDataJsonModelPreview": {
+    "placeholders": {
+      "name": {"type": "String"}
+    }
+  },
+  "settingsDataJsonImportHint": "Imported items are added as new entries. Existing data stays unchanged.",
+  "settingsDataJsonTransferError": "JSON transfer failed: {error}",
+  "@settingsDataJsonTransferError": {
+    "placeholders": {
+      "error": {"type": "String"}
+    }
+  },
   "settingsDataSnapshotBytes": "Snapshot size: {bytes} bytes",
   "@settingsDataSnapshotBytes": {
     "placeholders": {
@@ -2354,8 +2446,8 @@
     }
   },
   "settingsDataOperit1SnapshotImportAction": "Import",
-  "settingsDataAdvancedBackupOptions": "Advanced options",
-  "settingsDataAdvancedBackupOptionsDescription": "Single-item JSON export and restore",
+  "settingsDataAdvancedBackupOptions": "Advanced import and export",
+  "settingsDataAdvancedBackupOptionsDescription": "Select one or more chats or model settings to save in a single Operit JSON file.",
   "settingsRuntimeNetworkControl": "Network control",
   "settingsRuntimeNetworkControlDescription": "Manage device identities and permissions, and review activity",
   "settingsRuntimeIdentitiesAndPermissions": "Identities & permissions",
@@ -2555,6 +2647,12 @@
     }
   },
   "chatMessageInfoDialogTitle": "Message Details",
+  "chatDeviceSwitch": "Device switch",
+  "chatDeviceSwitchFrom": "Source device",
+  "chatDeviceSwitchTo": "Target device",
+  "chatDeviceSwitchInstruction": "Switch instruction",
+  "chatDeviceSwitchPrompts": "Past system prompts",
+  "chatDeviceSwitchDeleteConfirm": "Delete this device switch record?",
   "chatMessageDeleteConfirmTitle": "Confirm delete",
   "chatMessageDeleteConfirmMessage": "Delete this message?",
   "chatMessageSender": "Sender: {sender}",
@@ -3036,6 +3134,7 @@
       }
     }
   },
+  "workspaceSyncPolicyWarning": "Sync will skip workspace “{folder}” because .operit/sync.json is invalid or unreadable. Fix it manually or ask AI to help.",
   "workspaceMountStorageHint": "This synced folder is suitable for a few documents and attachments. Store large files and projects in a mounted folder.",
   "peerProtocolVersion": "Protocol v{version}",
   "@chatFileDownloadCount": {
@@ -3340,14 +3439,14 @@
   "chatBackupTitle": "Daily chat backup",
   "chatBackupDescription": "Daily backups keep the latest 10 copies of chats, message variants, favorites and usage statistics. Model settings, attachment files, workspaces and separate plugin data are excluded.",
   "chatRestoreTitle": "Restore from a database backup",
-  "chatRestoreDescription": "Choose a .sqlite database backup or browse a backup folder by date.",
+  "chatRestoreDescription": "Choose a .sqlite.gz or .sqlite database backup or browse a backup folder by date.",
   "chatRestoreChooseFolder": "Choose folder",
-  "chatRestoreChooseFile": "Choose .sqlite file",
+  "chatRestoreChooseFile": "Choose .sqlite.gz or .sqlite file",
   "chatRestoreSummary": "{chats} chats · {messages} messages · {size} MB",
   "@chatRestoreSummary": {"placeholders": {"chats": {"type": "int"}, "messages": {"type": "int"}, "size": {"type": "String"}}},
   "chatRestoreNoChats": "This backup has no chats. Restoring it will erase your current chats.",
   "chatRestoreReplaceEmpty": "Replace anyway",
-  "dataRescueZipOnly": "Only ZIP files exported by Data Rescue are accepted here. Open .sqlite files in Restore from a database backup in the app.",
+  "dataRescueZipOnly": "Only ZIP files exported by Data Rescue are accepted here. Open .sqlite.gz or .sqlite files in Restore from a database backup in the app.",
   "chatRestoreRefresh": "Refresh list",
   "chatRestoreSelected": "Restore selected backup",
   "chatRestoreAction": "Restore",
@@ -4477,6 +4576,18 @@
   "settingsUsageTokenMixLabel": "Token composition",
   "settingsUsageDirectInputLabel": "Direct input",
   "settingsUsageNoModelsInRange": "No model traffic in this window",
+  "settingsUsageKpiPartialSpend": "Estimated subtotal",
+  "settingsUsageKpiPricingCoverage": "{priced}/{total} requests priced",
+  "@settingsUsageKpiPricingCoverage": {
+    "placeholders": {
+      "priced": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
   "settingsUsageKpiNoPriceHint": "No model pricing matched",
   "settingsUsageKpiStreamHint": "Needs streamed reply ≥100ms",
   "settingsUsageHeatmapWeeks": "{weeks}-week activity",
@@ -4871,13 +4982,14 @@
   "extensionDependencyIncompatible": "Incompatible version",
   "extensionDependencyUnresolved": "Unresolved dependency",
   "extensionDependencySuspended": "Dependency paused",
-  "extensionDependencySuspendedBy": "Paused by another plugin",
+  "extensionPauseReason": "Why this plugin is paused",
+  "extensionDependencySuspendedBy": "Paused",
   "extensionDependencyMissingDescription": "This required plugin is not installed.",
   "extensionDependencyDisabledDescription": "The required plugin is installed but is not enabled.",
   "extensionDependencyIncompatibleDescription": "The required plugin's version does not meet the range declared in the manifest.",
   "extensionDependencyUnresolvedDescription": "The required plugin has a circular or unmet dependency. The current plugin has stopped loading.",
   "extensionDependencySuspendedDescription": "The required plugin is paused by the active workspace. Disabling that workspace restores its previous enabled state.",
-  "extensionDependencySuspendedByDescription": "Paused by the workspace of “{pluginName}”. Plugin data and the previous enabled state are preserved.",
+  "extensionDependencySuspendedByDescription": "This plugin cannot run while “{pluginName}” is enabled. Turn off “{pluginName}” to resume it. Your data and settings are safe.",
   "@extensionDependencySuspendedByDescription": {
     "placeholders": {
       "pluginName": {
@@ -7249,6 +7361,7 @@
   "workspaceMountExternalFolder": "Mount external folder",
   "workspaceMountStorageDirectory": "Mount storage directory",
   "workspaceCreateInternal": "Create internal workspace",
+  "workspaceScopeExternalShort": "External mount",
   "workspaceScopeSharedShort": "Shared",
   "workspaceScopeNonSharedShort": "Non-shared",
   "workspaceScopeShared": "Shared workspace",
@@ -7371,6 +7484,7 @@
   "folderPickerUseThisFolder": "Use this folder",
   "folderPickerFolderName": "Folder name",
   "folderPickerEnterValidFolderName": "Enter a valid folder name",
+  "drawerUnreadReply": "Unread reply",
   "drawerDragConversation": "Drag conversation",
   "workspaceUserscriptUnnamed": "Untitled script",
   "hostPermissionWindowsAdminTitle": "Administrator privileges",
