@@ -23,9 +23,7 @@ GRADLE_VERSION = "8.14"
 
 
 def ensure_gradle() -> str:
-    existing = shutil.which("gradle")
-    if existing:
-        return existing
+    # Always use the pinned Gradle version; setup-gradle may place an incompatible Gradle 9.x on PATH.
     cache_dir = pathlib.Path.home() / ".cache" / "operit-quick-gate"
     cache_dir.mkdir(parents=True, exist_ok=True)
     archive = cache_dir / f"gradle-{GRADLE_VERSION}-bin.zip"

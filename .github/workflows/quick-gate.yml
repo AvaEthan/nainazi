@@ -33,10 +33,14 @@ jobs:
         with:
           workspaces: core
           shared-key: quick-gate-core
+      - name: Prepare bundled models.dev catalog
+        run: python3 tools/build_scripts/models_dev_bundle.py
       - name: Cargo check runtime and hook bridge crates
-        run: cargo check --locked --target-dir /tmp/cargo-core --manifest-path core/Cargo.toml -p operit-runtime -p operit-tools -p operit-host-api
+        run: RUSTFLAGS="-Awarnings" cargo check --locked --target-dir /tmp/cargo-core --manifest-path core/Cargo.toml -p operit-runtime -p operit-tools -p operit-host-api
       - name: ProfileTerminalHost unit suites
-        run: cargo test --locked --target-dir /tmp/cargo-core --manifest-path core/Cargo.toml -p operit-host-api --test terminal_profiles
+        run: |
+          RUSTFLAGS="-Awarnings" cargo test --locked --target-dir /tmp/cargo-core --manifest-path core/Cargo.toml -p operit-host-api --test terminal_profiles
+          RUSTFLAGS="-Awarnings" cargo test --locked --target-dir /tmp/cargo-core --manifest-path core/Cargo.toml -p operit-host-api --lib close_idempotency_tests
       - name: Operit util unit suites
         run: |
           cargo test --locked --target-dir /tmp/cargo-core --manifest-path core/Cargo.toml -p operit-util --test github_release_update
@@ -66,7 +70,7 @@ jobs:
           test -n "$NDK_BIN" || { echo "NDK clang not found" >&2; exit 1; }
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK_BIN" >> "$GITHUB_ENV"
       - name: Cross cargo check android host native (lib + tests)
-        run: cargo check --locked --tests --target-dir /tmp/cargo-android --manifest-path hosts/android/Cargo.toml --target aarch64-linux-android
+        run: RUSTFLAGS="-Awarnings" cargo check --tests --target-dir /tmp/cargo-android --manifest-path hosts/android/Cargo.toml --target aarch64-linux-android
 
   keepalive-unit-tests:
     name: Keep-alive Robolectric unit tests
@@ -127,9 +131,10 @@ jobs:
           dart pub global activate fvm "$FVM_VERSION"
           echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
           "$HOME/.pub-cache/bin/fvm" install --skip-pub-get
+      - name: Prepare bundled models.dev catalog
+        run: python3 tools/build_scripts/models_dev_bundle.py
       - name: Generate Dart proxy artifacts
-        run: cargo check --locked --target-dir /tmp/cargo-proxy --manifest-path core/crates/proxy/local/Cargo.toml --quiet
-        # test generated files below
+        run: RUSTFLAGS="-Awarnings" cargo check --locked --target-dir /tmp/cargo-proxy --manifest-path core/Cargo.toml -p operit-proxy-local
       - name: Verify proxy artifacts and run screen-awake Dart tests
         run: |
           test -s apps/flutter/app/lib/core/proxy/generated/CoreProxyClients.g.dart
