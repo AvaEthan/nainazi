@@ -93,6 +93,11 @@ jobs:
             echo "CC_aarch64-linux-android=$NDK_CC"
             echo "CC_aarch64_linux_android=$NDK_CC"
             echo "TARGET_CC=$NDK_CC"
+            CXX_BIN="${NDK_CC}++"
+            test -x "$CXX_BIN" || { echo "NDK clang++ not found: $CXX_BIN" >&2; exit 1; }
+            echo "CXX_aarch64-linux-android=$CXX_BIN"
+            echo "CXX_aarch64_linux_android=$CXX_BIN"
+            echo "TARGET_CXX=$CXX_BIN"
             echo "AR_aarch64-linux-android=$PREBUILT/bin/llvm-ar"
             echo "AR_aarch64_linux_android=$PREBUILT/bin/llvm-ar"
             echo "TARGET_AR=$PREBUILT/bin/llvm-ar"
