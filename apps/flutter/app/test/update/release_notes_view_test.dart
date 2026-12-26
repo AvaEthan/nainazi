@@ -60,4 +60,35 @@ void main() {
     expect(find.textContaining('<details>'), findsNothing);
     expect(find.text('版本与构建信息（点击展开）'), findsOneWidget);
   });
+
+  test('plain-text headings without markdown symbols render as native subheadings', () {
+    const plain = '''本次更新（共 2 项改进）
+对比上一版本 2.0.0-rc.3.b2087.58
+
+终端与后台
+- 修复终端会话异常提前结束
+
+问题修复
+- 修复选择框卡顿
+
+<details>
+<summary>版本与构建信息（点击展开）</summary>
+
+- 构建号：build 70
+
+</details>
+''';
+    final blocks = parseReleaseNoteBlocks(plain);
+    expect(blocks.where((b) => b.kind == ReleaseNoteBlockKind.subheading).map((b) => b.text),
+        containsAll(<String>['终端与后台', '问题修复']));
+    expect(blocks.any((b) => b.text.startsWith('##') || b.text.contains('`')), isFalse);
+    expect(blocks.any((b) => b.text.startsWith('对比上一版本')), isFalse);
+    expect(blocks.where((b) => b.kind == ReleaseNoteBlockKind.bullet).length, 2);
+  });
+  test('summary strips backticks and generic angle brackets are not mistaken for html', () {
+    final s = parseReleaseNoteBlocks('<summary>构建 `v1` 信息</summary>');
+    expect(s.first.text, '构建 v1 信息');
+    final g = parseReleaseNoteBlocks('- 修复 `Map<String, dynamic>` 序列化问题');
+    expect(g.first.text, contains('<String, dynamic>'));
+  });
 }

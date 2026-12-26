@@ -19,26 +19,42 @@ REPO_SLUG = "AvaEthan/nainazi"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM_BASELINE = "28e7c884202e76bbf2105983ce7ddb51a96e9e85"
 
-CATEGORY_ORDER = [
-    "terminal",   # 终端与后台稳定
-    "feature",    # 功能与体验
-    "fix",        # 问题修复
-    "build",      # 构建与 CI
-]
+CATEGORY_ORDER = ["terminal", "feature", "fix"]
 CATEGORY_TITLES = {
-    "terminal": "🖥️ 终端与后台",
-    "feature": "✨ 功能与体验",
-    "fix": "🐛 问题修复",
-    "build": "⚙️ 构建与 CI",
+    "terminal": "终端与后台",
+    "feature": "功能与体验",
+    "fix": "问题修复",
 }
+
+# Non-user-facing scopes: CI wiring, tests, docs and build plumbing never enter the main list.
+_NON_USER_SCOPES = ("ci", "test", "tests", "build", "chore(ci)", "deps", "deps(dev)")
+_NON_USER_HINTS = (
+    "cross-check", "cargo.lock", "lockfile", "robolectric harness",
+    "workflow_dispatch", "workflow permissions", "ci environment", "github actions",
+    "token secret", "republish-prerelease", "unlock bitflags",
+)
+
+# Lightweight phrase translations for common English user-facing commits (no LLM in CI).
+_USER_PHRASES = (
+    ("keep-screen", "屏幕常亮保持"), ("keepalive", "后台保活"), ("keep-alive", "后台保活"),
+    ("wake lock", "唤醒锁与屏幕常亮"), ("screen-on", "屏幕常亮"),
+    ("release notes", "更新日志展示"), ("release dialog", "更新弹窗"),
+    ("update dialog", "更新弹窗"), ("self-update", "应用自更新"), ("auto update", "自动更新"),
+    ("hook timeout", "插件钩子超时保护"), ("hook", "插件扩展机制"),
+    ("prompt", "终端命令提示符"), ("dead session", "异常终端会话回收"),
+    ("terminal", "终端会话"), ("pty", "终端会话"),
+    ("crash", "崩溃问题"), ("memory leak", "内存占用问题"),
+    ("anr", "卡顿问题"), ("slow", "响应速度"),
+)
 
 # Internal CI tuning / test-only subjects grouped under build rather than polluting user-facing features.
 _BUILD_PREFIXES = ("ci(", "ci:", "test(", "test:", "chore(ci", "build(", "build:")
 _TERMINAL_HINTS = (
-    "pty", "proot", "terminal", "shell", "keep-screen", "keepalive", "keep-alive",
+    "proot", "terminal", "shell", "keep-screen", "keepalive", "keep-alive",
     "screen-on", "屏幕", "亮屏", "终端", "孤儿", "进程泄漏", "no_git_repo",
-    "sessionId", "hiddenExec", "hook timeout", "钩子超时",
+    "sessionid", "hiddenexec", "hook timeout", "钩子超时",
 )
+_WORD_HINT_RE = re.compile(r"\b(?:pty|hooks?|anr|proot)\b", re.IGNORECASE)
 
 
 def run_git(args: list[str], cwd: Path | None = None) -> str:
@@ -81,16 +97,94 @@ def clean_subject(subject: str) -> tuple[str, str]:
 
 def classify(subject: str, body_text: str) -> str:
     lower_subj = subject.lower()
-    if lower_subj.startswith(_BUILD_PREFIXES):
+    if lower_subj.startswith(_BUILD_PREFIXES) or re.match(r"^docs[(:]", lower_subj):
         return "build"
     ctype = clean_subject(subject)[1]
     blob = (subject + " " + body_text).lower()
-    if any(h in blob for h in _TERMINAL_HINTS):
-        # Hook policy / keepalive / terminal runtime fixes go into terminal & background bucket.
+    if any(h in blob for h in _TERMINAL_HINTS) or _WORD_HINT_RE.search(subject + " " + body_text):
         return "terminal"
     if ctype in ("feat", "perf") or "sync" in lower_subj:
         return "feature"
     return "fix"
+
+
+def _has_cjk(s: str) -> bool:
+    return any('一' <= ch <= '鿿' for ch in s)
+
+
+def _contains_non_user_hint(text: str) -> bool:
+    low = text.lower()
+    for h in _NON_USER_HINTS:
+        if h in low:
+            return True
+    return bool(_NON_USER_RE.search(low))
+
+
+_NON_USER_RE = re.compile(r"\b(?:mock window|stub window|stub mock|export ndk|ci round|quick gate ci|ndk cc|ndk cxx)\b", re.IGNORECASE)
+
+
+def _truncate_clean(text: str, limit: int = 90) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    # Prefer natural Chinese punctuation boundary
+    best_pos = -1
+    for sep in ("。", "；", "，", "、"):
+        pos = cut.rfind(sep)
+        if pos > best_pos:
+            best_pos = pos
+    if best_pos >= 20:
+        return cut[:best_pos].strip("。；，、 ")
+    # Do not split inside an ASCII word/identifier
+    if limit < len(text) and (text[limit - 1].isascii() and (text[limit - 1].isalnum() or text[limit - 1] == "_")) and (text[limit].isascii() and (text[limit].isalnum() or text[limit] == "_")):
+        m = re.search(r"\s+\S+$", cut)
+        if m:
+            cut = cut[:m.start()]
+        else:
+            # No space before the cut point: rewind to previous non-word character if any
+            w = re.search(r"\W(?=\w+$)", cut)
+            if w and w.start() > 0:
+                cut = cut[:w.start() + 1]
+    return cut.strip("。；，、 ")
+
+
+def summarize_for_user(subject: str, changelog: str, body_text: str = "") -> tuple[str, bool]:
+    """Return (user_text, is_user_facing). Internal CI/test/mock changes always return False."""
+    ctype_m = re.match(r"^(feat|fix|perf|refactor|ci|test|chore|docs|style|build)(?:\(([^)]+)\))?!?:", subject.strip(), re.IGNORECASE)
+    ctype = ctype_m.group(1).lower() if ctype_m else ""
+    scope = (ctype_m.group(2) or "").strip().lower() if ctype_m else ""
+    clean_subj = clean_subject(subject)[0].strip()
+
+    # Internal engineering exclusions run BEFORE any Chinese Changelog / Chinese subject fast-path
+    non_user_scope = scope in _NON_USER_SCOPES or ctype in ("ci", "test", "docs") or scope.startswith("test") or scope == "mock" or scope.startswith("mock-")
+    if non_user_scope or classify(subject, body_text) == "build":
+        return clean_subj, False
+    if _contains_non_user_hint(subject) or _contains_non_user_hint(changelog):
+        return clean_subj, False
+
+    if changelog.strip() and _has_cjk(changelog):
+        text = changelog.replace(chr(96), "").replace("**", "").strip()
+        colon_pos = text.find("：")
+        if 12 <= colon_pos <= 48:
+            lead = text[:colon_pos].strip()
+            if not lead.endswith(("与", "和", "及", "以及")):
+                text = lead
+        text = _truncate_clean(text, 90)
+        if _contains_non_user_hint(text):
+            return clean_subj, False
+        return text, True
+
+    if _has_cjk(clean_subj):
+        text = re.sub(r"\s*\(#\d+\)\s*$", "", clean_subj)
+        text = text.replace(chr(96), "").replace("**", "").strip(" 。")
+        return _truncate_clean(text, 90), True
+
+    low = clean_subj.lower()
+    matched = [zh for key, zh in _USER_PHRASES if (re.search(r"\b" + re.escape(key) + r"\b", low) if key.isascii() else (key in low))]
+    if matched and ctype in ("feat", "fix", "perf"):
+        verb = "优化" if ctype in ("perf", "feat") else "修复"
+        return verb + matched[0] + "相关问题", True
+    return clean_subj, False
 
 
 _RELEASE_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\.b\d+\.\d+$")
@@ -235,44 +329,39 @@ def collect_commits(head_sha: str, cwd: Path | None = None, base_sha: str | None
         short = sha[:7]
         cl = extract_changelog(body)
         clean_subj, _ = clean_subject(subject)
-        has_cjk_subj = any('\u4e00' <= ch <= '\u9fff' for ch in clean_subj)
-        has_cjk_cl = any('\u4e00' <= ch <= '\u9fff' for ch in cl)
-        summary = (cl if (not has_cjk_subj or has_cjk_cl) else clean_subj) if cl else clean_subj
-        if len(summary) > 140:
-            cut = summary[:137]
-            sp = cut.rfind(" ")
-            if sp > 60 and summary[sp+1:sp+2].isascii() and summary[sp+1:sp+2].isalpha():
-                cut = cut[:sp]
-            summary = cut.rstrip() + "…"
+        summary, user_facing = summarize_for_user(subject, cl, body)
         commits.append({
             "sha": sha, "short": short, "subject": subject, "cleanSubject": clean_subj,
-            "summary": summary, "category": classify(subject, summary),
+            "summary": summary, "userFacing": user_facing, "category": classify(subject, summary),
             "url": f"https://github.com/{REPO_SLUG}/commit/{sha}",
         })
     return commits, base_sha, prev_label
 
 
 def format_changelog_markdown(commits: list[dict], prev_label: str = "") -> str:
-    """Render categorized human-readable changelog section."""
-    if not commits:
-        if prev_label:
-            return f"## 本次更新详情\n\n- 对比上一版本 `{prev_label}` 以来无代码变更（或仅包含已发布分支合并）。"
-        return "## 本次更新详情\n\n- 未定位到更早的 Release 标签；本次为构建与发布更新（无额外代码变更说明）。"
-    groups: dict[str, list[dict]] = {key: [] for key in CATEGORY_ORDER}
-    for item in commits:
-        groups.get(item["category"], groups["fix"]).append(item)
-    out = [f"## 本次更新详情（共 {len(commits)} 项变更）", ""]
+    """Render plain-text friendly categorized notes (no # headings or backticks in main list)."""
+    user_items = [it for it in commits if it.get("userFacing", it.get("category") != "build") and it.get("category") != "build"]
+    header = f"本次更新（共 {len(user_items)} 项改进）"
+    out = [header]
     if prev_label:
-        out.append(f"对比上一版本 `{prev_label}` 以来的主要更新：")
+        out.append(f"对比上一版本 {prev_label}")
+    out.append("")
+    if not user_items:
+        out.append("- 本次主要进行了内部稳定性优化与构建调整。")
         out.append("")
+        return "\n".join(out)
+    groups: dict[str, list[dict]] = {key: [] for key in CATEGORY_ORDER}
+    for item in user_items:
+        cat = item.get("category", "fix")
+        groups[cat if cat in groups else "fix"].append(item)
     for key in CATEGORY_ORDER:
         items = groups[key]
         if not items:
             continue
-        out.append(f"### {CATEGORY_TITLES[key]}")
+        out.append(CATEGORY_TITLES[key])
         for it in items:
-            # Bold-free plain summary + short SHA for clean native parsing
-            out.append(f"- {it['summary']}（`{it['short']}`）")
+            clean_txt = it["summary"].replace("`", "").strip()
+            out.append(f"- {clean_txt}")
         out.append("")
     return "\n".join(out).rstrip()
 
@@ -294,32 +383,32 @@ def build_full_release_notes(
         prev_label = prev_label_override
     changelog_section = format_changelog_markdown(commits, prev_label)
     short = head_sha[:7]
-    prev_line = f"- 对比基线：{prev_label}（`{base_sha[:7]}`）" if base_sha else "- 对比范围：最近提交（未找到更早 release tag）"
+    prev_line = f"- 对比基线：{prev_label}" if base_sha else "- 对比范围：最近提交（未找到更早 release tag）"
     commit_list = "\n".join(
-        f"- `{it['short']}` [{it['cleanSubject']}]({it['url']})" for it in commits
+        f"- {it['cleanSubject']}（{it['short']}）" for it in commits
     ) or "- 无提交记录"
     meta = f"""<details>
 <summary>版本与构建信息（点击展开）</summary>
 
-- 当前提交：`{short}`（[{head_sha[:12]}](https://github.com/{REPO_SLUG}/commit/{head_sha})）
+- 当前提交：{short}（https://github.com/{REPO_SLUG}/commit/{head_sha}）
 {prev_line}
 - 构建号：build {build_number}
-- 维护仓库与分支：`{REPO_SLUG}` · `main`
-- 上游参考基线 (v2.0.0-rc.2)：`{UPSTREAM_BASELINE}`
-- 应用身份：`app.operit.test` / Operit Nova
+- 维护仓库与分支：{REPO_SLUG} main
+- 上游参考基线 (v2.0.0-rc.2)：{UPSTREAM_BASELINE}
+- 应用身份：app.operit.test / Operit Nova
 - 签名方式：用户 release 签名（非 debug keystore）
-- APK SHA256：`{digest}`
-- 签名证书 SHA256：`{signer}`
+- APK SHA256：{digest}
+- 签名证书 SHA256：{signer}
 - CI 构建记录：{run_url}
 
 </details>"""
     all_commits_block = f"""<details>
-<summary>全部提交记录（{len(commits)} 个 commit）</summary>
+<summary>全部提交记录（{len(commits)} 个）</summary>
 
 {commit_list}
 
 </details>"""
-    footer = "说明：已包含数据库 DB34 兼容、Dart AOT 与 Rust release 构建；完整源码变更见上方 commit 链接。"
+    footer = "注：内部 CI 环境与测试辅助调整已折叠在上方提交记录中。"
     return f"{changelog_section}\n\n{meta}\n\n{all_commits_block}\n\n{footer}\n"
 
 
@@ -334,21 +423,21 @@ def build_incremental_release_notes(run_ids: list[str], version: str, repo_root:
         f"- CI 构建记录：https://github.com/{REPO_SLUG}/actions/runs/{rid}" for rid in run_ids
     )
     commit_list = "\n".join(
-        f"- `{it['short']}` [{it['cleanSubject']}]({it['url']})" for it in commits
+        f"- {it['cleanSubject']}（{it['short']}）" for it in commits
     ) or "- 无提交记录"
     return f"""{changelog_section}
 
 <details>
 <summary>版本与构建信息（点击展开）</summary>
 
-- 当前提交：`{short}`（[{head_sha[:12]}](https://github.com/{REPO_SLUG}/commit/{head_sha})）
-- 构建版本：`{version}`
+- 当前提交：{short}（https://github.com/{REPO_SLUG}/commit/{head_sha}）
+- 构建版本：{version}
 {build_links}
 
 </details>
 
 <details>
-<summary>全部提交记录（{len(commits)} 个 commit）</summary>
+<summary>全部提交记录（{len(commits)} 个）</summary>
 
 {commit_list}
 

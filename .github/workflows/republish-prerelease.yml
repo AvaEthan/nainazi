@@ -60,6 +60,11 @@ jobs:
           GH_TOKEN: ${{ secrets.NOVA_RELEASE_TOKEN != '' && secrets.NOVA_RELEASE_TOKEN || github.token }}
         run: |
           set -euo pipefail
+          RUN_JSON=$(gh api "repos/${{ github.repository }}/actions/runs/${{ inputs.source_run_id }}")
+          if [ "$(echo "$RUN_JSON" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("conclusion") or "")')" != "success" ]; then
+            echo "Source run ${{ inputs.source_run_id }} conclusion is not success; refusing to publish unverified artifact."
+            exit 1
+          fi
           mkdir -p stage
           gh api "repos/${{ github.repository }}/actions/runs/${{ inputs.source_run_id }}/artifacts?per_page=100" \
             --jq '.artifacts[] | select(.expired == false) | select(.name | startswith("operit2-android-") and (contains("runtime") | not)) | .id' \
@@ -83,6 +88,7 @@ jobs:
             echo "Release ${TAG} already exists; refusing to overwrite."
             exit 1
           fi
+          (cd stage/files && grep -q . SHA256SUMS && sha256sum -c SHA256SUMS)
           mapfile -t FILES < <(find stage/files -type f \( -name '*.apk' -o -name 'nova-provenance.json' -o -name 'SHA256SUMS' \) | sort)
           test "${#FILES[@]}" -eq 3
           cat > stage/notes.md <<NOTES

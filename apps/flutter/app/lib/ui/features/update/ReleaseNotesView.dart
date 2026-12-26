@@ -14,17 +14,21 @@ class ReleaseNoteBlock {
 }
 
 String _stripResidualTags(String input) =>
-    input.replaceAll(RegExp(r'</?[A-Za-z][^>]*>'), '').trim();
+    input.replaceAll(RegExp(r'</?(?:br|p|div|span|b|i|em|strong|details|summary)(?:\s[^>]*)?>'), '').trim();
 
 /// Parses Markdown-ish release notes into native Flutter blocks so the update
 /// dialog never shows raw `###`, backticks, or literal `<details>` tags.
 List<ReleaseNoteBlock> parseReleaseNoteBlocks(String raw) {
   final blocks = <ReleaseNoteBlock>[];
-  final lines = raw.replaceAll('\r\n', '\n').split('\n');
-  final shaSuffix = RegExp(r'（`([0-9a-fA-F]{7,40})`）\s*$');
-  for (final line in lines) {
-    final t = line.trim();
-    if (t.isEmpty) continue;
+  final lines = raw
+      .replaceAll('\r\n', '\n')
+      .split('\n')
+      .map((line) => line.trim())
+      .where((line) => line.isNotEmpty)
+      .toList();
+  final shaSuffix = RegExp(r'（`?([0-9a-fA-F]{7,40})`?）\s*$');
+  for (var index = 0; index < lines.length; index++) {
+    final t = lines[index];
     if (t.startsWith('<details')) {
       blocks.add(const ReleaseNoteBlock(ReleaseNoteBlockKind.detailsStart, ''));
       continue;
@@ -36,16 +40,20 @@ List<ReleaseNoteBlock> parseReleaseNoteBlocks(String raw) {
     if (t.startsWith('<summary>')) {
       final label = _stripResidualTags(t
           .replaceAll(RegExp(r'^<summary>'), '')
-          .replaceAll(RegExp(r'</summary>$'), ''));
+          .replaceAll(RegExp(r'</summary>$'), '').replaceAll('`', ''));
       blocks.add(ReleaseNoteBlock(ReleaseNoteBlockKind.heading, label));
       continue;
     }
     if (t.startsWith('### ')) {
-      blocks.add(ReleaseNoteBlock(ReleaseNoteBlockKind.subheading, _stripResidualTags(t.substring(4))));
+      blocks.add(ReleaseNoteBlock(ReleaseNoteBlockKind.subheading, _stripResidualTags(t.substring(4)).replaceAll('`', '')));
       continue;
     }
     if (t.startsWith('## ')) {
-      blocks.add(ReleaseNoteBlock(ReleaseNoteBlockKind.heading, _stripResidualTags(t.substring(3))));
+      blocks.add(ReleaseNoteBlock(ReleaseNoteBlockKind.heading, _stripResidualTags(t.substring(3)).replaceAll('`', '')));
+      continue;
+    }
+    if (t.startsWith('# ')) {
+      blocks.add(ReleaseNoteBlock(ReleaseNoteBlockKind.heading, _stripResidualTags(t.substring(2)).replaceAll('`', '')));
       continue;
     }
     if (t.startsWith('- ')) {
@@ -60,7 +68,24 @@ List<ReleaseNoteBlock> parseReleaseNoteBlocks(String raw) {
       blocks.add(ReleaseNoteBlock(ReleaseNoteBlockKind.bullet, item, sha: sha));
       continue;
     }
-    blocks.add(ReleaseNoteBlock(ReleaseNoteBlockKind.paragraph, _stripResidualTags(t)));
+    if (t.startsWith('对比上一版本 ')) {
+      continue;
+    }
+    if (t.startsWith('本次更新') && t.length <= 28) {
+      blocks.add(ReleaseNoteBlock(ReleaseNoteBlockKind.heading, _stripResidualTags(t)));
+      continue;
+    }
+    if (!t.startsWith('<') &&
+        !t.contains('：') &&
+        !t.contains(':') &&
+        !t.contains('http') &&
+        t.length <= 24 &&
+        index + 1 < lines.length &&
+        lines[index + 1].startsWith('- ')) {
+      blocks.add(ReleaseNoteBlock(ReleaseNoteBlockKind.subheading, _stripResidualTags(t).replaceAll('`', '')));
+      continue;
+    }
+    blocks.add(ReleaseNoteBlock(ReleaseNoteBlockKind.paragraph, _stripResidualTags(t).replaceAll('`', '')));
   }
   return blocks;
 }
@@ -136,7 +161,7 @@ class ReleaseNotesView extends StatelessWidget {
                 ),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: Text(
+                  child: SelectableText(
                     b.text,
                     style: theme.textTheme.titleSmall?.copyWith(
                       fontWeight: FontWeight.bold,
@@ -162,7 +187,7 @@ class ReleaseNotesView extends StatelessWidget {
         content.add(
           Padding(
             padding: const EdgeInsets.only(bottom: 4),
-            child: Text(
+            child: SelectableText(
               b.text,
               style: theme.textTheme.bodySmall?.copyWith(color: colors.onSurfaceVariant, height: 1.45),
             ),
@@ -229,7 +254,7 @@ class _BulletRow extends StatelessWidget {
             ),
           ),
           Expanded(
-            child: Text(
+            child: SelectableText(
               block.text,
               style: (compact ? theme.textTheme.bodySmall : theme.textTheme.bodyMedium)?.copyWith(height: 1.42),
             ),

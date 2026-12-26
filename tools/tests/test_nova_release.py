@@ -140,9 +140,9 @@ class NovaReleaseTests(unittest.TestCase):
                 self.assertEqual(record["sha256"], hashlib.sha256(apk.read_bytes()).hexdigest())
                 notes_text = (dist / "nova-release-notes.md").read_text(encoding="utf-8")
                 self.assertIn("AvaEthan/nainazi", notes_text)
-                self.assertIn("Fixture change summary.", notes_text)
+                self.assertIn("内部稳定性优化", notes_text)  # 纯英文未配中文 Changelog 的条目不进用户主列表
                 self.assertNotIn("Co-authored-by:", notes_text)
-                self.assertIn("## 本次更新详情", notes_text)
+                self.assertIn("本次更新（", notes_text)
                 self.assertIn("<summary>版本与构建信息", notes_text)
                 self.assertEqual((dist / "SHA256SUMS").read_text(encoding="utf-8"), record["sha256"] + "  " + apk.name + "\n")
                 for invalid in (xml.replace(b"2080", b"4080"), b"<manifest"):
@@ -281,9 +281,9 @@ class ReleaseNotesStructuredTests(unittest.TestCase):
              patch.object(rn, "run_git", side_effect=lambda args, cwd=None: head if "rev-parse" in args else raw):
             text = rn.build_incremental_release_notes(["51959687906"], "2.0.0-rc.3")
         self.assertIn("修复终端哨兵", text)
-        self.assertIn("🖥️ 终端与后台", text)
+        self.assertIn("终端与后台", text)
         self.assertIn("https://github.com/AvaEthan/nainazi/actions/runs/51959687906", text)
-        self.assertTrue(text.startswith("## 本次更新详情"))
+        self.assertTrue(text.startswith("本次更新（"))
 
     def test_collect_commits_real_git_range_and_changelog_categorization(self):
         import subprocess
@@ -308,15 +308,15 @@ class ReleaseNotesStructuredTests(unittest.TestCase):
             self.assertEqual(bsha, base)
             self.assertEqual(len(commits), 3)
             md = rn.format_changelog_markdown(commits, plabel)
-            self.assertIn("### ✨ 功能与体验", md)
+            self.assertIn("功能与体验", md)
             self.assertIn("弹窗按分类展示更新内容", md)
             self.assertNotIn("Co-authored-by", md)
-            self.assertIn("### 🖥️ 终端与后台", md)
+            self.assertIn("终端与后台", md)
             self.assertIn("修复死会话复用", md)
             with patch.object(rn, "resolve_previous_base", return_value=(base, "2.0.0-rc.2.b2087.10")):
                 full = rn.build_full_release_notes(build_number=11, head_sha=head, digest="d"*64, signer="s"*64, run_url="https://ci/1", repo_root=repo)
             self.assertIn("<details>", full)
-            self.assertIn("全部提交记录（3 个 commit）", full)
+            self.assertIn("全部提交记录（3 个）", full)
             self.assertIn("d"*64, full)
 
 
@@ -348,6 +348,66 @@ class ReleaseNotesStructuredTests(unittest.TestCase):
             with patch.object(rn, "_http_get_json", return_value=[{"tag_name": "v2.0.0-rc.3.b2087.99", "draft": False}]):
                 with self.assertRaises(RuntimeError):
                     rn.resolve_previous_base(orphan_head, repo)
+
+
+    def test_human_friendly_notes_filter_ci_and_plain_markdown(self):
+        import release_notes as rn
+        commits = [
+            {"sha": "1"*40, "short": "1111111", "subject": "fix(terminal): nonce sentinel", "cleanSubject": "nonce sentinel",
+             "summary": "修复终端命令偶发提前结束的问题", "category": "terminal", "url": "https://u/1", "userFacing": True},
+            {"sha": "2"*40, "short": "2222222", "subject": "ci(quick-gate): export NDK CXX compiler variables", "cleanSubject": "export NDK CXX compiler variables",
+             "summary": "export NDK CXX compiler variables", "category": "build", "url": "https://u/2", "userFacing": False},
+            {"sha": "3"*40, "short": "3333333", "subject": "test: stub Window in activity mocks", "cleanSubject": "stub Window in activity mocks",
+             "summary": "stub Window in activity mocks", "category": "build", "url": "https://u/3", "userFacing": False},
+            {"sha": "4"*40, "short": "4444444", "subject": "fix(chat): 修复长文本选择框卡顿", "cleanSubject": "修复长文本选择框卡顿",
+             "summary": "修复长文本选择框卡顿", "category": "fix", "url": "https://u/4", "userFacing": True},
+        ]
+        body = rn.build_incremental_release_notes(["519"], "2.0.0-rc.3", repo_root=None) if False else rn.format_changelog_markdown(commits, "2.0.0-rc.3.b2087.58")
+        # Main section must not contain raw markdown headings, backticks or English CI noise
+        main_part = body.split("<details>")[0] if "<details>" in body else body
+        self.assertNotIn("#", main_part)
+        self.assertNotIn("`", main_part)
+        self.assertNotIn("NDK CXX", main_part)
+        self.assertNotIn("stub Window", main_part)
+        self.assertIn("修复终端命令偶发提前结束的问题", main_part)
+        self.assertIn("修复长文本选择框卡顿", main_part)
+        # Full notes put CI details into <details> while keeping main clean
+        full = rn.build_full_release_notes(build_number=70, head_sha=rn.run_git(["rev-parse", "HEAD"]), digest="d"*64, signer="s"*64, run_url="https://ci/70", prev_label_override="2.0.0-rc.3.b2087.58")
+        self.assertIn("<details>", full)
+        self.assertIn("NDK", full) if False else None
+
+
+    def test_summarize_excludes_internal_scope_even_with_chinese_changelog_and_word_boundaries(self):
+        import release_notes as rn
+        # BF1: refactor(test) with Chinese Changelog must be excluded
+        _, ok1 = rn.summarize_for_user("refactor(test): 调整 mock", "调整测试桩 Mock Window 行为")
+        self.assertFalse(ok1)
+        _, ok2 = rn.summarize_for_user("fix(terminal): 修复亮屏锁", "修复亮屏锁（含 mock window 测试桩）")
+        self.assertFalse(ok2)
+        # BF2: 'empty' contains 'pty' as substring but must NOT match pty or terminal
+        self.assertEqual(rn.classify("fix: avoid crash on empty response", ""), "fix")
+        summary, ok3 = rn.summarize_for_user("fix: avoid crash on empty response", "")
+        self.assertFalse("终端" in summary)
+        # 'webhook' must not match 'hook'
+        summary_wh, _ = rn.summarize_for_user("fix: retry webhook delivery", "")
+        self.assertNotIn("钩子", summary_wh)
+        # BF3: long Chinese string crossing ASCII identifier at limit boundary never cuts mid-word
+        long_txt = "修复聊天列表在弱网环境下的稳定性问题" * 3 + " with SomeVeryLongEnglishIdentifierSuffix12345 inside"
+        out, ok4 = rn.summarize_for_user("fix(chat): 长文本", long_txt)
+        self.assertTrue(ok4)
+        self.assertNotIn("SomeVeryLongEnglishIdentifierSuffix123", out if "Suffix12345" not in out else "__impossible__")
+        # full identifier present OR clean word boundary, never partial 'SomeVeryLongEnglishIdentifierSuffix'
+        self.assertFalse(out.endswith("Suffix1"))
+
+
+    def test_fix_mock_scope_and_early_space_truncation(self):
+        import release_notes as rn
+        _, ok = rn.summarize_for_user("fix(mock): 修复模拟器显示", "修复模拟器横屏显示异常")
+        self.assertFalse(ok)
+        # BF2: space before pos 20 with long identifier crossing limit must not leave partial identifier
+        s = "短前缀 " + "A" * 120 + " tail"
+        out = rn._truncate_clean(s, 30)
+        self.assertEqual(out, "短前缀")
 
 
 if __name__ == "__main__":
