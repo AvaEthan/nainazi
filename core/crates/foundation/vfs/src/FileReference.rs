@@ -62,11 +62,11 @@ impl VfsPath {
     pub fn addressOnNode(address: &str, node: Option<&str>) -> Result<String, String> {
         Self::normalizeAddress(Self::localPath(address, node).unwrap_or(address))
     }
-    /// Normalizes shared workspace bindings at ingress, including legacy node prefixes.
+    /// Normalizes internal workspace bindings at ingress, including legacy node prefixes.
     pub fn workspaceBindingAddress(text: &str) -> Result<String, String> {
         let address = Self::normalizeAddress(text)?;
         let path = Self::splitNodePath(&address).map(|(_, p)| p).unwrap_or(&address);
-        if Self::relativePath(Self::workspaceCollectionPath(), path)?.is_some_and(|p| !p.is_empty()) {
+        if Self::workspaceFolderSharing(path).is_some() {
             Ok(path.to_owned())
         } else { Ok(address) }
     }
@@ -176,6 +176,14 @@ pub struct FileReference {
 }
 
 impl FileReference {
+    /// Produces a file URI for explicit directory sharing only on native-backed mounts.
+    pub fn directoryUri(&self) -> Option<String> {
+        let info = self.filesystem.fileExists(self.path.as_str()).ok()?;
+        if !info.exists || !info.isDirectory { return None; }
+        let path = FileSource::nativePath(self).ok()?;
+        url::Url::from_directory_path(path).ok().map(Into::into)
+    }
+
     /// Captures a validated virtual file without resolving it to an operating-system path.
     pub(crate) fn new(filesystem: VisualFileSystem, path: &str) -> Result<Self, String> {
         Ok(Self {
