@@ -139,6 +139,10 @@ pub struct ToolPkgFunctionHookRuntime {
     pub function: String,
     #[serde(rename = "functionSource", alias = "function_source")]
     pub functionSource: Option<String>,
+    /// Optional dispatch mode. For toolLifecycleHooks, "observe" receives notifications
+    /// only and is never invoked on the synchronous tool_call_intercept chain.
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 /// Describes one declared argument of a ToolPkg Core command.
@@ -390,6 +394,8 @@ pub struct ToolPkgRegisteredFunctionHook {
     pub function: String,
     #[serde(rename = "functionSource", alias = "function_source")]
     pub functionSource: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 /// Describes one declared argument of a registered Core command.
@@ -2214,10 +2220,17 @@ fn validateFunctionHooks(
         if function.is_empty() {
             return Err(format!("{registryName}[{index}].function is required"));
         }
+        let mode = hook.mode.as_deref().map(str::trim).filter(|m| !m.is_empty());
+        if let Some(mode) = mode {
+            if mode != "intercept" && mode != "observe" {
+                return Err(format!("{registryName}[{index}] id '{id}' has invalid mode '{mode}' (expected intercept or observe)"));
+            }
+        }
         runtimes.push(ToolPkgFunctionHookRuntime {
             id,
             function,
             functionSource: hook.functionSource.clone(),
+            mode: mode.map(str::to_string),
         });
     }
     Ok(runtimes)
@@ -3724,5 +3737,34 @@ mod installation_scope_tests {
         for scope in [serde_json::json!("workspace"), serde_json::json!("local"), serde_json::json!("SPACE"), serde_json::json!(true), serde_json::json!(1)] {
             assert!(parseToolPkgManifest(&serde_json::json!({"toolpkg_id":"scope.fixture", "main":"main.js", "installation_scope":scope}).to_string(), "manifest.json").is_err());
         }
+    }
+}
+
+
+#[cfg(test)]
+mod lifecycle_mode_tests {
+    use super::{validateFunctionHooks, ToolPkgRegisteredFunctionHook};
+
+    /// Verifies end-to-end mode passthrough from parsed registration JSON to runtime hook records
+    /// and rejects unknown mode values instead of silently treating them as intercept.
+    #[test]
+    fn lifecycle_hook_mode_is_parsed_and_validated() {
+        let obs: ToolPkgRegisteredFunctionHook = serde_json::from_str(
+            r#"{"id":"probe","function":"onLife","mode":"observe"}"#
+        ).unwrap();
+        assert_eq!(obs.mode.as_deref(), Some("observe"));
+        let runtimes = validateFunctionHooks(&[obs], "toolLifecycleHooks").unwrap();
+        assert_eq!(runtimes[0].mode.as_deref(), Some("observe"));
+
+        let default_hook = ToolPkgRegisteredFunctionHook {
+            id: "guard".into(), function: "onIntercept".into(), functionSource: None, mode: None,
+        };
+        let guard_runtimes = validateFunctionHooks(&[default_hook], "toolLifecycleHooks").unwrap();
+        assert_eq!(guard_runtimes[0].mode, None);
+
+        let bad = ToolPkgRegisteredFunctionHook {
+            id: "typo".into(), function: "fn1".into(), functionSource: None, mode: Some("observ".into()),
+        };
+        assert!(validateFunctionHooks(&[bad], "toolLifecycleHooks").is_err());
     }
 }

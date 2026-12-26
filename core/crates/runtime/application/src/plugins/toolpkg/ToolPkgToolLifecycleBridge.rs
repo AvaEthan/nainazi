@@ -106,7 +106,9 @@ impl AIToolHook for ToolLifecycleBridge {
         );
     }
 
-    /// Awaits enabled owner-isolated policies and propagates invoked failures without converting them to denials.
+    /// Awaits enabled owner-isolated interception policies and propagates invoked failures without converting them to denials.
+    /// Hooks registered with `mode: "observe"` are pure observers and are excluded from this chain
+    /// so a slow or buggy probe can never block or delay tool execution.
     fn onToolCallInterceptAsync<'a>(
         &'a self,
         tool: &'a AITool,
@@ -127,6 +129,9 @@ impl AIToolHook for ToolLifecycleBridge {
                     &manager, executionContext.as_ref(), &container.packageName,
                 )?;
                 for hook in container.toolLifecycleHooks {
+                    if !participatesInToolInterception(hook.mode.as_deref()) {
+                        continue;
+                    }
                     let mut payload = build_base_payload(tool);
                     payload["runtimeContext"] = ownerContext.clone();
                     let raw = ToolPkgPreHookTimeout::runHook(
@@ -306,6 +311,12 @@ fn deliver(runtime: &ToolPkgBridgeRuntime, eventName: &str, eventPayload: Value)
     );
 }
 
+/// Only hooks without an explicit `observe` mode participate in the synchronous interception chain.
+#[allow(non_snake_case)]
+fn participatesInToolInterception(mode: Option<&str>) -> bool {
+    mode != Some("observe")
+}
+
 /// Decodes an explicit SDK interception result and rejects malformed output rather than permitting it.
 fn decode_intercept_result(raw: Option<String>) -> Result<AIToolHookDecision, String> {
     let Some(raw) = raw else {
@@ -342,6 +353,13 @@ fn decode_intercept_result(raw: Option<String>) -> Result<AIToolHookDecision, St
 mod interception_tests {
     use super::*;
     /// Accepts the actual native void encoding without treating malformed decisions as success.
+    #[test]
+    fn observe_mode_hooks_never_participate_in_interception() {
+        assert!(!participatesInToolInterception(Some("observe")));
+        assert!(participatesInToolInterception(None));
+        assert!(participatesInToolInterception(Some("intercept")));
+    }
+
     #[test]
     fn permits_native_void_interception_results() {
         for raw in [None, Some(String::new()), Some("null".to_string()), Some(r#"{"action":"allow"}"#.to_string())] {

@@ -1,6 +1,8 @@
 use crate::data::preferences::ApiPreferences::ApiPreferences;
 use operit_host_api::TimeUtils::currentTimeMillis;
-use operit_tools::tools::packTool::RuntimePackageManager::RuntimePackageManager;
+use operit_tools::tools::packTool::RuntimePackageManager::{
+    toolPkgHookTimeoutPolicy, RuntimePackageManager, ToolPkgHookTimeoutPolicy,
+};
 
 use std::collections::HashMap;
 use tokio::sync::Mutex;
@@ -55,7 +57,8 @@ impl ToolPkgPreHookTimeout {
         }
     }
 
-    /// Executes a hook under its stage policy and propagates notified deadline failures.
+    /// Executes a hook under its stage policy. Non-critical timeouts degrade to a skip (None)
+    /// instead of aborting the chat; interception timeouts fail only the single tool call.
     pub async fn runHook(
         budget: Option<&Self>,
         manager: &RuntimePackageManager,
@@ -67,11 +70,15 @@ impl ToolPkgPreHookTimeout {
         functionSource: Option<&str>,
         payload: serde_json::Value,
     ) -> Result<Option<String>, String> {
+        let policy = toolPkgHookTimeoutPolicy(stage);
         match budget {
             Some(budget) => {
-                let timeout = budget
-                    .remainingMillis(packageName, 0).await
-                    .ok_or_else(|| manager.reportToolPkgHookTimeout(packageName, hookId, stage))?;
+                let timeout = match budget.remainingMillis(packageName, 0).await {
+                    Some(timeout) => timeout,
+                    None => {
+                        return Self::handleTimeout(manager, packageName, hookId, stage, policy);
+                    }
+                };
                 let started = currentTimeMillis();
                 let result = manager
                     .runToolPkgMainHookWithTimeoutMillis(
@@ -87,15 +94,21 @@ impl ToolPkgPreHookTimeout {
                         None,
                         timeout,
                     )
-                    .await?;
+                    .await;
                 let elapsed = currentTimeMillis().saturating_sub(started).max(0) as u64;
-                if budget.remainingMillis(packageName, elapsed).await.is_none() {
-                    return Err(manager.reportToolPkgHookTimeout(packageName, hookId, stage));
+                // Only treat as a fresh timeout when the hook actually produced a mutation
+                // (Ok(Some(_))) after exceeding its budget. Inner timeouts already handled by
+                // RuntimePackageManager return Ok(None) (skip) or Err (fail-closed/strict),
+                // so checking only Ok(Some(_)) avoids duplicate Toast notifications.
+                if budget.remainingMillis(packageName, elapsed).await.is_none()
+                    && matches!(result, Ok(Some(_)))
+                {
+                    return Self::handleTimeout(manager, packageName, hookId, stage, policy);
                 }
-                Ok(result)
+                resolve_hook_result_with_policy(manager, packageName, hookId, stage, policy, result)
             }
             None => {
-                manager
+                let result = manager
                     .runToolPkgMainHook(
                         packageName,
                         functionName,
@@ -108,10 +121,35 @@ impl ToolPkgPreHookTimeout {
                         None,
                         None,
                     )
-                    .await
+                    .await;
+                resolve_hook_result_with_policy(manager, packageName, hookId, stage, policy, result)
             }
         }
     }
+
+    /// Converts a timeout outcome into the stage's non-blocking or strict behavior.
+    fn handleTimeout(
+        manager: &RuntimePackageManager,
+        packageName: &str,
+        hookId: &str,
+        stage: &str,
+        policy: ToolPkgHookTimeoutPolicy,
+    ) -> Result<Option<String>, String> {
+        match policy {
+            ToolPkgHookTimeoutPolicy::NonBlockingSkip => {
+                manager.reportToolPkgHookTimeoutSkipped(packageName, hookId, stage);
+                Ok(None)
+            }
+            ToolPkgHookTimeoutPolicy::ToolCallFailClosed => Err(
+                manager.reportToolPkgInterceptTimeoutFailure(packageName, hookId, stage),
+            ),
+            ToolPkgHookTimeoutPolicy::StrictAbort => {
+                Err(manager.reportToolPkgHookTimeout(packageName, hookId, stage))
+            }
+        }
+    }
+
+    // Result resolution is delegated to resolve_hook_result_with_policy below.
 
     /// Deducts only the current invocation. Never hold the lock across plugin execution.
     async fn remainingMillis(&self, package: &str, elapsed: u64) -> Option<u64> {
@@ -125,11 +163,74 @@ impl ToolPkgPreHookTimeout {
     }
 }
 
+/// Pure policy decision for a completed hook result. Only NonBlockingSkip degrades Err into Ok(None);
+/// ToolCallFailClosed and StrictAbort (including inner TOOLPKG_BEFORE_HOOK_TIMEOUT errors) always return Err.
+#[allow(non_snake_case)]
+fn resolveHookResultByPolicy(
+    policy: ToolPkgHookTimeoutPolicy,
+    result: Result<Option<String>, String>,
+) -> Result<Option<String>, String> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) if policy == ToolPkgHookTimeoutPolicy::NonBlockingSkip => {
+            let _ = error;
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Logs non-critical skips and applies the pure policy decision.
+#[allow(non_snake_case)]
+fn resolve_hook_result_with_policy(
+    _manager: &RuntimePackageManager,
+    packageName: &str,
+    hookId: &str,
+    stage: &str,
+    policy: ToolPkgHookTimeoutPolicy,
+    result: Result<Option<String>, String>,
+) -> Result<Option<String>, String> {
+    if let Err(error) = &result {
+        if policy == ToolPkgHookTimeoutPolicy::NonBlockingSkip {
+            operit_util::AppLogger::w(
+                "ToolPkgPreHook",
+                &format!("Skipping plugin hook {packageName}:{hookId} on stage {stage} after failure: {error}"),
+            );
+        }
+    }
+    resolveHookResultByPolicy(policy, result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::ToolPkgPreHookTimeout;
 
     /// Keeps after-event notifications and custom notification stages outside the before-hook deadline policy.
+    /// Inner JS-engine timeout errors (TOOLPKG_BEFORE_HOOK_TIMEOUT: ...) must NEVER be swallowed
+    /// into Ok(None) on guardrail or strict lifecycle stages, or intercepts would fail open.
+    #[test]
+    fn inner_timeout_errors_propagate_for_fail_closed_and_strict_stages() {
+        let timeout_err = Err("TOOLPKG_BEFORE_HOOK_TIMEOUT: guard timed out".to_string());
+        assert!(resolveHookResultByPolicy(ToolPkgHookTimeoutPolicy::ToolCallFailClosed, timeout_err.clone()).is_err());
+        assert!(resolveHookResultByPolicy(ToolPkgHookTimeoutPolicy::StrictAbort, timeout_err).is_err());
+        assert_eq!(
+            resolveHookResultByPolicy(ToolPkgHookTimeoutPolicy::NonBlockingSkip, Err("TOOLPKG_BEFORE_HOOK_TIMEOUT: prompt timed out".into())),
+            Ok(None)
+        );
+        assert!(resolveHookResultByPolicy(ToolPkgHookTimeoutPolicy::ToolCallFailClosed, Err("script crash".into())).is_err());
+    }
+
+    #[test]
+    fn timeout_policy_classifies_chat_enhancements_vs_guards_vs_lifecycle() {
+        assert_eq!(toolPkgHookTimeoutPolicy("filter_tool_call_tools"), ToolPkgHookTimeoutPolicy::NonBlockingSkip);
+        assert_eq!(toolPkgHookTimeoutPolicy("before_send_to_model"), ToolPkgHookTimeoutPolicy::NonBlockingSkip);
+        assert_eq!(toolPkgHookTimeoutPolicy("before_finalize_prompt"), ToolPkgHookTimeoutPolicy::NonBlockingSkip);
+        assert_eq!(toolPkgHookTimeoutPolicy("submit_requested"), ToolPkgHookTimeoutPolicy::NonBlockingSkip);
+        assert_eq!(toolPkgHookTimeoutPolicy("tool_call_intercept"), ToolPkgHookTimeoutPolicy::ToolCallFailClosed);
+        assert_eq!(toolPkgHookTimeoutPolicy("before_create"), ToolPkgHookTimeoutPolicy::StrictAbort);
+        assert_eq!(toolPkgHookTimeoutPolicy("before_history_truncate"), ToolPkgHookTimeoutPolicy::StrictAbort);
+    }
+
     #[test]
     fn notification_stages_do_not_create_deadlines() {
         for stage in [

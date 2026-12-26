@@ -1963,6 +1963,7 @@ mod tests {
                 runtime.messageProcessingPlugins.push(crate::toolpkg::ToolPkgParser::ToolPkgFunctionHookRuntime {
                     id: "display".into(), function: "display".into(),
                     functionSource: Some("x".repeat(128 * 1024)),
+                    mode: None,
                 });
                 containers.insert(runtime.packageName.clone(), runtime);
             }

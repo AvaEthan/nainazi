@@ -1,5 +1,12 @@
 # ToolPkg 格式说明文档
 
+> **前置 Hook 超时与降级强规则（nainazi 分支现行契约）**
+> - **非关键增强类 Hook 超时不会终止对话**：`filter_tool_call_tools`、`filter_tool_prompt_items`、`build_tool_prompt`、`before_send_to_model`、`before_finalize_prompt`、`before_prepare_history`、`submit_requested`、消息展示转换与摘要 Hook 超时时，系统会跳过本次该插件结果并继续对话（Toast 通知用户）。
+> - **工具拦截 `tool_call_intercept` 超时会单次拦截本次工具调用**（绝不静默放行以绕过沙箱），并把「请重试该工具调用」返回给模型，**不会中断整轮对话**。如果你是模型且看到工具返回该超时错误，直接重试原工具调用即可。
+> - **数据一致性阶段 `before_create` / `before_history_truncate` 超时仍会严格报错终止该操作**，防止扩展数据缺失或历史截断不一致。
+> - **插件开发者必须让 Hook 轻量极速**：Hook 内禁止同步执行耗时网络请求或大文件 IO；耗时工作放进后台任务。插件代码抛异常或超时是插件故障，不应由用户对话买单。
+> - **生命周期 Hook 声明 `mode`（Nova 扩展）**：纯记录/探针/状态观察用 `ToolPkg.registerToolLifecycleHook({ id, function, mode: "observe" })`，**完全不进入 `tool_call_intercept` 拦截链**，永不拦截或拖慢工具调用；只有真正返回 `{action:"block"}` 的护栏才省略 `mode`（默认 `"intercept"`）。导入本地 `.toolpkg` 时路径写 `/virtual/android/sdcard/...`（`/sdcard/...` 会被映射到插件私有目录）。
+
 ## 1. 简介
 
 开发、路径核验、安装、同 ID 更新和发布的当前流程见 [插件创作流程](./PLUGIN_CREATION_WORKFLOW.md)。本指南中的包名和目录树是格式示例，具体 API 以 Operit 插件开发套件 的当前版本 `types/` 为准。

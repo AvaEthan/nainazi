@@ -438,6 +438,7 @@ mod tests {
                 id: "creation".to_string(),
                 function: "beforeCreate".to_string(),
                 functionSource: None,
+                mode: None,
             }],
             ..Default::default()
         }
@@ -530,6 +531,7 @@ mod tests {
                 id: "another".to_string(),
                 function: "other".to_string(),
                 functionSource: None,
+                mode: None,
             });
         assert_eq!(
             collectLifecycleHooks(&[duplicate]).unwrap_err(),

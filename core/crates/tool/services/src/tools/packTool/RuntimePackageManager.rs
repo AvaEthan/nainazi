@@ -4763,6 +4763,18 @@ impl RuntimePackageManager {
         notifyToolPkgHookTimeout(&self.context, packageName, hookId, event)
     }
 
+    /// Reports an optional pre-hook timeout through Toast and logs without failing the host chat turn.
+    #[allow(non_snake_case)]
+    pub fn reportToolPkgHookTimeoutSkipped(&self, packageName: &str, hookId: &str, event: &str) -> String {
+        notifyToolPkgHookTimeoutSkipped(&self.context, packageName, hookId, event)
+    }
+
+    /// Builds a single-tool fail-closed error for a timed-out interception hook (keeps the chat alive).
+    #[allow(non_snake_case)]
+    pub fn reportToolPkgInterceptTimeoutFailure(&self, packageName: &str, hookId: &str, event: &str) -> String {
+        toolPkgInterceptTimeoutFailure(&self.context, packageName, hookId, event)
+    }
+
     /// Runs a main hook exported by a ToolPkg container.
     pub fn runToolPkgMainHook(
         &self,
@@ -4853,15 +4865,21 @@ impl RuntimePackageManager {
                     if error.kind
                         == operit_plugin_sdk::execution_result::JsExecutionErrorKind::Timeout =>
                 {
-                    Err(manager.reportToolPkgHookTimeout(
-                        &packageName,
-                        &hookId.ok_or_else(|| {
-                            format!(
-                                "Timed before hook {packageName}:{timedFunction} has no Hook ID"
-                            )
-                        })?,
-                        &timedEvent,
-                    ))
+                    let hookId = hookId.unwrap_or_else(|| timedFunction.clone());
+                    match toolPkgHookTimeoutPolicy(&timedEvent) {
+                        ToolPkgHookTimeoutPolicy::NonBlockingSkip => {
+                            manager.reportToolPkgHookTimeoutSkipped(&packageName, &hookId, &timedEvent);
+                            Ok(None)
+                        }
+                        ToolPkgHookTimeoutPolicy::ToolCallFailClosed => Err(
+                            manager.reportToolPkgInterceptTimeoutFailure(
+                                &packageName, &hookId, &timedEvent,
+                            ),
+                        ),
+                        ToolPkgHookTimeoutPolicy::StrictAbort => Err(
+                            manager.reportToolPkgHookTimeout(&packageName, &hookId, &timedEvent),
+                        ),
+                    }
                 }
                 Err(error) => Err(error.to_string()),
             }
@@ -5896,6 +5914,7 @@ mod public_api_selection_tests {
             id: name.to_string(),
             function: function.to_string(),
             functionSource: None,
+            mode: None,
         }
     }
 
@@ -6184,7 +6203,106 @@ pub(crate) fn openComposeDslSessionForContext(
     Ok(id)
 }
 
-/// Publishes a before-hook deadline failure and preserves presentation errors in the returned failure.
+/// Failure policy for a ToolPkg hook stage when its per-plugin deadline is exhausted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolPkgHookTimeoutPolicy {
+    /// Optional prompt/input/display enhancement: skip this plugin for this dispatch and keep the chat running.
+    NonBlockingSkip,
+    /// Tool-call guard rail (sandbox/coach intercept): never allow silently, fail only this tool call so the model retries.
+    ToolCallFailClosed,
+    /// Data-consistency lifecycle transition: abort the operation so partial state is never committed.
+    StrictAbort,
+}
+
+/// Classifies a hook stage by blast radius so plugin slowness cannot kill unrelated chat turns.
+#[allow(non_snake_case)]
+pub fn toolPkgHookTimeoutPolicy(stage: &str) -> ToolPkgHookTimeoutPolicy {
+    match stage {
+        "before_create" | "before_history_truncate" => ToolPkgHookTimeoutPolicy::StrictAbort,
+        "tool_call_intercept" => ToolPkgHookTimeoutPolicy::ToolCallFailClosed,
+        _ => ToolPkgHookTimeoutPolicy::NonBlockingSkip,
+    }
+}
+
+/// Formats the user-facing Toast message for a timed-out hook according to its policy.
+#[allow(non_snake_case)]
+fn toolPkgHookTimeoutToastMessage(
+    packageName: &str,
+    hookId: &str,
+    event: &str,
+    policy: ToolPkgHookTimeoutPolicy,
+) -> String {
+    match policy {
+        ToolPkgHookTimeoutPolicy::NonBlockingSkip =>
+            format!("前置插件「{packageName}:{hookId}」响应超时（{event}），本次已跳过该插件，不影响对话。"),
+        ToolPkgHookTimeoutPolicy::ToolCallFailClosed =>
+            format!("安全拦截插件「{packageName}:{hookId}」响应超时（{event}），本次工具调用已拦截未执行，对话继续。"),
+        ToolPkgHookTimeoutPolicy::StrictAbort =>
+            format!("前置插件「{packageName}:{hookId}」响应超时（{event}），本次 Hook 已终止。"),
+    }
+}
+
+/// Delivers a timeout notice through Toast (or logs when Toast is unavailable) and returns the canonical error text.
+#[allow(non_snake_case)]
+fn publishToolPkgHookTimeout(
+    context: &HostManager,
+    packageName: &str,
+    hookId: &str,
+    event: &str,
+    policy: ToolPkgHookTimeoutPolicy,
+) -> String {
+    let message = toolPkgHookTimeoutToastMessage(packageName, hookId, event, policy);
+    if policy == ToolPkgHookTimeoutPolicy::NonBlockingSkip {
+        AppLogger::w("ToolPkgHookTimeout", &message);
+    } else {
+        AppLogger::e("ToolPkgHookTimeout", &message);
+    }
+    if let Some(toastHost) = context.toastHost.as_ref() {
+        if let Err(error) = toastHost.toast(&message) {
+            AppLogger::w("ToolPkgHookTimeout", &format!("超时提示显示失败：{error}"));
+        }
+    }
+    format!("TOOLPKG_BEFORE_HOOK_TIMEOUT: {message}")
+}
+
+/// Reports a non-critical before-hook timeout as an observable skip rather than a chat-killing failure.
+#[allow(non_snake_case)]
+pub fn notifyToolPkgHookTimeoutSkipped(
+    context: &HostManager,
+    packageName: &str,
+    hookId: &str,
+    event: &str,
+) -> String {
+    publishToolPkgHookTimeout(
+        context,
+        packageName,
+        hookId,
+        event,
+        ToolPkgHookTimeoutPolicy::NonBlockingSkip,
+    )
+}
+
+/// Reports a fail-closed tool interception timeout with an explicit retry instruction for the model.
+#[allow(non_snake_case)]
+pub fn toolPkgInterceptTimeoutFailure(
+    context: &HostManager,
+    packageName: &str,
+    hookId: &str,
+    event: &str,
+) -> String {
+    let notice = publishToolPkgHookTimeout(
+        context,
+        packageName,
+        hookId,
+        event,
+        ToolPkgHookTimeoutPolicy::ToolCallFailClosed,
+    );
+    format!(
+        "{notice}\n工具执行已被安全拦截钩子超时策略拦截（未实际运行该工具，未绕过任何沙箱/权限规则）。请直接重试调用该工具，或检查插件「{packageName}」是否响应缓慢。提示：纯记录/监控类插件若误用了拦截注册，可在 registerToolLifecycleHook 中声明 mode: \"observe\" 脱离拦截链。"
+    )
+}
+
+/// Publishes a strict before-hook timeout (lifecycle/data-consistency stages only).
 #[allow(non_snake_case)]
 fn notifyToolPkgHookTimeout(
     context: &HostManager,
@@ -6192,53 +6310,80 @@ fn notifyToolPkgHookTimeout(
     hookId: &str,
     event: &str,
 ) -> String {
-    let message =
-        format!("前置插件「{packageName}:{hookId}」响应超时（{event}），本次 Hook 已终止。");
-    AppLogger::e("ToolPkgHookTimeout", &message);
-    let notification = context
-        .toastHost
-        .as_ref()
-        .ok_or_else(|| "Frontend Toast host is unavailable".to_string())
-        .and_then(|host| host.toast(&message).map_err(|error| error.to_string()));
-    match notification {
-        Ok(()) => format!("TOOLPKG_BEFORE_HOOK_TIMEOUT: {message}"),
-        Err(error) => format!("TOOLPKG_BEFORE_HOOK_TIMEOUT: {message} 超时提示显示失败：{error}"),
-    }
+    publishToolPkgHookTimeout(
+        context,
+        packageName,
+        hookId,
+        event,
+        ToolPkgHookTimeoutPolicy::StrictAbort,
+    )
 }
 
 #[cfg(test)]
 mod hook_timeout_notification_tests {
     use super::*;
 
-    /// Presents the exact owner and stage while returning the same terminal timeout to the caller.
+    /// Optional prompt/tool-list/input stages degrade to a skip instead of aborting the chat request.
     #[test]
-    fn before_hook_timeout_is_presented_and_propagated() {
+    fn non_blocking_stage_timeout_skips_without_error() {
+        assert_eq!(
+            toolPkgHookTimeoutPolicy("filter_tool_call_tools"),
+            ToolPkgHookTimeoutPolicy::NonBlockingSkip
+        );
+        assert_eq!(
+            toolPkgHookTimeoutPolicy("before_send_to_model"),
+            ToolPkgHookTimeoutPolicy::NonBlockingSkip
+        );
+        assert_eq!(
+            toolPkgHookTimeoutPolicy("before_finalize_prompt"),
+            ToolPkgHookTimeoutPolicy::NonBlockingSkip
+        );
+        assert_eq!(
+            toolPkgHookTimeoutPolicy("prepare_display"),
+            ToolPkgHookTimeoutPolicy::NonBlockingSkip
+        );
+        assert_eq!(
+            toolPkgHookTimeoutPolicy("submit_requested"),
+            ToolPkgHookTimeoutPolicy::NonBlockingSkip
+        );
+
         let messages = Arc::new(Mutex::new(Vec::new()));
         let received = messages.clone();
         let context = HostManager::new().withToastHost(Arc::new(move |message: &str| {
             received.lock().unwrap().push(message.to_string());
             Ok(())
         }));
-        let error =
-            notifyToolPkgHookTimeout(&context, "bridge.wechat", "before-send", "submit_requested");
+        notifyToolPkgHookTimeoutSkipped(&context, "com.operit.plan_mode_bundle", "plan_mode_tool_prompt", "filter_tool_call_tools");
         let messages = messages.lock().unwrap();
-        assert_eq!(messages.as_slice(), ["前置插件「bridge.wechat:before-send」响应超时（submit_requested），本次 Hook 已终止。"]);
-        assert_eq!(
-            error,
-            format!("TOOLPKG_BEFORE_HOOK_TIMEOUT: {}", messages[0])
-        );
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("本次已跳过该插件，不影响对话"));
     }
 
-    /// Propagates a failed presenter instead of claiming that a timeout notice was displayed.
+    /// Interception guards fail closed for that single tool call and never silently allow execution.
     #[test]
-    fn before_hook_timeout_preserves_presentation_failure() {
-        let context = HostManager::new().withToastHost(Arc::new(|_message: &str| {
-            Err(operit_host_api::HostError::new("toast channel closed"))
-        }));
-        let error =
-            notifyToolPkgHookTimeout(&context, "bridge.wechat", "before-send", "submit_requested");
+    fn tool_intercept_timeout_fails_closed_for_this_call_only() {
+        assert_eq!(
+            toolPkgHookTimeoutPolicy("tool_call_intercept"),
+            ToolPkgHookTimeoutPolicy::ToolCallFailClosed
+        );
+        let context = HostManager::new();
+        let error = toolPkgInterceptTimeoutFailure(&context, "tsbx", "sbx_gate", "tool_call_intercept");
+        assert!(error.contains("未绕过任何沙箱"));
+        assert!(error.contains("请直接重试调用该工具"));
+    }
+
+    /// Data-consistency lifecycle stages keep aborting on timeout.
+    #[test]
+    fn data_consistency_stage_timeout_stays_strict() {
+        assert_eq!(toolPkgHookTimeoutPolicy("before_create"), ToolPkgHookTimeoutPolicy::StrictAbort);
+        assert_eq!(
+            toolPkgHookTimeoutPolicy("before_history_truncate"),
+            ToolPkgHookTimeoutPolicy::StrictAbort
+        );
+        let context = HostManager::new();
+        let error = notifyToolPkgHookTimeout(&context, "bridge.wechat", "before-create", "before_create");
         assert!(error.starts_with("TOOLPKG_BEFORE_HOOK_TIMEOUT: "));
-        assert!(error.ends_with("超时提示显示失败：toast channel closed"));
+        assert!(error.contains("本次 Hook 已终止"));
     }
 }
 

@@ -95,3 +95,35 @@ A string result replaces `summaryPrompt` at either before stage and
 `summaryResult` at `after_generate_summary`. Empty strings are accepted as
 explicit replacements; the normal summary-content validation still applies to
 the final result. Return `null` or `undefined` to leave the summary unchanged.
+
+## Hook deadlines and non-blocking timeout policy
+
+Before-action hooks run with a per-plugin time budget (default 4 seconds, configurable
+from 1 to 60 seconds in API preferences). Timeouts are handled according to the hook's
+blast radius rather than aborting the whole chat turn:
+
+| Hook stage category | Examples | On timeout |
+| --- | --- | --- |
+| Prompt, tool-list, input, display and summary enhancements | `filter_tool_call_tools`, `filter_tool_prompt_items`, `build_tool_prompt`, `before_send_to_model`, `before_finalize_prompt`, `before_prepare_history`, `submit_requested`, `prepare_display`, `before_display` | **Non-blocking skip**: the timed-out plugin's result is ignored (`Ok(None)`), the remaining hooks keep running and the model request proceeds. A toast notice is shown to the user. Plugin script crashes on these stages are also skipped with a warning log. |
+| Tool-call interception guards (`tool_call_intercept`, hooks without `mode: "observe"`) | Sandbox guards, safety/UX intercept hooks | **Fail closed for this single tool call**: the guarded tool is NOT executed (never silently bypassed), and a failure result with a retry instruction is returned to the model for that tool call only. The conversation itself continues. |
+| Data-consistency lifecycle stages | `before_create`, `before_history_truncate` | **Strict abort**: returns `TOOLPKG_BEFORE_HOOK_TIMEOUT` and stops the operation to avoid committing partial or inconsistent state. |
+
+Presentation hooks (`chat_response`) that fail or time out skip the presenter result for
+that invocation and fall back to plain text bubbles; the underlying model reply is not
+aborted.
+
+Keep hooks fast and side-effect-light. Never perform synchronous network or heavy file I/O
+inside a before hook; schedule background work instead. Hook timeouts do not mean the
+plugin's `block` action is ignored — explicit plugin `block` decisions are always honored.
+
+
+### Observe-only lifecycle hooks (`mode: "observe"`)
+
+`ToolPkg.registerToolLifecycleHook({ id, function, mode })` accepts an optional `mode` (Nova extension):
+
+- Omitting `mode` (or `"intercept"`) keeps full lifecycle delivery **and** synchronous `tool_call_intercept` participation. Timeout or uncaught failure on `tool_call_intercept` fails closed for that single tool call (`ToolCallFailClosed`) — reserve this for real guardrails (sandbox, permission gate, review read-only guard).
+- `mode: "observe"` delivers tool lifecycle notifications asynchronously (`scheduleToolPkgNotification`) and **excludes the hook from `tool_call_intercept` entirely**. A slow, stuck, or crashing probe/logger can therefore never intercept a tool call, consume interception budget, or trigger a `FailClosed` tool failure.
+
+Use `mode: "observe"` for tool probes (`probe`), activity/evidence trackers, analytics, and UI badges. Keep default mode only when returning `{ action: "block", reason }`.
+
+Non-blocking skip (`Ok(None)`) never terminates the chat session: all remaining hooks in the chain still run. For history externalizers (e.g. `ctx_ledger`), `before_send_to_model` timeout means the model receives this turn's un-slimmed history, and summary hook timeout falls back to the host default summary — never data loss or session abort. Data-mutating lifecycle boundaries (`before_create`, `before_history_truncate`) stay `StrictAbort` so partial state is never committed.

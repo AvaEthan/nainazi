@@ -4112,6 +4112,12 @@ export namespace ToolPkg {
      * Provides the callback invoked for this tool lifecycle hook registration.
      */
     function: ToolLifecycleHookHandler;
+    /**
+     * Optional dispatch mode: omit or "intercept" to run on the tool interception chain
+     * (fail-closed on timeout), or "observe" to receive asynchronous notifications only
+     * and never intercept or block tool calls (recommended for probes and loggers).
+     */
+    mode?: string;
   }
 
   /**
