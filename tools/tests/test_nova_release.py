@@ -21,6 +21,13 @@ import stage_nova_release_assets as stage
 
 
 class NovaReleaseTests(unittest.TestCase):
+    def setUp(self):
+        # Release note formatting is unit-tested separately; keep verify tests offline and fast.
+        import release_notes as rn
+        patcher = patch.object(rn, "resolve_previous_base", return_value=(None, ""))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_sdk_patch_is_pinned_idempotent_and_rejects_drift(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -117,9 +124,9 @@ class NovaReleaseTests(unittest.TestCase):
                   patch.dict(os.environ, {"ANDROID_HOME": str(root)}),
                   patch.object(verify, "DIST_DIR", dist), patch.object(verify, "REPO_ROOT", root),
                   patch.object(verify.subprocess, "run", side_effect=run_analyzer),
-                  patch.object(verify.subprocess, "check_output", side_effect=[
-                      commit + "\n",
-                      "fix: fixture subject\n\n## Changelog\n\nFixture change summary.\n"]),
+                  patch.object(verify.subprocess, "check_output", side_effect=lambda args, **kw: (
+                      commit + "\n" if "rev-parse" in args else
+                      (commit + "\x1ffix: fixture subject\x1f\n\n## Changelog\n\nFixture change summary.\n\nCo-authored-by: someone <a@b>\x1e" if "log" in args else ""))),
                   patch.object(verify, "ensure_android_signing", return_value=fingerprint),
                   patch.object(verify, "verify_android_release_signatures") as signatures,
                   patch.object(verify, "prepare_nova_flutter_sdk", return_value="c" * 64),
@@ -131,8 +138,12 @@ class NovaReleaseTests(unittest.TestCase):
                 self.assertEqual(record["applicationId"], "app.operit.test")
                 self.assertEqual(record["versionCode"], 2080)
                 self.assertEqual(record["sha256"], hashlib.sha256(apk.read_bytes()).hexdigest())
-                self.assertIn("AvaEthan/nainazi", (dist / "nova-release-notes.md").read_text(encoding="utf-8"))
-                self.assertIn("Fixture change summary.", (dist / "nova-release-notes.md").read_text(encoding="utf-8"))
+                notes_text = (dist / "nova-release-notes.md").read_text(encoding="utf-8")
+                self.assertIn("AvaEthan/nainazi", notes_text)
+                self.assertIn("Fixture change summary.", notes_text)
+                self.assertNotIn("Co-authored-by:", notes_text)
+                self.assertIn("## 本次更新详情", notes_text)
+                self.assertIn("<summary>版本与构建信息", notes_text)
                 self.assertEqual((dist / "SHA256SUMS").read_text(encoding="utf-8"), record["sha256"] + "  " + apk.name + "\n")
                 for invalid in (xml.replace(b"2080", b"4080"), b"<manifest"):
                     payload = invalid
@@ -245,6 +256,98 @@ class NovaReleaseTests(unittest.TestCase):
         self.assertIn("OPERIT_RELEASE_VERSION: ${{ steps.nova_version.outputs.tag_version }}", text)
         self.assertIn("tag_name: v${{ steps.nova_assets.outputs.tag_version }}", text)
         self.assertIn("from stage_nova_release_assets import tag_version", text)
+
+
+class ReleaseNotesStructuredTests(unittest.TestCase):
+    def test_extract_changelog_stops_at_next_heading_and_trailers(self):
+        import release_notes as rn
+        msg = "fix(term): subject\n\n## Changelog\n\n修复了死会话泄漏问题\n\n## 测试\n跑了 30 个测试\n\nCo-authored-by: Bot <bot@x.com>\n"
+        self.assertEqual(rn.extract_changelog(msg), "修复了死会话泄漏问题")
+        msg2 = "fix(x): fallback subject\n\nCo-authored-by: Bot <bot@x.com>"
+        self.assertEqual(rn.extract_changelog(msg2), "")
+
+    def test_classify_groups_terminal_feature_fix_and_ci(self):
+        import release_notes as rn
+        self.assertEqual(rn.classify("fix(terminal): reuse dead session", "PTY EOF"), "terminal")
+        self.assertEqual(rn.classify("ci(quick-gate): export NDK CC", "cross-check"), "build")
+        self.assertEqual(rn.classify("feat(update): add mirror", "新增镜像源"), "feature")
+        self.assertEqual(rn.classify("fix(chat): ticker leak", "修复计时器泄漏"), "fix")
+
+    def test_incremental_notes_include_structured_changelog_not_bare_runs(self):
+        import release_notes as rn
+        head = "d8534925d7f602a50c0b7b2f016b2565fbc0433d"
+        raw = head + "\x1ffix(terminal): fix PTY nonce\x1f\n## Changelog\n\n修复终端哨兵\x1e\n"
+        with patch.object(rn, "resolve_previous_base", return_value=("a" * 40, "2.0.0-rc.3.b2087.58")), \
+             patch.object(rn, "run_git", side_effect=lambda args, cwd=None: head if "rev-parse" in args else raw):
+            text = rn.build_incremental_release_notes(["51959687906"], "2.0.0-rc.3")
+        self.assertIn("修复终端哨兵", text)
+        self.assertIn("🖥️ 终端与后台", text)
+        self.assertIn("https://github.com/AvaEthan/nainazi/actions/runs/51959687906", text)
+        self.assertTrue(text.startswith("## 本次更新详情"))
+
+    def test_collect_commits_real_git_range_and_changelog_categorization(self):
+        import subprocess
+        import release_notes as rn
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@t"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+            def commit(msg):
+                subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", msg], cwd=repo, check=True)
+                return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            base = commit("chore: base\n\n## Changelog\n\nbase line")
+            subprocess.run(["git", "tag", "v2.0.0-rc.2.b2087.10"], cwd=repo, check=True)
+            commit("feat(update): 新增结构化更新日志\n\n## Changelog\n\n弹窗按分类展示更新内容\n\nCo-authored-by: X <x@y>")
+            commit("fix(terminal): 修复死会话复用")  # no changelog -> subject fallback
+            head = commit("ci(quick-gate): export NDK flags")
+            base_got, label = rn.resolve_previous_base(head, repo)
+            self.assertEqual(base_got, base)
+            self.assertEqual(label, "2.0.0-rc.2.b2087.10")
+            commits, bsha, plabel = rn.collect_commits(head, repo)
+            self.assertEqual(bsha, base)
+            self.assertEqual(len(commits), 3)
+            md = rn.format_changelog_markdown(commits, plabel)
+            self.assertIn("### ✨ 功能与体验", md)
+            self.assertIn("弹窗按分类展示更新内容", md)
+            self.assertNotIn("Co-authored-by", md)
+            self.assertIn("### 🖥️ 终端与后台", md)
+            self.assertIn("修复死会话复用", md)
+            with patch.object(rn, "resolve_previous_base", return_value=(base, "2.0.0-rc.2.b2087.10")):
+                full = rn.build_full_release_notes(build_number=11, head_sha=head, digest="d"*64, signer="s"*64, run_url="https://ci/1", repo_root=repo)
+            self.assertIn("<details>", full)
+            self.assertIn("全部提交记录（3 个 commit）", full)
+            self.assertIn("d"*64, full)
+
+
+    def test_resolve_previous_base_propagates_git_and_api_failures(self):
+        import subprocess
+        import release_notes as rn
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@t"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "base"], cwd=repo, check=True)
+            base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            subprocess.run(["git", "tag", "v2.0.0-rc.3.b2087.1"], cwd=repo, check=True)
+            with self.assertRaises(RuntimeError):
+                rn._is_ancestor(base, "f" * 40, repo)
+            subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "feat: next"], cwd=repo, check=True)
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            subprocess.run(["git", "tag", "v9.9.9-branch"], cwd=repo, check=True)
+            with patch.object(rn, "_http_get_json", return_value=[]):
+                bsha, label = rn.resolve_previous_base(head, repo)
+            self.assertEqual((bsha, label), (base, "2.0.0-rc.3.b2087.1"))
+            subprocess.run(["git", "checkout", "-q", "--orphan", "orphan"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "orphan"], cwd=repo, check=True)
+            orphan_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            with patch.object(rn, "_http_get_json", side_effect=OSError("network down")):
+                with self.assertRaises(OSError):
+                    rn.resolve_previous_base(orphan_head, repo)
+            with patch.object(rn, "_http_get_json", return_value=[{"tag_name": "v2.0.0-rc.3.b2087.99", "draft": False}]):
+                with self.assertRaises(RuntimeError):
+                    rn.resolve_previous_base(orphan_head, repo)
 
 
 if __name__ == "__main__":

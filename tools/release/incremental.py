@@ -97,8 +97,15 @@ def publish_runs(run_ids: list[str], dist: Path, retained: int, draft: bool,
             bases += download_bases(ROOT / "tools/release/work/incremental-bases", retained)
         prepare(dist, bases)
     retain(dist, history_root)
-    notes = "Build runs:\n" + "\n".join(
-        f"- https://github.com/{SOURCE_REPO}/actions/runs/{run_id}" for run_id in run_ids)
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "nova_release_notes", ROOT / "tools/build_scripts/release_notes.py"
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Cannot load release_notes.py generator")
+    release_notes_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(release_notes_mod)
+    notes = release_notes_mod.build_incremental_release_notes(run_ids, release_version(), repo_root=ROOT)
     if patch_only:
         return publish(dist, PATCH_REPO, draft, notes, revision, patch_only=True)
     results = []

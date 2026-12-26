@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""Structured release notes for Nova prereleases and formal releases.
+
+Produces human-first categorized changelog entries from the commit range since
+the previous release tag, keeping build/signing provenance inside collapsed
+<details> blocks so the in-app update dialog can render clean structured items.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import urllib.request
+
+REPO_SLUG = "AvaEthan/nainazi"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+UPSTREAM_BASELINE = "28e7c884202e76bbf2105983ce7ddb51a96e9e85"
+
+CATEGORY_ORDER = [
+    "terminal",   # 终端与后台稳定
+    "feature",    # 功能与体验
+    "fix",        # 问题修复
+    "build",      # 构建与 CI
+]
+CATEGORY_TITLES = {
+    "terminal": "🖥️ 终端与后台",
+    "feature": "✨ 功能与体验",
+    "fix": "🐛 问题修复",
+    "build": "⚙️ 构建与 CI",
+}
+
+# Internal CI tuning / test-only subjects grouped under build rather than polluting user-facing features.
+_BUILD_PREFIXES = ("ci(", "ci:", "test(", "test:", "chore(ci", "build(", "build:")
+_TERMINAL_HINTS = (
+    "pty", "proot", "terminal", "shell", "keep-screen", "keepalive", "keep-alive",
+    "screen-on", "屏幕", "亮屏", "终端", "孤儿", "进程泄漏", "no_git_repo",
+    "sessionId", "hiddenExec", "hook timeout", "钩子超时",
+)
+
+
+def run_git(args: list[str], cwd: Path | None = None) -> str:
+    return subprocess.check_output(
+        ["git", *args], cwd=str(cwd or REPO_ROOT), text=True,
+        encoding="utf-8", errors="replace", stderr=subprocess.DEVNULL,
+    ).strip("\r\n")
+
+
+def extract_changelog(message: str) -> str:
+    """Extract only the Changelog section (stop at next heading or git trailer)."""
+    lines = message.replace("\r\n", "\n").split("\n")
+    start = None
+    for idx, line in enumerate(lines):
+        if re.match(r"^#{1,3}\s*Changelog\s*$", line, re.IGNORECASE):
+            start = idx + 1
+            break
+    if start is None:
+        return ""
+    collected: list[str] = []
+    for line in lines[start:]:
+        stripped = line.strip()
+        if re.match(r"^#{1,6}\s+", stripped):
+            break
+        if re.match(r"^(Co-authored-by|Signed-off-by|Reviewed-by|Tested-by|Refs|Closes)\s*:", stripped, re.IGNORECASE):
+            break
+        collected.append(line)
+    text = "\n".join(collected).strip()
+    # Collapse whitespace/newlines into one concise sentence/paragraph for list display.
+    return re.sub(r"\s+", " ", text).strip(" -")
+
+
+def clean_subject(subject: str) -> tuple[str, str]:
+    """Return (clean_text_without_conventional_prefix, conventional_type)."""
+    m = re.match(r"^(feat|fix|perf|refactor|ci|test|chore|docs|style|build)(?:\(([^)]+)\))?!?:\s*(.*)$", subject.strip(), re.IGNORECASE)
+    if m:
+        return (m.group(3).strip() or subject.strip()), m.group(1).lower()
+    return subject.strip(), ""
+
+
+def classify(subject: str, body_text: str) -> str:
+    lower_subj = subject.lower()
+    if lower_subj.startswith(_BUILD_PREFIXES):
+        return "build"
+    ctype = clean_subject(subject)[1]
+    blob = (subject + " " + body_text).lower()
+    if any(h in blob for h in _TERMINAL_HINTS):
+        # Hook policy / keepalive / terminal runtime fixes go into terminal & background bucket.
+        return "terminal"
+    if ctype in ("feat", "perf") or "sync" in lower_subj:
+        return "feature"
+    return "fix"
+
+
+_RELEASE_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\.b\d+\.\d+$")
+
+
+def _is_release_tag(tag: str) -> bool:
+    """Release tags follow v<version>.b<run>.<attempt> (e.g. v2.0.0-rc.3.b2087.58).
+
+    Non-build tags such as branch markers do not match this naming rule.
+    """
+    return bool(_RELEASE_TAG_RE.match(tag.strip()))
+
+
+def _run_git_checked(args: list[str], cwd: Path) -> str:
+    proc = subprocess.run(
+        ["git", *args], cwd=str(cwd), text=True,
+        encoding="utf-8", errors="replace", capture_output=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed ({proc.returncode}): {proc.stderr.strip()}")
+    return proc.stdout.strip("\r\n")
+
+
+def _is_ancestor(maybe_ancestor: str, descendant: str, cwd: Path) -> bool:
+    """Return True/False only for git merge-base exit codes 0/1; raise otherwise."""
+    proc = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", maybe_ancestor, descendant],
+        cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        return False
+    raise RuntimeError(
+        f"git merge-base --is-ancestor {maybe_ancestor} {descendant} failed ({proc.returncode}): {proc.stderr.strip()}"
+    )
+
+
+def _tag_commit_sha(tag: str, cwd: Path) -> str:
+    """Resolve tag to commit sha; skip only explicitly verified non-commit tag objects."""
+    obj_type = _run_git_checked(["cat-file", "-t", f"refs/tags/{tag}"], cwd)
+    if obj_type not in ("commit", "tag"):
+        return ""
+    return _run_git_checked(["rev-parse", f"refs/tags/{tag}^{{commit}}"], cwd)
+
+
+def _http_get_json(url: str):
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "operit-release-notes", **({"Authorization": "Bearer " + os.environ["GITHUB_TOKEN"]} if os.environ.get("GITHUB_TOKEN") else {})},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _best_local_ancestor(tags: list[str], head_sha: str, cwd: Path) -> tuple[str, str] | None:
+    best: tuple[str, str] | None = None
+    best_count = -1
+    for tag in tags:
+        sha = _tag_commit_sha(tag, cwd)
+        if not sha:
+            continue
+        if sha == head_sha or not _is_ancestor(sha, head_sha, cwd):
+            continue
+        count = int(_run_git_checked(["rev-list", "--count", f"{sha}..{head_sha}"], cwd))
+        if best is None or count < best_count:
+            best, best_count = (sha, tag.lstrip("v")), count
+    return best
+
+
+def resolve_previous_base(head_sha: str, cwd: Path | None = None) -> tuple[str | None, str]:
+    """Resolve the most recent release tag that is a strict ancestor of head_sha.
+
+    Returns (base_sha, label), or (None, "") only when all confirmed release tags
+    are verified non-ancestors of head_sha (or no release tag exists at all).
+    Git/network/API failures raise instead of falling back to an unverified range.
+    """
+    cwd = cwd or REPO_ROOT
+    tags = sorted({t.strip() for t in _run_git_checked(["tag", "--list"], cwd).splitlines() if _is_release_tag(t)})
+    if tags:
+        local_best = _best_local_ancestor(tags, head_sha, cwd)
+        if local_best is not None:
+            return local_best
+
+    # Local tags had no verified ancestor (or none locally): consult published releases.
+    data = _http_get_json(f"https://api.github.com/repos/{REPO_SLUG}/releases?per_page=100")
+    if not isinstance(data, list):
+        raise RuntimeError(f"Unexpected GitHub releases API payload: {type(data).__name__}")
+    remote_tags = []
+    for rel in data:
+        if isinstance(rel, dict) and not rel.get("draft"):
+            tag = rel.get("tag_name")
+            if isinstance(tag, str) and _is_release_tag(tag) and tag not in tags:
+                remote_tags.append(tag)
+
+    # Ensure missing remote release tags exist locally via checked fetch.
+    missing = [t for t in remote_tags if _run_git_checked(["tag", "--list", t], cwd) != t]
+    if missing:
+        refspecs = [f"refs/tags/{t}:refs/tags/{t}" for t in missing]
+        _run_git_checked(["fetch", "--no-tags", "origin", *refspecs], cwd)
+
+    all_tags = sorted(set(tags) | set(remote_tags))
+    best = _best_local_ancestor(all_tags, head_sha, cwd)
+    if best is not None:
+        return best
+    return None, ""
+
+
+def collect_commits(head_sha: str, cwd: Path | None = None, base_sha: str | None = None,
+                    max_items: int = 0) -> tuple[list[dict], str | None, str]:
+    """Collect commits in base..head (or all commits reachable from head when base is None).
+
+    Never substitutes a different range on failure. When base..head is empty
+    (e.g. merge-only range with --no-merges), reports an empty commit list
+    with prev_label intact so the caller renders a truthful empty section.
+    """
+    cwd = cwd or REPO_ROOT
+    prev_label = ""
+    if base_sha is None:
+        base_sha, prev_label = resolve_previous_base(head_sha, cwd)
+    else:
+        # 显式传入 base_sha 时也给出对应版本标签（若可解析）
+        for t in _run_git_checked(["tag", "--points-at", base_sha], cwd).splitlines():
+            if _is_release_tag(t):
+                prev_label = t.strip().lstrip("v")
+                break
+    range_spec = f"{base_sha}..{head_sha}" if base_sha else head_sha
+    args = ["log", "--no-merges", "--format=%H%x1f%s%x1f%b%x1e"]
+    if max_items and max_items > 0:
+        args.append(f"--max-count={max_items}")
+    args.append(range_spec)
+    raw = run_git(args, cwd)
+    commits: list[dict] = []
+    for record in raw.split("\x1e"):
+        record = record.strip("\r\n")
+        if not record.strip() or "\x1f" not in record:
+            continue
+        parts = record.split("\x1f", 2)
+        if len(parts) < 3:
+            continue
+        sha, subject, body = parts
+        short = sha[:7]
+        cl = extract_changelog(body)
+        clean_subj, _ = clean_subject(subject)
+        has_cjk_subj = any('\u4e00' <= ch <= '\u9fff' for ch in clean_subj)
+        has_cjk_cl = any('\u4e00' <= ch <= '\u9fff' for ch in cl)
+        summary = (cl if (not has_cjk_subj or has_cjk_cl) else clean_subj) if cl else clean_subj
+        if len(summary) > 140:
+            cut = summary[:137]
+            sp = cut.rfind(" ")
+            if sp > 60 and summary[sp+1:sp+2].isascii() and summary[sp+1:sp+2].isalpha():
+                cut = cut[:sp]
+            summary = cut.rstrip() + "…"
+        commits.append({
+            "sha": sha, "short": short, "subject": subject, "cleanSubject": clean_subj,
+            "summary": summary, "category": classify(subject, summary),
+            "url": f"https://github.com/{REPO_SLUG}/commit/{sha}",
+        })
+    return commits, base_sha, prev_label
+
+
+def format_changelog_markdown(commits: list[dict], prev_label: str = "") -> str:
+    """Render categorized human-readable changelog section."""
+    if not commits:
+        if prev_label:
+            return f"## 本次更新详情\n\n- 对比上一版本 `{prev_label}` 以来无代码变更（或仅包含已发布分支合并）。"
+        return "## 本次更新详情\n\n- 未定位到更早的 Release 标签；本次为构建与发布更新（无额外代码变更说明）。"
+    groups: dict[str, list[dict]] = {key: [] for key in CATEGORY_ORDER}
+    for item in commits:
+        groups.get(item["category"], groups["fix"]).append(item)
+    out = [f"## 本次更新详情（共 {len(commits)} 项变更）", ""]
+    if prev_label:
+        out.append(f"对比上一版本 `{prev_label}` 以来的主要更新：")
+        out.append("")
+    for key in CATEGORY_ORDER:
+        items = groups[key]
+        if not items:
+            continue
+        out.append(f"### {CATEGORY_TITLES[key]}")
+        for it in items:
+            # Bold-free plain summary + short SHA for clean native parsing
+            out.append(f"- {it['summary']}（`{it['short']}`）")
+        out.append("")
+    return "\n".join(out).rstrip()
+
+
+def build_full_release_notes(
+    *,
+    build_number: int,
+    head_sha: str,
+    digest: str,
+    signer: str,
+    run_url: str,
+    repo_root: Path | None = None,
+    prev_label_override: str = "",
+) -> str:
+    """Full Nova prerelease body with structured changelog first and metadata collapsed."""
+    cwd = repo_root or REPO_ROOT
+    commits, base_sha, prev_label = collect_commits(head_sha, cwd)
+    if prev_label_override:
+        prev_label = prev_label_override
+    changelog_section = format_changelog_markdown(commits, prev_label)
+    short = head_sha[:7]
+    prev_line = f"- 对比基线：{prev_label}（`{base_sha[:7]}`）" if base_sha else "- 对比范围：最近提交（未找到更早 release tag）"
+    commit_list = "\n".join(
+        f"- `{it['short']}` [{it['cleanSubject']}]({it['url']})" for it in commits
+    ) or "- 无提交记录"
+    meta = f"""<details>
+<summary>版本与构建信息（点击展开）</summary>
+
+- 当前提交：`{short}`（[{head_sha[:12]}](https://github.com/{REPO_SLUG}/commit/{head_sha})）
+{prev_line}
+- 构建号：build {build_number}
+- 维护仓库与分支：`{REPO_SLUG}` · `main`
+- 上游参考基线 (v2.0.0-rc.2)：`{UPSTREAM_BASELINE}`
+- 应用身份：`app.operit.test` / Operit Nova
+- 签名方式：用户 release 签名（非 debug keystore）
+- APK SHA256：`{digest}`
+- 签名证书 SHA256：`{signer}`
+- CI 构建记录：{run_url}
+
+</details>"""
+    all_commits_block = f"""<details>
+<summary>全部提交记录（{len(commits)} 个 commit）</summary>
+
+{commit_list}
+
+</details>"""
+    footer = "说明：已包含数据库 DB34 兼容、Dart AOT 与 Rust release 构建；完整源码变更见上方 commit 链接。"
+    return f"{changelog_section}\n\n{meta}\n\n{all_commits_block}\n\n{footer}\n"
+
+
+def build_incremental_release_notes(run_ids: list[str], version: str, repo_root: Path | None = None) -> str:
+    """Formal release notes for incremental.py (replaces bare Build runs list)."""
+    cwd = repo_root or REPO_ROOT
+    head_sha = run_git(["rev-parse", "HEAD"], cwd)
+    commits, base_sha, prev_label = collect_commits(head_sha, cwd)
+    changelog_section = format_changelog_markdown(commits, prev_label)
+    short = head_sha[:7]
+    build_links = "\n".join(
+        f"- CI 构建记录：https://github.com/{REPO_SLUG}/actions/runs/{rid}" for rid in run_ids
+    )
+    commit_list = "\n".join(
+        f"- `{it['short']}` [{it['cleanSubject']}]({it['url']})" for it in commits
+    ) or "- 无提交记录"
+    return f"""{changelog_section}
+
+<details>
+<summary>版本与构建信息（点击展开）</summary>
+
+- 当前提交：`{short}`（[{head_sha[:12]}](https://github.com/{REPO_SLUG}/commit/{head_sha})）
+- 构建版本：`{version}`
+{build_links}
+
+</details>
+
+<details>
+<summary>全部提交记录（{len(commits)} 个 commit）</summary>
+
+{commit_list}
+
+</details>
+"""
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--head", default=None)
+    parser.add_argument("--build-number", type=int, default=int(os.environ.get("GITHUB_RUN_NUMBER", "0")))
+    parser.add_argument("--base-sha", default=None)
+    parser.add_argument("--out", default=None)
+    args = parser.parse_args()
+    head = args.head or run_git(["rev-parse", "HEAD"])
+    commits, base_sha, prev_label = collect_commits(head, base_sha=args.base_sha)
+    text = format_changelog_markdown(commits, prev_label)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+    else:
+        print(text)

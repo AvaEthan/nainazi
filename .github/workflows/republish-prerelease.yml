@@ -1,0 +1,102 @@
+name: Republish Prerelease from Artifact
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: 'Source workflow run ID that already uploaded APK artifacts'
+        required: true
+        type: string
+      tag:
+        description: 'Release tag to publish, e.g. v2.0.0-rc.3.b2087.67'
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  republish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Preflight token permission, tag ref and existing Release
+        env:
+          GH_TOKEN: ${{ secrets.NOVA_RELEASE_TOKEN != '' && secrets.NOVA_RELEASE_TOKEN || github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! gh api "repos/${{ github.repository }}" --jq '.permissions.push // false' | grep -q true; then
+            echo "Token lacks repository push permission to publish releases (configure NOVA_RELEASE_TOKEN secret)."
+            exit 1
+          fi
+          check_status() {
+            curl -sS -o /tmp/preflight_resp.json -w '%{http_code}' \
+              -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "$1"
+          }
+          TAG_CODE=$(check_status "https://api.github.com/repos/${{ github.repository }}/git/ref/tags/${TAG}")
+          if [ "$TAG_CODE" = "200" ]; then
+            echo "Git tag ref ${TAG} already exists; refusing to reuse/overwrite."
+            exit 1
+          fi
+          if [ "$TAG_CODE" != "404" ]; then
+            echo "Unexpected HTTP ${TAG_CODE} checking tag ref ${TAG}:"
+            cat /tmp/preflight_resp.json
+            exit 1
+          fi
+          REL_CODE=$(check_status "https://api.github.com/repos/${{ github.repository }}/releases/tags/${TAG}")
+          if [ "$REL_CODE" = "200" ]; then
+            echo "Release ${TAG} already exists; refusing to overwrite."
+            exit 1
+          fi
+          if [ "$REL_CODE" != "404" ]; then
+            echo "Unexpected HTTP ${REL_CODE} checking release ${TAG}:"
+            cat /tmp/preflight_resp.json
+            exit 1
+          fi
+      - name: Download source Android artifact bundle
+        env:
+          GH_TOKEN: ${{ secrets.NOVA_RELEASE_TOKEN != '' && secrets.NOVA_RELEASE_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage
+          gh api "repos/${{ github.repository }}/actions/runs/${{ inputs.source_run_id }}/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.expired == false) | select(.name | startswith("operit2-android-") and (contains("runtime") | not)) | .id' \
+            > stage/artifact_ids.txt
+          test "$(wc -l < stage/artifact_ids.txt)" -eq 1
+          ART_ID="$(cat stage/artifact_ids.txt)"
+          gh api "repos/${{ github.repository }}/actions/artifacts/${ART_ID}/zip" > stage/bundle.zip
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile('stage/bundle.zip') as z:
+              z.extractall('stage/files')
+          PY
+      - name: Publish Release with verified assets
+        env:
+          GH_TOKEN: ${{ secrets.NOVA_RELEASE_TOKEN != '' && secrets.NOVA_RELEASE_TOKEN || github.token }}
+          TAG: ${{ inputs.tag }}
+          SOURCE_RUN: ${{ inputs.source_run_id }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/${{ github.repository }}/releases/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; refusing to overwrite."
+            exit 1
+          fi
+          mapfile -t FILES < <(find stage/files -type f \( -name '*.apk' -o -name 'nova-provenance.json' -o -name 'SHA256SUMS' \) | sort)
+          test "${#FILES[@]}" -eq 3
+          cat > stage/notes.md <<NOTES
+## 本次更新详情
+
+- 本 Release 由已验证的 CI 构建产物补发（源构建 run #${SOURCE_RUN}）。
+- 对应的 commit 与区间更新说明见源码提交记录。
+
+<details>
+<summary>版本与构建信息（点击展开）</summary>
+
+- Tag：\`${TAG}\`
+- CI 构建记录：https://github.com/${{ github.repository }}/actions/runs/${SOURCE_RUN}
+
+</details>
+NOTES
+          gh release create "$TAG" "${FILES[@]}" --repo "${{ github.repository }}" --title "Operit Nova ${TAG#v}" --prerelease --notes-file stage/notes.md

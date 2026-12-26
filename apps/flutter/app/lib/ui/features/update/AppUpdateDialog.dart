@@ -9,6 +9,7 @@ import '../../../core/update/AppUpdateController.dart';
 import 'package:operit2/l10n/AppLocalization.dart';
 import '../../../core/update/AppUpdateModels.dart';
 import '../../common/components/OperitDialog.dart';
+import 'ReleaseNotesView.dart';
 
 bool _dialogOpen = false;
 
@@ -443,9 +444,9 @@ class _AppUpdateDialogState extends State<AppUpdateDialog> {
                   tilePadding: EdgeInsets.zero,
                   title: Text(l10n.appUpdateReleaseNotes),
                   children: [
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: SelectableText(release.releaseNotes),
+                    ReleaseNotesView(
+                      notes: release.releaseNotes,
+                      scrollable: false,
                     ),
                   ],
                 ),
@@ -560,13 +561,7 @@ class _AppUpdateDialogState extends State<AppUpdateDialog> {
               ),
             ),
             const SizedBox(height: 10),
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 180),
-              child: SingleChildScrollView(
-                primary: false,
-                child: SelectableText(notes, style: theme.textTheme.bodyMedium),
-              ),
-            ),
+            ReleaseNotesView(notes: notes, maxHeight: 210),
           ],
           const SizedBox(height: 20),
           Text(
