@@ -1,7 +1,7 @@
 use operit_host_api::TerminalPtyOutput::TerminalPtyOutputBuffer;
 use operit_host_api::terminalSessionKey as sessionKey;
 use operit_host_api::TerminalProfiles::{profileMounts, TerminalMount};
-use operit_host_api::TerminalText::{appendPtyOutput as appendAndroidPtyOutput, dropCommandEcho, nonBlank, renderTerminalText, rfindBytes, stripPtyDeviceStatusReports, stripPtyPromptMarkers, scanPtyOutput, updatePtyCursor as updateAndroidPtyCursor, PtyCursor as AndroidPtyCursor};
+use operit_host_api::TerminalText::{appendPtyOutput as appendAndroidPtyOutput, buildCommandCompletionLine, dropCommandEcho, findCommandCompletion, nextCommandNonce, nonBlank, renderTerminalText, rfindBytes, stripPtyDeviceStatusReports, stripPtyPromptMarkers, scanPtyOutput, updatePtyCursor as updateAndroidPtyCursor, PtyCursor as AndroidPtyCursor};
 use std::collections::{BTreeMap, VecDeque};
 use std::env;
 use std::ffi::CString;
@@ -890,6 +890,7 @@ struct CooperativeCommand {
     terminal: String,
     terminalType: String,
     commandEcho: String,
+    commandNonce: String,
     commandOutput: AndroidPtyCommandOutput,
     timeoutMs: u64,
     collected: Vec<u8>,
@@ -898,6 +899,16 @@ struct CooperativeCommand {
 }
 
 impl AndroidTerminalHost {
+    /// Removes a dead session and its hidden/name mappings, then drops (and shuts down) it outside the lock.
+    fn retireDeadSession(&self, sessionId: &str) {
+        if let Ok(mut state) = self.lockState() {
+            let removed = state.ptySessions.remove(sessionId);
+            removeAndroidSessionMappings(&mut state, sessionId);
+            drop(state);
+            drop(removed);
+        }
+    }
+
     /// Submits one command and reserves its session before asynchronous observation begins.
     fn beginCommand(
         &self,
@@ -908,7 +919,11 @@ impl AndroidTerminalHost {
         let normalizedSessionId = nonBlank(sessionId, "session_id")?;
         let normalizedCommand = nonBlank(command, "command")?;
         let commandLine = crate::terminal_command::posixCommandLine(&normalizedCommand);
-        let (terminal, terminalType, commandOutput, writer) = {
+        let commandNonce = nextCommandNonce();
+        let submissionLine = buildCommandCompletionLine(&commandLine, &commandNonce);
+        // Reserve the session and verify liveness inside the SAME lockState critical section
+        // that writes the command, eliminating cross-lock TOCTOU (round4 AF1).
+        let reserved = {
             let mut state = self.lockState()?;
             let session = state
                 .ptySessions
@@ -916,26 +931,37 @@ impl AndroidTerminalHost {
                 .ok_or_else(|| {
                     HostError::new(format!("Terminal session does not exist: {sessionId}"))
                 })?;
-            if session.commandRunning {
-                return Err(HostError::new(
-                    "Terminal session already has a command in progress",
-                ));
+            if androidPtySessionIsDead(session)? {
+                None
+            } else {
+                if session.commandRunning {
+                    return Err(HostError::new(
+                        "Terminal session already has a command in progress",
+                    ));
+                }
+                clearAndroidPtyCommandOutput(&session.commandOutput)?;
+                let commandInput = format!("{submissionLine}\r");
+                writeAndroidPtyBytes(&session.writer, commandInput.as_bytes())?;
+                session.commandRunning = true;
+                session.lastActive = Instant::now();
+                Some((
+                    session.terminal.clone(),
+                    session.terminalType.clone(),
+                    session.commandOutput.clone(),
+                    session.writer.clone(),
+                ))
             }
-            clearAndroidPtyCommandOutput(&session.commandOutput)?;
-            let commandInput = format!("{commandLine}\r");
-            writeAndroidPtyBytes(&session.writer, commandInput.as_bytes())?;
-            session.commandRunning = true;
-            session.lastActive = Instant::now();
-            (
-                session.terminal.clone(),
-                session.terminalType.clone(),
-                session.commandOutput.clone(),
-                session.writer.clone(),
-            )
+        };
+        let Some((terminal, terminalType, commandOutput, writer)) = reserved else {
+            self.retireDeadSession(&normalizedSessionId);
+            return Err(HostError::new(
+                "Terminal session is not alive; please retry to open a fresh session",
+            ));
         };
         Ok(CooperativeCommand {
             host: self.clone(),
-            commandEcho: commandLine,
+            commandEcho: submissionLine,
+            commandNonce,
             sessionId: normalizedSessionId,
             command: normalizedCommand,
             terminal,
@@ -963,18 +989,20 @@ impl operit_host_api::TerminalCommand::TerminalCommandExecution for CooperativeC
             onOutput(&self.collected[previousLength..])?;
         }
         if self.timeoutMs == 0 && self.collected.len() > PTY_OUTPUT_LIMIT {
-            self.collected
-                .drain(..self.collected.len() - PTY_OUTPUT_LIMIT);
+            let drained = self.collected.len() - PTY_OUTPUT_LIMIT;
+            self.collected.drain(..drained);
         }
         let (output, exitCode, timedOut) =
-            if let Some(marker) = findLastAndroidPtyPromptMarker(&self.collected)? {
-                let output = androidPtyCompletedCommandOutputText(
+            if let Some(completion) = findCommandCompletion(&self.collected, &self.commandNonce) {
+                let marker = parseAndroidPtyPromptMarkerAt(
                     &self.collected,
-                    &self.commandEcho,
-                    marker.start,
-                );
+                    completion.promptMarkerStart,
+                )?;
+                let visibleBytes = stripPtyPromptMarkers(&self.collected[..completion.outputEnd]);
+                let clean = renderTerminalText(&String::from_utf8_lossy(&visibleBytes));
+                let output = dropCommandEcho(clean, &self.commandEcho);
                 self.workingDir = Some(marker.workingDir);
-                (output, marker.exitCode, false)
+                (output, completion.exitCode, false)
             } else {
                 if let Some(error) = readerError {
                     return std::task::Poll::Ready(Err(error));
@@ -1020,6 +1048,7 @@ impl operit_host_api::TerminalCommand::TerminalCommandExecution for CooperativeC
         expired: bool,
     ) -> std::task::Poll<HostResult<()>> {
         let readerError = self.commandOutput.pollDrain(context, &mut self.collected)?;
+        // Interrupt replies with a fresh prompt without re-echoing the original command line.
         if let Some(marker) = findLastAndroidPtyPromptMarker(&self.collected)? {
             self.workingDir = Some(marker.workingDir);
             return std::task::Poll::Ready(Ok(()));
@@ -1065,14 +1094,28 @@ fn hiddenAndroidPtySessionId(
     terminalType: &str,
 ) -> HostResult<String> {
     {
-        let mut state = host.lockState()?;
-        if let Some(sessionId) = state.hiddenExecutorKeyToSessionId.get(executorKey).cloned() {
-            if state.ptySessions.contains_key(&sessionId) {
-                return Ok(sessionId);
+        let mut dead_to_drop = None;
+        {
+            let mut state = host.lockState()?;
+            if let Some(sessionId) = state.hiddenExecutorKeyToSessionId.get(executorKey).cloned() {
+                let alive = match state.ptySessions.get_mut(&sessionId) {
+                    Some(session) => {
+                        let dead = androidPtySessionIsDead(session)?;
+                        !dead
+                    }
+                    None => false,
+                };
+                if alive {
+                    return Ok(sessionId);
+                }
+                androidLogInfo(&format!("Replacing dead hidden PTY session executor={executorLabel} id={sessionId}"));
+                dead_to_drop = state.ptySessions.remove(&sessionId);
+                state.hiddenExecutorKeyToSessionId.remove(executorKey);
+                removeAndroidSessionMappings(&mut state, &sessionId);
             }
-            state.hiddenExecutorKeyToSessionId.remove(executorKey);
-            removeAndroidSessionMappings(&mut state, &sessionId);
         }
+        // Drop outside the state lock so shutdown/terminate never runs under lockState.
+        drop(dead_to_drop);
     }
 
     let session = createAndroidPtySession(
@@ -1265,6 +1308,24 @@ fn processAndroidPtyTerminalQueries(
 /// Uses the session-owned event buffer for command output.
 fn clearAndroidPtyCommandOutput(output: &AndroidPtyCommandOutput) -> HostResult<()> { output.clear() }
 
+/// Checks whether a pooled PTY session's shell has exited or its PTY reader has failed.
+/// Does not block and does not return while holding any caller mutex.
+fn androidPtySessionIsDead(session: &mut AndroidPtySession) -> HostResult<bool> {
+    if session.exitCode.is_none() {
+        session.exitCode = pollPidExitCode(&mut session.process)?;
+    }
+    if session.exitCode.is_some() {
+        session.commandRunning = false;
+        return Ok(true);
+    }
+    // Non-destructive reader EOF check: reader close/fail closes `output` via TerminalPtyOutputBuffer.
+    if session.output.isClosed() {
+        session.commandRunning = false;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Preserves the PTY's final diagnostic text when the child exits before its shell starts.
 fn androidPtyReaderError(error: HostError, output: &VecDeque<u8>) -> HostError {
     let start = output.len().saturating_sub(8192);
@@ -1299,6 +1360,32 @@ struct AndroidPtyPromptMarker {
     exitCode: i32,
 }
 
+fn parseAndroidPtyPromptMarkerAt(data: &[u8], start: usize) -> HostResult<AndroidPtyPromptMarker> {
+    let payloadStart = start + PTY_PROMPT_MARKER_PREFIX.len();
+    let relativeEnd = data[payloadStart..]
+        .iter()
+        .position(|value| *value == PTY_PROMPT_MARKER_END)
+        .ok_or_else(|| HostError::new("Incomplete Android PTY prompt marker"))?;
+    let payloadEnd = payloadStart + relativeEnd;
+    let payload = std::str::from_utf8(&data[payloadStart..payloadEnd]).map_err(|error| {
+        HostError::new(format!("Invalid Android PTY prompt marker UTF-8: {error}"))
+    })?;
+    let (workingDirText, exitCodeText) = payload
+        .split_once(':')
+        .ok_or_else(|| HostError::new(format!("Invalid Android PTY prompt marker '{payload}'")))?;
+    let workingDirBytes = BASE64_STANDARD
+        .decode(workingDirText.as_bytes())
+        .map_err(|error| HostError::new(format!("Invalid Android PTY prompt cwd marker: {error}")))?;
+    let workingDir = String::from_utf8(workingDirBytes).map_err(|error| {
+        HostError::new(format!("Invalid Android PTY prompt cwd UTF-8: {error}"))
+    })?;
+    Ok(AndroidPtyPromptMarker {
+        start,
+        workingDir,
+        exitCode: parseAndroidExitCode(exitCodeText)?,
+    })
+}
+
 fn findLastAndroidPtyPromptMarker(data: &[u8]) -> HostResult<Option<AndroidPtyPromptMarker>> {
     let Some(start) = rfindBytes(data, PTY_PROMPT_MARKER_PREFIX) else {
         return Ok(None);
@@ -1331,13 +1418,6 @@ fn findLastAndroidPtyPromptMarker(data: &[u8]) -> HostResult<Option<AndroidPtyPr
         workingDir,
         exitCode,
     }))
-}
-
-fn androidPtyCompletedCommandOutputText(raw: &[u8], command: &str, promptStart: usize) -> String {
-    let visibleBytes = stripPtyPromptMarkers(&raw[..promptStart]);
-    let text = String::from_utf8_lossy(&visibleBytes);
-    let clean = renderTerminalText(&text);
-    dropCommandEcho(clean, command)
 }
 
 fn androidPtyTimedOutCommandOutputText(raw: &[u8], command: &str) -> String {
@@ -2895,6 +2975,7 @@ mod tests {
             terminal: "bash".to_string(),
             terminalType: "bash".to_string(),
             commandEcho: "echo hello".to_string(),
+            commandNonce: "0123456789abcdef".to_string(),
             commandOutput: Arc::new(operit_host_api::TerminalCommand::TerminalCommandBuffer::new(16)),
             timeoutMs: 100,
             collected: Vec::new(),

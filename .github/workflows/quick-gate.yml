@@ -41,6 +41,8 @@ jobs:
         run: |
           RUSTFLAGS="-Awarnings" cargo test --locked --target-dir /tmp/cargo-core --manifest-path core/Cargo.toml -p operit-host-api --test terminal_profiles
           RUSTFLAGS="-Awarnings" cargo test --locked --target-dir /tmp/cargo-core --manifest-path core/Cargo.toml -p operit-host-api --lib close_idempotency_tests
+      - name: host-contract terminal prompt completion unit tests
+        run: RUSTFLAGS="-Awarnings" cargo test --locked --target-dir /tmp/cargo-core --manifest-path core/Cargo.toml -p operit-host-contract command_completion_prompt_tests
       - name: Operit util unit suites
         run: |
           cargo test --locked --target-dir /tmp/cargo-core --manifest-path core/Cargo.toml -p operit-util --test github_release_update

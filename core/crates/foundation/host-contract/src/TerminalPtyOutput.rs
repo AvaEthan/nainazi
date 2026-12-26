@@ -135,6 +135,11 @@ impl TerminalPtyOutputBuffer {
         Ok(state.bytes.drain(..).collect())
     }
 
+    /// Read-only EOF/closed state check with no buffer side effects.
+    pub fn isClosed(&self) -> bool {
+        self.state.lock().map(|s| s.closed).unwrap_or(true)
+    }
+
     /// Clears startup output without altering the producer's terminal state.
     pub fn clear(&self) -> HostResult<()> {
         self.read().map(|_| ())
