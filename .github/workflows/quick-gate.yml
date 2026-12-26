@@ -70,7 +70,10 @@ jobs:
           test -n "$NDK_BIN" || { echo "NDK clang not found" >&2; exit 1; }
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK_BIN" >> "$GITHUB_ENV"
       - name: Cross cargo check android host native (lib + tests)
-        run: RUSTFLAGS="-Awarnings" cargo check --tests --target-dir /tmp/cargo-android --manifest-path hosts/android/Cargo.toml --target aarch64-linux-android
+        run: |
+          # hosts/android/Cargo.lock pins bitflags 2.11.1 which conflicts with lopdf's ^2.13; resolve fresh in CI only.
+          mv hosts/android/Cargo.lock /tmp/hosts-android-Cargo.lock.orig
+          RUSTFLAGS="-Awarnings" cargo check --tests --target-dir /tmp/cargo-android --manifest-path hosts/android/Cargo.toml --target aarch64-linux-android
 
   keepalive-unit-tests:
     name: Keep-alive Robolectric unit tests

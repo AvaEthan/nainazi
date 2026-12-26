@@ -78,6 +78,7 @@ include(":keep_alive")
 """,
             encoding="utf-8",
         )
+        (work / "gradle.properties").write_text("android.useAndroidX=true\nandroid.nonTransitiveRClass=true\n", encoding="utf-8")
         (work / "build.gradle.kts").write_text(
             """plugins {
     id("com.android.library") version "8.11.1" apply false
