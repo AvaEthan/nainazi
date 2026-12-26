@@ -63,9 +63,27 @@ jobs:
         with:
           workspaces: hosts/android
           shared-key: quick-gate-android-native
+      - name: Install pinned NDK 28.2.13676358, CMake and Ninja (matches v8_prebuilts.json)
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" "cmake;3.22.1"
+          NDK_PATH="$SDK_ROOT/ndk/28.2.13676358"
+          test -x "$SDK_ROOT/cmake/3.22.1/bin/cmake" && test -x "$SDK_ROOT/cmake/3.22.1/bin/ninja"
+          {
+            echo "OPERIT_ANDROID_V8_NDK=$NDK_PATH"
+            echo "ANDROID_NDK_HOME=$NDK_PATH"
+            echo "ANDROID_NDK_ROOT=$NDK_PATH"
+            echo "ANDROID_NDK=$NDK_PATH"
+            echo "CMAKE=$SDK_ROOT/cmake/3.22.1/bin/cmake"
+            echo "NINJA=$SDK_ROOT/cmake/3.22.1/bin/ninja"
+          } >> "$GITHUB_ENV"
+      - name: Prepare pinned prebuilt Android V8 (upstream rusty_v8 ships no Android binaries)
+        run: |
+          python3 tools/build_scripts/prepare_android_v8.py             --target aarch64-linux-android             --env-file "$RUNNER_TEMP/android-v8.env"
       - name: Setup Android NDK C toolchain (linker, CC, AR for ring and build scripts)
         run: |
-          NDK_ROOT="${ANDROID_NDK_ROOT:-$ANDROID_NDK_HOME}"
+          NDK_ROOT="$ANDROID_NDK_HOME"
           PREBUILT="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64"
           NDK_CC=$(find "$PREBUILT/bin" -maxdepth 1 -type f -name 'aarch64-linux-android*-clang' | sort -V | tail -1)
           test -n "$NDK_CC" || { echo "NDK clang not found" >&2; exit 1; }
@@ -81,6 +99,10 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Cross cargo check android host native (lib + tests)
         run: |
+          # Compile the lightweight CMake disabled.cpp stub (LLM engine binaries are built by the full Prerelease job).
+          export OPERIT_ENABLE_LLAMA=0 OPERIT_ENABLE_MNN=0
+          # Feed Operit's verified prebuilt V8 archive + bindings (unsets V8_FROM_SOURCE).
+          source "$RUNNER_TEMP/android-v8.env"
           # hosts/android/Cargo.lock pins bitflags 2.11.1 which conflicts with lopdf 0.48's ^2.13.
           # Unlock only bitflags (rustix allows ^2.4.0) so cargo adds lopdf without touching other pins (grep-*, etc.).
           cargo update --manifest-path hosts/android/Cargo.toml -p bitflags@2.11.1 --precise 2.13.2

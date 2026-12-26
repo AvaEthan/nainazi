@@ -116,10 +116,18 @@ dependencies {{
             encoding="utf-8",
         )
         gradle = ensure_gradle()
-        cmd = [gradle, "--no-daemon", ":keep_alive:testReleaseUnitTest", "--stacktrace"]
+        cmd = [gradle, "--no-daemon", ":keep_alive:testReleaseUnitTest", "--continue", "--stacktrace"]
         print("Running:", " ".join(cmd), flush=True)
         completed = subprocess.run(cmd, cwd=work)
         if completed.returncode != 0:
+            import xml.etree.ElementTree as ET
+            for xml_file in sorted((module / "build/test-results/testReleaseUnitTest").glob("TEST-*.xml")):
+                tree = ET.parse(xml_file)
+                for case in tree.getroot().iter("testcase"):
+                    for failure in list(case.findall("failure")) + list(case.findall("error")):
+                        print(f"\n=== FAILURE {case.get('classname')}#{case.get('name')} ===", flush=True)
+                        print(failure.attrib.get("message", ""), flush=True)
+                        print((failure.text or "")[:5000], flush=True)
             reports = sorted((module / "build/reports/tests/testReleaseUnitTest").glob("**/*.html"))
             print("HTML reports:", [str(p) for p in reports], flush=True)
         return completed.returncode
