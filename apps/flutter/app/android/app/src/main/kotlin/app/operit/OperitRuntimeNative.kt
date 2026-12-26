@@ -42,6 +42,9 @@ object OperitRuntimeNative {
 
     @JvmStatic external fun emitRuntimeEvent(handle: Long, eventJson: String): String
 
+    /** Fire-and-forget event ingress: never blocks JNI on Core and never throws on admission saturation. */
+    @JvmStatic external fun postRuntimeEvent(handle: Long, eventJson: String): Boolean
+
     @JvmStatic
     external fun emitHostRuntimeEventSchedule(
         handle: Long,

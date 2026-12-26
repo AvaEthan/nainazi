@@ -32,6 +32,9 @@ use wasm_bindgen::JsValue;
 pub(crate) struct PlatformBridgeState {
     #[cfg(target_arch = "wasm32")]
     streams: OnceCell<BrowserStreamSession>,
+    /// Bounded ingress for fire-and-forget owner events so JNI callers never block on Core.
+    #[cfg(not(target_arch = "wasm32"))]
+    runtimeEvents: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<String>>>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -56,6 +59,8 @@ impl PlatformBridgeState {
         Self {
             #[cfg(target_arch = "wasm32")]
             streams: OnceCell::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            runtimeEvents: std::sync::Mutex::new(None),
         }
     }
 
@@ -336,3 +341,69 @@ fn browser_watch_frames(delivery: WatchDelivery) -> BrowserWatchDelivery {
     };
     (delivery.id, delivery.tag, terminal, frames)
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+    /// Enqueues an owner event without blocking JNI or a scheduler worker on Core completion.
+    ///
+    /// One consumer loop per bridge drains a bounded channel (256 items). Admission is non-blocking:
+    /// when Core cannot keep up, `try_send` returns false and the caller's coalescing queue absorbs
+    /// the backpressure instead of parking threads on the Dependency pool.
+    pub(crate) fn postRuntimeEvent(bridge: &std::sync::Arc<OperitFlutterBridge>, encoded: &str) -> bool {
+        const EVENT_CHANNEL_CAPACITY: usize = 256;
+        let sender = {
+            let mut slot = bridge
+                .platform
+                .runtimeEvents
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(existing) = slot.as_ref() {
+                existing.clone()
+            } else {
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(EVENT_CHANNEL_CAPACITY);
+                // Capture only the local Core client, not Arc<OperitFlutterBridge>, so the
+                // bridge can be dropped cleanly once its channel sender closes.
+                let coreClient = bridge.localCore.clone();
+                let scheduled = bridge
+                    .taskScheduler
+                    .scheduleHostRuntimeAsyncTask(
+                        "operit-runtime-event-ingress",
+                        Box::new(move || {
+                            Box::pin(async move {
+                                use futures_util::FutureExt as _;
+                                while let Some(encoded) = rx.recv().await {
+                                    let core = coreClient.clone();
+                                    // Catch unwind around each event so one poisoned event cannot
+                                    // silently kill the ingress loop for the rest of the process.
+                                    let outcome = std::panic::AssertUnwindSafe(async move {
+                                        if let Ok(request) =
+                                            crate::PlatformRuntimeFactory::runtimeEventRequest(&encoded)
+                                        {
+                                            let _ = operit_link::CoreLinkSharedClient::call(
+                                                core.as_ref(),
+                                                request,
+                                            ).await;
+                                        }
+                                    }).catch_unwind().await;
+                                    if let Err(payload) = outcome {
+                                        operit_util::AppLogger::AppLogger::w(
+                                            "OperitFlutterBridge",
+                                            &format!(
+                                                "runtime event ingress recovered panic: {}",
+                                                crate::BridgeExports::panic_payload_message(payload.as_ref())
+                                            ),
+                                        );
+                                    }
+                                }
+                            })
+                        }),
+                    );
+                if scheduled.is_err() {
+                    return false;
+                }
+                *slot = Some(tx.clone());
+                tx
+            }
+        };
+        sender.try_send(encoded.to_owned()).is_ok()
+    }
+

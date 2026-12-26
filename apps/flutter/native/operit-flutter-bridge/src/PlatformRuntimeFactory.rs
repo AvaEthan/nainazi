@@ -147,3 +147,8 @@ pub(crate) fn dispatch_client(
 ) -> Arc<dyn operit_link::CoreLinkSharedClient + Send + Sync> {
     platform::dispatch_client(bridge)
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn post_runtime_event(bridge: &std::sync::Arc<crate::OperitFlutterBridge>, encoded: &str) -> bool {
+    execution::postRuntimeEvent(bridge, encoded)
+}

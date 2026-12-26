@@ -12,7 +12,6 @@ import android.util.Log
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONObject
 import java.io.File
-import java.util.ArrayDeque
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 
@@ -29,7 +28,11 @@ class AndroidRuntimeHost(context: Context) {
     private val runtimeExecutor: ExecutorService = HostTaskExecutor()
     private var runtimeHandle: Long = 0
     private var runtimeStarting = false
-    private val pendingRuntimeEvents = ArrayDeque<String>()
+    private val runtimeEvents = RuntimeEventQueue()
+    private val runtimeEventIngestThread: Thread = Thread({ runRuntimeEventIngestLoop() }, "OperitRuntimeEventIngest").apply {
+        isDaemon = true
+        start()
+    }
     private var configuredRuntimeRoot: File? = null
     private var configuredWorkspaceRoot: File? = null
     @Volatile
@@ -164,7 +167,6 @@ class AndroidRuntimeHost(context: Context) {
                 synchronized(runtimeLock) {
                     runtimeHandle = createdHandle
                     runtimeStarting = false
-                    flushPendingRuntimeEventsLocked()
                 }
                 updateRuntimeStartupStatus("ready", applicationContext.getString(app.operit.R.string.operit_runtime_ready))
                 Log.i(
@@ -210,37 +212,31 @@ class AndroidRuntimeHost(context: Context) {
         runtimeExecutor.execute(block)
     }
 
-    /** Queues Android host and lifecycle events without waiting for native Core processing. */
+    /** Queues Android host events on a bounded coalescing queue without crossing JNI or locking runtime state. */
     fun emitRuntimeEvent(event: org.json.JSONObject) {
-        val eventJson = event.toString()
-        synchronized(runtimeLock) {
-            val handle = runtimeHandle
+        runtimeEvents.offer(event)
+    }
+
+    /** Dedicated non-Host-pool consumer forwarding merged events through non-blocking JNI ingress. */
+    private fun runRuntimeEventIngestLoop() {
+        while (true) {
+            val event = runtimeEvents.take() ?: break
+            val handle = synchronized(runtimeLock) { runtimeHandle }
             if (handle == 0L) {
-                pendingRuntimeEvents.addLast(eventJson)
-                return
-            }
-            scheduleRuntimeEventLocked(handle, eventJson)
-        }
-    }
-
-    /** Schedules queued host events while the caller holds the state lock. */
-    private fun flushPendingRuntimeEventsLocked() {
-        while (pendingRuntimeEvents.isNotEmpty()) {
-            scheduleRuntimeEventLocked(runtimeHandle, pendingRuntimeEvents.removeFirst())
-        }
-    }
-
-    /** Dispatches one host event to the worker pool without running JNI under the state lock. */
-    private fun scheduleRuntimeEventLocked(handle: Long, eventJson: String) {
-        runtimeExecutor.execute {
-            try {
-                val response = OperitRuntimeNative.emitRuntimeEvent(handle, eventJson)
-                val result = org.json.JSONObject(response)
-                check(result.getBoolean("ok")) {
-                    result.optString("error", "Core rejected Android runtime event")
+                // Runtime not ready (or being recreated): yield briefly and re-queue without losing state.
+                try {
+                    Thread.sleep(100L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
                 }
+                runtimeEvents.offer(event)
+                continue
+            }
+            try {
+                OperitRuntimeNative.postRuntimeEvent(handle, event.toString())
             } catch (error: Throwable) {
-                Log.e(TAG, "failed to deliver Android runtime event", error)
+                Log.e(TAG, "failed to post Android runtime event", error)
             }
         }
     }
@@ -335,6 +331,12 @@ class AndroidRuntimeHost(context: Context) {
     /** Releases the native runtime and executor. */
     fun destroy() {
         runtimeExecutor.shutdownNow()
+        runtimeEvents.close()
+        try {
+            runtimeEventIngestThread.join(500L)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
         synchronized(runtimeCreationLock) {
             val handle = synchronized(runtimeLock) {
                 val activeHandle = runtimeHandle

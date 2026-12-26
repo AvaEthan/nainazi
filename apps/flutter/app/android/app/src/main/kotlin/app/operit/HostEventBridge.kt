@@ -11,10 +11,12 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.PowerManager
+import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 
 object HostEventBridge {
+    private const val TAG = "HostEventBridge"
     private val receivers = mutableListOf<BroadcastReceiver>()
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -25,10 +27,17 @@ object HostEventBridge {
         emitRuntimeEvent: (JSONObject) -> Unit,
     ) {
         clear(context)
-        registerAndroidBroadcastReceiver(context, emitRuntimeEvent)
-        registerBluetoothReceiver(context, emitRuntimeEvent)
-        registerNetworkCallback(context, emitRuntimeEvent)
-        registerPowerIdleReceiver(context, emitRuntimeEvent)
+        val guardedEmit: (JSONObject) -> Unit = { event ->
+            try {
+                emitRuntimeEvent(event)
+            } catch (error: Throwable) {
+                Log.w(TAG, "runtime event sink rejected host event: ${error.javaClass.simpleName}")
+            }
+        }
+        registerAndroidBroadcastReceiver(context, guardedEmit)
+        registerBluetoothReceiver(context, guardedEmit)
+        registerNetworkCallback(context, guardedEmit)
+        registerPowerIdleReceiver(context, guardedEmit)
     }
 
     /** Unregisters the Android callbacks owned by the Core service. */
@@ -61,9 +70,13 @@ object HostEventBridge {
         val receiver = object : BroadcastReceiver() {
             /** Captures the broadcast payload and submits it without waiting for Core processing. */
             override fun onReceive(ctx: Context, intent: Intent) {
-                val event = AndroidRuntimeEvents.systemBroadcast(intent, intentExtrasToJson(intent))
-                emitRuntimeEvent(event)
-                emitSessionEvent(context, emitRuntimeEvent, intent.action)
+                try {
+                    val event = AndroidRuntimeEvents.systemBroadcast(intent, intentExtrasToJson(intent))
+                    emitRuntimeEvent(event)
+                    emitSessionEvent(context, emitRuntimeEvent, intent.action)
+                } catch (error: Throwable) {
+                    Log.w(TAG, "host broadcast handler failed", error)
+                }
             }
         }
         registerReceiver(context, receiver, filter)
@@ -83,21 +96,25 @@ object HostEventBridge {
         val receiver = object : BroadcastReceiver() {
             /** Captures Bluetooth state and submits it through the Runtime host event sink. */
             override fun onReceive(ctx: Context, intent: Intent) {
-                val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(
-                        BluetoothDevice.EXTRA_DEVICE,
-                        BluetoothDevice::class.java,
+                try {
+                    val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(
+                            BluetoothDevice.EXTRA_DEVICE,
+                            BluetoothDevice::class.java,
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                    }
+                    val event = AndroidRuntimeEvents.bluetoothBroadcast(
+                        intent,
+                        device,
+                        intentExtrasToJson(intent),
                     )
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                    emitRuntimeEvent(event)
+                } catch (error: Throwable) {
+                    Log.w(TAG, "host broadcast handler failed", error)
                 }
-                val event = AndroidRuntimeEvents.bluetoothBroadcast(
-                    intent,
-                    device,
-                    intentExtrasToJson(intent),
-                )
-                emitRuntimeEvent(event)
             }
         }
         registerReceiver(context, receiver, filter)
@@ -116,12 +133,20 @@ object HostEventBridge {
                 network: Network,
                 capabilities: NetworkCapabilities,
             ) {
-                emitNetworkEvent(emitRuntimeEvent, capabilities)
+                try {
+                    emitNetworkEvent(emitRuntimeEvent, capabilities)
+                } catch (error: Throwable) {
+                    Log.w(TAG, "network capability callback failed", error)
+                }
             }
 
             /** Emits the shared disconnected state when Android loses its active network. */
             override fun onLost(network: Network) {
-                emitNetworkEvent(emitRuntimeEvent, null)
+                try {
+                    emitNetworkEvent(emitRuntimeEvent, null)
+                } catch (error: Throwable) {
+                    Log.w(TAG, "network lost callback failed", error)
+                }
             }
         }
         manager.registerDefaultNetworkCallback(callback)
@@ -137,13 +162,17 @@ object HostEventBridge {
         val receiver = object : BroadcastReceiver() {
             /** Converts Android Doze state into the shared power suspension topic. */
             override fun onReceive(ctx: Context, intent: Intent) {
-                val powerManager = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
-                val sleeping = powerManager.isDeviceIdleMode
-                val event = RuntimeEvents.androidBroadcast(
-                    if (sleeping) RuntimeEvents.Topic.SYSTEM_POWER_SLEEP else RuntimeEvents.Topic.SYSTEM_POWER_WAKE,
-                    JSONObject().put("sleeping", sleeping),
-                )
-                emitRuntimeEvent(event)
+                try {
+                    val powerManager = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
+                    val sleeping = powerManager.isDeviceIdleMode
+                    val event = RuntimeEvents.androidBroadcast(
+                        if (sleeping) RuntimeEvents.Topic.SYSTEM_POWER_SLEEP else RuntimeEvents.Topic.SYSTEM_POWER_WAKE,
+                        JSONObject().put("sleeping", sleeping),
+                    )
+                    emitRuntimeEvent(event)
+                } catch (error: Throwable) {
+                    Log.w(TAG, "host broadcast handler failed", error)
+                }
             }
         }
         registerReceiver(

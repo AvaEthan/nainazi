@@ -400,6 +400,33 @@ pub unsafe extern "system" fn Java_app_operit_OperitRuntimeNative_writeModuleBoo
     }
 }
 
+/// Fire-and-forget owner event ingress: returns immediately without parking any worker on Core.
+#[no_mangle]
+pub unsafe extern "system" fn Java_app_operit_OperitRuntimeNative_postRuntimeEvent(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    eventJson: JString,
+) -> jni::sys::jboolean {
+    if handle == 0 {
+        return 0;
+    }
+    let Ok(value) = env.get_string(&eventJson) else {
+        return 0;
+    };
+    let encoded = String::from(value);
+    // Borrow a temporary strong reference from the retained Arc handle so the ingress
+    // loop keeps Core alive until this event has been consumed.
+    let raw = handle as *const OperitFlutterBridge;
+    Arc::increment_strong_count(raw);
+    let bridge = Arc::from_raw(raw);
+    let accepted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::PlatformRuntimeFactory::post_runtime_event(&bridge, &encoded)
+    }))
+    .unwrap_or(false);
+    if accepted { 1 } else { 0 }
+}
+
 #[no_mangle]
 pub unsafe extern "system" fn Java_app_operit_OperitRuntimeNative_emitRuntimeEvent(
     mut env: JNIEnv,
