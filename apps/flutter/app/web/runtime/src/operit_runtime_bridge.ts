@@ -3877,7 +3877,7 @@ self.onmessage = (event) => {
           if (session.launch && args[0] === ".__operit_terminal_launch") {
             const quote = (value: string): string => "'" + value.replace(/'/g, "'\\''") + "'";
             const script = textEncoder.encode(`cd -- ${quote(session.launch.directory)} || exit
-exec /bin/sh ${session.launch.command === null ? "-i" : "-c " + quote(session.launch.command)}
+${session.launch.command === null ? "exec /bin/sh -i" : "GIT_PAGER=cat exec /bin/sh -c " + quote(session.launch.command)}
 `);
             if (method === "stat") return {isDirectory:false,size:script.length};
             if (method === "read") return script.slice(Number(args[1]), Number(args[1]) + Number(args[2]));
@@ -4203,6 +4203,12 @@ exec /bin/sh ${session.launch.command === null ? "-i" : "-c " + quote(session.la
       },
       appendBytes(path: string, content: Uint8Array): void {
         storageAppend(runtimePrefix, path, content);
+      },
+      /** Publishes a staged runtime record by moving its index entry. */
+      publishFile(source: string, target: string): void {
+        const storage = runtimeGlobal.__operitRuntimeWorkerStorage;
+        if (!storage) throw new Error("runtime worker OPFS storage is not installed");
+        storage.move(runtimePrefix, source, runtimePrefix, target);
       },
       /** Flushes existing OPFS bytes through the runtime worker storage host. */
       flushFile(path: string): void {

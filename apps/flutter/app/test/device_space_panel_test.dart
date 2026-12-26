@@ -188,6 +188,11 @@ class DeviceSpacePanelBridge extends OperitRuntimeBridge {
         return encodeCoreLink({'Ok': topology});
       case 'deviceSpaceControl':
         return encodeCoreLink({'Ok': control});
+      case 'updateDeviceSpacePolicy':
+        final args = request.args as Map;
+        final policies = control['policies']! as Map<String, String>;
+        policies[args['policyId'] as String] = args['value'] as String;
+        return encodeCoreLink({'Ok': null});
       case 'deviceSpaceControlAudit':
         return encodeCoreLink({'Ok': audit});
       case 'outgoingDeviceSpaceJoins':
@@ -512,6 +517,95 @@ void main() {
     await unmount(tester, bridge);
   });
 
+  /// Opens the space menu and locates the current retention policy.
+  Future<Finder> openRetention(
+    WidgetTester tester,
+    AppLocalizations l10n,
+    int days,
+  ) async {
+    await tester.tap(find.byIcon(Icons.more_horiz_rounded).first);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    final item = find.text(
+      '${l10n.settingsRuntimeTransactionRetention} · ${l10n.settingsRuntimeTransactionRetentionDays(days)}',
+    );
+    expect(item, findsOneWidget);
+    return item;
+  }
+
+  testWidgets('transaction retention defaults to seven days and saves a u32', (
+    tester,
+  ) async {
+    final bridge = DeviceSpacePanelBridge(
+      topology: _topology(selfCapabilities: ['network.policy.update']),
+      control: _control(),
+    );
+    await mountPanel(tester, bridge);
+    final l10n = AppLocalizations.of(
+      tester.element(find.byType(RuntimeSettingsPanel)),
+    )!;
+    expect(
+      find.textContaining(l10n.settingsRuntimeTransactionRetention),
+      findsNothing,
+    );
+    await tester.tap(await openRetention(tester, l10n, 7));
+    await tester.pump();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    final input = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(TextField),
+    );
+    expect(tester.widget<TextField>(input).controller!.text, '7');
+    for (final invalid in ['0', '4294967296']) {
+      await tester.enterText(input, invalid);
+      await tester.tap(find.text(l10n.save));
+      await tester.pump();
+      expect(
+        find.text(l10n.settingsRuntimeTransactionRetentionInvalid),
+        findsOne,
+      );
+      expect(bridge.calls, isNot(contains('updateDeviceSpacePolicy')));
+    }
+    await tester.enterText(input, '4294967295');
+    await tester.tap(find.text(l10n.save));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(bridge.control['policies'], {
+      'sync.transactionRetentionDays': '4294967295',
+    });
+    await openRetention(tester, l10n, 4294967295);
+    await unmount(tester, bridge);
+  });
+
+  testWidgets(
+    'transaction retention follows the projection in read-only mode',
+    (tester) async {
+      final bridge = DeviceSpacePanelBridge(
+        topology: _topology(),
+        control: _control(),
+      );
+      final policies = bridge.control['policies']! as Map<String, String>;
+      policies['sync.transactionRetentionDays'] = '14';
+      await mountPanel(tester, bridge);
+      final l10n = AppLocalizations.of(
+        tester.element(find.byType(RuntimeSettingsPanel)),
+      )!;
+      final item = await openRetention(tester, l10n, 14);
+      await tester.tap(item, warnIfMissed: false);
+      await tester.pump();
+      expect(find.byType(AlertDialog), findsNothing);
+      await tester.tapAt(const Offset(8, 8));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      policies['sync.transactionRetentionDays'] = '28';
+      bridge.emitDeviceSpaceSnapshot();
+      await tester.pump();
+      await openRetention(tester, l10n, 28);
+      await unmount(tester, bridge);
+    },
+  );
+
   testWidgets(
     'reset transactions appears above leave and rebuilds without leaving',
     (tester) async {
@@ -744,7 +838,7 @@ void main() {
       expect(find.textContaining('未配对 · 2 跳 · 空间成员'), findsWidgets);
       expect(
         find.textContaining('路径: 本机 → relay-linux → android-tablet'),
-        findsWidgets,
+        findsNothing,
       );
       // Link-layer pairing is not a Space capability: a relayed member offers
       // the direct-link entry even without any management capability, and
