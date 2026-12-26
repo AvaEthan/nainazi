@@ -71,9 +71,10 @@ jobs:
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK_BIN" >> "$GITHUB_ENV"
       - name: Cross cargo check android host native (lib + tests)
         run: |
-          # hosts/android/Cargo.lock pins bitflags 2.11.1 which conflicts with lopdf's ^2.13; resolve fresh in CI only.
-          mv hosts/android/Cargo.lock /tmp/hosts-android-Cargo.lock.orig
-          RUSTFLAGS="-Awarnings" cargo check --tests --target-dir /tmp/cargo-android --manifest-path hosts/android/Cargo.toml --target aarch64-linux-android
+          # hosts/android/Cargo.lock pins bitflags 2.11.1 which conflicts with lopdf 0.48's ^2.13.
+          # Unlock only bitflags (rustix allows ^2.4.0) so cargo adds lopdf without touching other pins (grep-*, etc.).
+          cargo update --manifest-path hosts/android/Cargo.toml -p bitflags@2.11.1 --precise 2.13.2
+          RUSTFLAGS="-Awarnings" cargo check --locked --tests --target-dir /tmp/cargo-android --manifest-path hosts/android/Cargo.toml --target aarch64-linux-android
 
   keepalive-unit-tests:
     name: Keep-alive Robolectric unit tests
@@ -102,6 +103,13 @@ jobs:
           "$HOME/.pub-cache/bin/fvm" install --skip-pub-get
           "$HOME/.pub-cache/bin/fvm" flutter precache --android
           echo "FLUTTER_ROOT=$(pwd)/.fvm/flutter_sdk" >> "$GITHUB_ENV"
+      - name: Ensure Android API 36 platform is installed
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          if [ ! -f "$SDK_ROOT/platforms/android-36/android.jar" ]; then
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36"
+          fi
       - name: Run operit_keep_alive Robolectric suites in standalone harness
         run: python3 tools/tests/run_keepalive_unit_tests.py
 
@@ -122,6 +130,17 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare plugin build dependencies
+        run: |
+          python -m venv .venv
+          corepack enable pnpm
+          npm install --prefix .ci-tools/typescript --no-audit --no-fund typescript@5.9.3
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends emscripten lld
       - name: Run super_admin session unit tests
         run: node --test plugins/packages/buildin/super_admin/tests/sessions.test.mjs
       - name: Install Rust for proxy codegen

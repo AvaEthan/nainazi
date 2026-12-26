@@ -95,7 +95,8 @@ include(":keep_alive")
 
 android {{
     namespace = "app.operit.keep_alive"
-    compileSdk = 35
+    # Match the app compileSdk (API 36): WorkNotificationPresenter uses API 36 Live Updates APIs.
+    compileSdk = 36
     defaultConfig {{ minSdk = 24 }}
     testOptions {{ unitTests.isIncludeAndroidResources = true }}
     compileOptions {{
