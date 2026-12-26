@@ -173,7 +173,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            ~/AppData/Roaming/Pub/Cache
+            ~/.pub-cache
             ~/AppData/Local/Pub/Cache
           key: ${{ runner.os }}-pub-${{ hashFiles('apps/flutter/app/pubspec.lock') }}
           restore-keys: ${{ runner.os }}-pub-
@@ -384,3 +384,10 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+
+      - name: Stop Gradle daemons before cache save
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          cd apps/flutter/app/android
+          if [ "$RUNNER_OS" == "Windows" ]; then ./gradlew.bat --stop || echo "warning: gradlew --stop returned nonzero"; else ./gradlew --stop || echo "warning: gradlew --stop returned nonzero"; fi

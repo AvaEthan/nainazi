@@ -246,6 +246,14 @@ class NovaReleaseTests(unittest.TestCase):
         self.assertIn("tag_name: v${{ steps.nova_assets.outputs.tag_version }}", text)
         self.assertIn("from stage_nova_release_assets import tag_version", text)
 
+    def test_workflow_pub_cache_matches_pub_cache_and_stops_gradle(self):
+        text = (ROOT / ".github/workflows/android-flutter-build.yml").read_text(encoding="utf-8")
+        self.assertIn("~/.pub-cache", text)
+        self.assertNotIn("~/AppData/Roaming/Pub/Cache", text)
+        self.assertIn("name: Stop Gradle daemons before cache save", text)
+        self.assertIn("if: ${{ always() }}", text)
+        self.assertIn("--stop", text)
+
 
 if __name__ == "__main__":
     unittest.main()
