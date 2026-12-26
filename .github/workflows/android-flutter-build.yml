@@ -319,6 +319,9 @@ jobs:
       - name: Publish Nova prerelease
         uses: softprops/action-gh-release@v2
         with:
+          # Prefer the PAT secret when Actions GITHUB_TOKEN is restricted to read-only;
+          # fall back to the built-in token on forks or when the secret is unset.
+          token: ${{ secrets.NOVA_RELEASE_TOKEN != '' && secrets.NOVA_RELEASE_TOKEN || github.token }}
           # Per-run tag: never overwrite a same-named release, so the
           # timestamp and tag always match the APK actually shipped.
           tag_name: v${{ steps.nova_assets.outputs.tag_version }}
