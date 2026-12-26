@@ -299,7 +299,7 @@ async fn invoke(
         .map_err(|error| format!("Response {event} hook {owner}:{} failed: {error}", hook.id))
         .or_else(|error| {
             // Presentation hooks are optional enhancements; fall back to plain text bubbles for this call.
-            operit_util::AppLogger::w(
+            operit_util::AppLogger::AppLogger::w(
                 "ToolPkgResponseHook",
                 &format!("Falling back to plain text bubbles for this presentation after response hook {owner}:{} error: {error}", hook.id),
             );

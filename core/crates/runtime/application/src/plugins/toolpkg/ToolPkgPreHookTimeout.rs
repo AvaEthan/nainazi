@@ -192,7 +192,7 @@ fn resolve_hook_result_with_policy(
 ) -> Result<Option<String>, String> {
     if let Err(error) = &result {
         if policy == ToolPkgHookTimeoutPolicy::NonBlockingSkip {
-            operit_util::AppLogger::w(
+            operit_util::AppLogger::AppLogger::w(
                 "ToolPkgPreHook",
                 &format!("Skipping plugin hook {packageName}:{hookId} on stage {stage} after failure: {error}"),
             );
