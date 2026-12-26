@@ -257,6 +257,35 @@ class NovaReleaseTests(unittest.TestCase):
         self.assertIn("tag_name: v${{ steps.nova_assets.outputs.tag_version }}", text)
         self.assertIn("from stage_nova_release_assets import tag_version", text)
 
+    def test_workflow_caches_bridge_target_and_supports_linux_runner(self):
+        text = (ROOT / ".github/workflows/android-flutter-build.yml").read_text(encoding="utf-8")
+        # Push builds default to Ubuntu (proven ~20 min on release); manual dispatch can pick either OS.
+        self.assertIn("runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner_os || 'ubuntu-24.04' }}", text)
+        self.assertIn("options:", text)
+        self.assertIn("- ubuntu-24.04", text)
+        self.assertIn("- windows-2025", text)
+        # Bridge Cargo target/ compilation artifacts must be cached, not only registry sources.
+        self.assertIn("uses: Swatinem/rust-cache@v2", text)
+        self.assertIn("workspaces: apps/flutter/native/operit-flutter-bridge", text)
+        self.assertIn("cache-targets: true", text)
+        # Pub cache path must match PUB_CACHE (~/.pub-cache on both Linux and Windows default).
+        self.assertIn("~/.pub-cache", text)
+        self.assertNotIn("~/AppData/Roaming/Pub/Cache", text)
+        # OS-specific setup steps gated to the right runner.
+        self.assertIn("name: Install Android SDK cmake for boring-sys\n        if: runner.os == 'Windows'", text)
+        self.assertIn("name: Prepare Android bindgen libclang\n        if: runner.os == 'Windows'", text)
+        self.assertIn("name: Prepare Ubuntu libclang 21 and Android SDK packages", text)
+        self.assertIn('echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"', text)
+        # Gradle daemons must be stopped before Post Cache so *.lock files are not busy.
+        self.assertIn("name: Stop Gradle daemons before cache save", text)
+        self.assertIn("--stop", text)
+        self.assertIn("if: ${{ always() }}", text)
+        # Keep main's release publish token, release notes and regression guards intact.
+        self.assertIn("secrets.NOVA_RELEASE_TOKEN", text)
+        self.assertIn("body_path: tools/release/dist/nova-release-notes.md", text)
+        self.assertIn("Run focused Flutter regressions", text)
+        self.assertIn("if: ${{ github.event_name != 'workflow_dispatch' || !inputs.skip_regressions }}", text)
+
 
 class ReleaseNotesStructuredTests(unittest.TestCase):
     def test_extract_changelog_stops_at_next_heading_and_trailers(self):
