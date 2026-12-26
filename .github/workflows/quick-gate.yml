@@ -63,12 +63,22 @@ jobs:
         with:
           workspaces: hosts/android
           shared-key: quick-gate-android-native
-      - name: Setup Android NDK linker
+      - name: Setup Android NDK C toolchain (linker, CC, AR for ring and build scripts)
         run: |
           NDK_ROOT="${ANDROID_NDK_ROOT:-$ANDROID_NDK_HOME}"
-          NDK_BIN=$(find "$NDK_ROOT/toolchains/llvm/prebuilt" -maxdepth 4 -type f -name 'aarch64-linux-android*-clang' | head -1)
-          test -n "$NDK_BIN" || { echo "NDK clang not found" >&2; exit 1; }
-          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK_BIN" >> "$GITHUB_ENV"
+          PREBUILT="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64"
+          NDK_CC=$(find "$PREBUILT/bin" -maxdepth 1 -type f -name 'aarch64-linux-android*-clang' | sort -V | tail -1)
+          test -n "$NDK_CC" || { echo "NDK clang not found" >&2; exit 1; }
+          test -x "$PREBUILT/bin/llvm-ar" || { echo "llvm-ar not found" >&2; exit 1; }
+          {
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK_CC"
+            echo "CC_aarch64-linux-android=$NDK_CC"
+            echo "CC_aarch64_linux_android=$NDK_CC"
+            echo "TARGET_CC=$NDK_CC"
+            echo "AR_aarch64-linux-android=$PREBUILT/bin/llvm-ar"
+            echo "AR_aarch64_linux_android=$PREBUILT/bin/llvm-ar"
+            echo "TARGET_AR=$PREBUILT/bin/llvm-ar"
+          } >> "$GITHUB_ENV"
       - name: Cross cargo check android host native (lib + tests)
         run: |
           # hosts/android/Cargo.lock pins bitflags 2.11.1 which conflicts with lopdf 0.48's ^2.13.
