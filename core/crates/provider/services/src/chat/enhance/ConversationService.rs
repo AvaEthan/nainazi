@@ -7,7 +7,8 @@ use crate::chat::config::FunctionalPrompts::FunctionalPrompts;
 use crate::chat::enhance::MultiServiceManager::MultiServiceManager;
 use crate::chat::enhance::ConversationContext::ConversationContext;
 use crate::chat::hooks::SummaryHookRegistry::SummaryHookContext;
-use crate::chat::llmprovider::ThinkingDialect::RequestThinking;
+use crate::chat::llmprovider::ThinkingDialect::{RequestThinking, ThinkingDialect};
+use operit_model::ModelThinking::ModelThinkingSpec;
 use crate::chat::llmprovider::AIService::{
     collect_response_text_observed, AiServiceError, SendMessageRequest, TokenCounts,
 };
@@ -26,7 +27,6 @@ use operit_util::ChatMarkupRegex::ChatMarkupRegex;
 use operit_tools::ToolExecutionManager::ToolExecutionManager;
 
 const FILE_MUTATION_TOOL_NAMES: &[&str] = &["apply_file", "write_file", "edit_file", "create_file"];
-pub type SummaryProgressCallback = Arc<dyn Fn(&'static str) + Send + Sync>;
 
 /// Identifies the automatic threshold check that requested compaction.
 #[derive(Clone, Copy, Debug, serde::Serialize)]
@@ -199,8 +199,9 @@ impl ConversationService {
         &self,
         context: ConversationContext,
         previousSummary: Option<String>,
+        promptConfig: crate::chat::config::SummaryPrompt::SummaryPromptConfig,
         multiServiceManager: &mut MultiServiceManager,
-        progress: Option<SummaryProgressCallback>,
+        progress: Option<operit_model::AiResponseStream::SharedAiResponseStream>,
         trigger: Option<SummaryTriggerContext>,
         onNonFatalError: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<(String, TokenCounts), AiServiceError> {
@@ -209,7 +210,13 @@ impl ConversationService {
         let sameModel = summaryConfig.providerId == context.model_binding.providerId
             && summaryConfig.modelId == context.model_binding.modelId;
         let modelParameters = if sameModel { context.model_parameters } else { summaryConfig.parameters.clone() };
-        let thinking = if sameModel { context.thinking } else { RequestThinking::default() };
+        let thinking = summary_thinking(
+            ThinkingDialect::for_provider(
+                &summaryConfig.apiProviderTypeId, &summaryConfig.apiEndpoint, &summaryConfig.modelId,
+            ),
+            &summaryConfig.thinking,
+            sameModel.then_some(context.thinking),
+        );
         let availableTools = context.available_tools;
         let mut summaryHistory = summarySourceHistory(context.history, sameModel);
         let mut systemPrompt = summaryHistory.iter().find(|turn| turn.kind == PromptTurnKind::SYSTEM)
@@ -220,7 +227,7 @@ impl ConversationService {
             let service = summaryService.lock().await;
             service.provider_model()
         };
-        let mut summaryPrompt = FunctionalPrompts::summaryContinuationInstruction(useEnglish);
+        let mut summaryPrompt = promptConfig.instruction(useEnglish);
         let executionContext = ToolExecutionManager::currentToolRuntimeContext();
         let summaryChatId = executionContext.as_ref().and_then(|context| context.callerChatId.clone());
         let mut baseSummaryMetadata = std::collections::HashMap::from([
@@ -304,7 +311,6 @@ impl ConversationService {
         summaryPrompt = beforeSendContext
             .summary_prompt
             .expect("SummaryHookContext.summary_prompt must be present after before_send_to_model");
-        if let Some(callback) = &progress { callback("summary_preparing"); }
         let startedAtMs = currentTimeMillis();
         let mut firstOutputAtMs = None::<i64>;
         let summaryStream = {
@@ -324,7 +330,7 @@ impl ConversationService {
                 })
                 .await?
         };
-        let content = collect_response_text_observed(summaryStream, || {
+        let content = collect_response_text_observed(summaryStream, progress.as_ref(), || {
             if firstOutputAtMs.is_none() {
                 firstOutputAtMs = Some(currentTimeMillis());
             }
@@ -332,24 +338,10 @@ impl ConversationService {
         .await?;
         let completedAtMs = currentTimeMillis();
         let mut summaryContent = content.trim().to_string();
-        let (usage, cacheWriteTokens, reasoningTokens, reportedUsage) = {
-            let service = summaryService.lock().await;
-            (
-                TokenCounts {
-                    input: service.input_token_count(),
-                    cached_input: service.cached_input_token_count(),
-                    output: service.output_token_count(),
-                },
-                service.cache_write_input_token_count(),
-                service.reasoning_token_count(),
-                service.reported_token_usage(),
-            )
-        };
+        let reportedUsage = summaryService.lock().await.reported_token_usage();
+        let usage = TokenCounts::from_reported(reportedUsage.as_ref());
         operit_util::AppLogger::AppLogger::i("ConversationService", &format!(
-            "chat.summary.usage providerModel={} sameConversationModel={} inputTokens={} cachedInputTokens={} outputTokens={} reportedInput={:?} reportedOutput={:?}",
-            providerModel, sameModel, usage.input, usage.cached_input, usage.output,
-            reportedUsage.as_ref().and_then(|counts| counts.totalInputTokens),
-            reportedUsage.as_ref().and_then(|counts| counts.outputTokens),
+            "chat.summary.usage providerModel={providerModel} sameConversationModel={sameModel} reported={reportedUsage:?}",
         ));
 
         let afterGenerateContext =
@@ -386,12 +378,12 @@ impl ConversationService {
         );
         summaryContent = ChatMarkupRegex::remove_meta_tags(&summaryContent);
         validateSummaryContent(&summaryContent, &providerModel)?;
-        if let Some(reported) = &reportedUsage {
+        if reportedUsage.is_some() {
             self.runtime_context.support().updateTokensForProviderModel(
                 &providerModel,
-                reported.totalInputTokens.unwrap_or(0),
-                reported.billed_output_tokens().unwrap_or(0),
-                reported.cachedInputTokens.unwrap_or(0),
+                usage.input,
+                usage.output,
+                usage.cached_input,
             ).map_err(AiServiceError::RequestFailed)?;
         }
         let effectivePricing = operit_model::ProviderQuota::resolve_effective_model_pricing_now(
@@ -405,7 +397,6 @@ impl ConversationService {
             None => (0.0, String::new()),
         };
         self.runtime_context.support().recordProviderModelRequest(UsageRequestCapture {
-                reportedUsage,
                 providerModel,
                 functionType: FunctionType::SUMMARY,
                 source: UsageRequestSource::SUMMARY_GENERATION,
@@ -413,8 +404,9 @@ impl ConversationService {
                 inputTokens: usage.input,
                 outputTokens: usage.output,
                 cachedInputTokens: usage.cached_input,
-                cacheWriteTokens,
-                reasoningTokens,
+                cacheWriteTokens: reportedUsage.as_ref().and_then(|u| u.cacheWriteTokens).unwrap_or(0),
+                reasoningTokens: reportedUsage.as_ref().and_then(|u| u.reasoningTokens).unwrap_or(0),
+                reportedUsage,
                 waitDurationMs: firstOutputAtMs
                     .map(|first| (first - startedAtMs).max(0))
                     .unwrap_or_else(|| (completedAtMs - startedAtMs).max(0)),
@@ -488,7 +480,7 @@ impl ConversationService {
                 })
                 .await?
         };
-        let title_content = collect_response_text_observed(title_stream, || {
+        let title_content = collect_response_text_observed(title_stream, None, || {
             if firstOutputAtMs.is_none() {
                 firstOutputAtMs = Some(currentTimeMillis());
             }
@@ -653,6 +645,21 @@ fn insert_option(target: &mut BTreeMap<String, String>, key: &str, value: Option
     }
 }
 
+/// Use the weakest level the summary model's API offers, including Off when available.
+fn summary_thinking(
+    dialect: Option<ThinkingDialect>,
+    spec: &ModelThinkingSpec,
+    chat: Option<RequestThinking>,
+) -> RequestThinking {
+    let weakest = dialect.and_then(|api| {
+        api.levels(spec).into_iter().min_by_key(|option| option.level.rank())
+    });
+    match weakest {
+        Some(option) => RequestThinking::for_model(spec, Some(option.level), true),
+        None => chat.unwrap_or_default(),
+    }
+}
+
 /// Keep the cached prefix for the original binding. A different model must not
 /// replay the source model's reasoning, even when its protocol enables replay.
 fn summarySourceHistory(mut history: Vec<PromptTurn>, sameModel: bool) -> Vec<PromptTurn> {
@@ -800,6 +807,59 @@ mod summary_tests {
     use super::*;
     use crate::chat::hooks::SummaryHookRegistry::{applySummaryHookMutation, SummaryHookMutation};
 
+    /// Verify the actual chat and summary payloads when they share a reasoning model.
+    #[test]
+    fn summary_lowers_effort_without_changing_chat() {
+        use crate::chat::llmprovider::OpenAIProvider::OpenAIProvider;
+        use crate::chat::llmprovider::ProviderMediaTestSupport::send_request;
+        use operit_model::ModelThinking::ThinkingLevel::{Low, Max, Minimal};
+
+        let provider = OpenAIProvider::new(
+            "https://fixture.invalid/chat/completions".into(), String::new().into(),
+            "fixture".into(), "OPENAI".into(), Vec::new(), false,
+        );
+        let spec = ModelThinkingSpec { supported: true, efforts: vec![Minimal, Low, Max], ..Default::default() };
+        let mut chat = send_request(vec![PromptTurn::new(PromptTurnKind::USER, "question")]);
+        chat.thinking = RequestThinking::for_model(&spec, Some(Max), true);
+        let mut summary = send_request(vec![PromptTurn::new(PromptTurnKind::USER, "summarize")]);
+        summary.thinking = summary_thinking(
+            ThinkingDialect::for_chat_provider("OPENAI"), &spec, Some(chat.thinking.clone()),
+        );
+        assert_eq!(provider.create_request_body(&summary).unwrap()["reasoning_effort"], "minimal");
+        assert_eq!(provider.create_request_body(&chat).unwrap()["reasoning_effort"], "max");
+    }
+
+    /// Select the summary model's lowest effort even when it does not offer Low.
+    #[test]
+    fn summary_uses_the_lowest_available_effort() {
+        use operit_model::ModelThinking::ThinkingLevel::{High, Low, Medium, Off};
+        let api = ThinkingDialect::ChatEffort;
+        for (efforts, expected) in [
+            (vec![Off, Low, High], "none"),
+            (vec![Low, High], "low"),
+            (vec![Medium, High], "medium"),
+        ] {
+            let spec = ModelThinkingSpec { supported: true, efforts, ..Default::default() };
+            let mut body = json!({});
+            api.apply(&mut body, &summary_thinking(Some(api), &spec, None)).unwrap();
+            assert_eq!(body["reasoning_effort"], expected);
+        }
+    }
+
+    /// Apply budget and switch controls only through APIs that support them.
+    #[test]
+    fn summary_respects_the_providers_thinking_controls() {
+        let mut spec = ModelThinkingSpec { supported: true, budget: Some(Default::default()), ..Default::default() };
+        let api = ThinkingDialect::Gemini;
+        for (toggle, budget) in [(false, 2048), (true, 0)] {
+            spec.toggle = toggle;
+            let mut body = json!({});
+            api.apply(&mut body, &summary_thinking(Some(api), &spec, None)).unwrap();
+            assert_eq!(body["generationConfig"]["thinkingConfig"]["thinkingBudget"], budget);
+        }
+        assert_eq!(summary_thinking(Some(ThinkingDialect::ChatEffort), &spec, None), RequestThinking::default());
+    }
+
     /// Keeps mutation display data separate from the compact provider-facing result.
     #[test]
     fn file_mutation_history_preserves_reasoning_and_ordinary_reads() {
@@ -922,7 +982,7 @@ mod summary_tests {
             assert_eq!(&prepared[..history.len()], history.as_slice());
             assert_eq!(prepared.iter().filter(|turn| turn.content == previous).count(), 1);
             assert_eq!(prepared.last().unwrap().kind, PromptTurnKind::USER);
-            assert!(prepared.last().unwrap().content.contains(FunctionalPrompts::summaryPrompt(use_english)));
+            assert!(prepared.last().unwrap().content.contains(&FunctionalPrompts::summaryPrompt(use_english)));
         }
     }
 

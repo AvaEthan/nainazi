@@ -379,6 +379,7 @@ pub struct ResumeRequest {
 /// Supplies ordinary chat preparation inputs for a conversation summary.
 #[derive(Clone, Debug)]
 pub struct SummaryConversationOptions {
+    pub summaryPrompt: crate::chat::config::SummaryPrompt::SummaryPromptConfig,
     pub workspacePath: Option<String>,
     pub workspaceFolders: Vec<String>,
     pub promptFunctionType: PromptFunctionType,
@@ -859,13 +860,13 @@ impl EnhancedAIService {
         publishEstimate: bool,
     ) -> Result<(i64, Option<ContextWindowBreakdown>), AiServiceError> {
         let windowSize = {
-            let service = serviceForFunction.lock().await;
-            service
-                .calculate_input_tokens(preparedHistory, availableTools)
-                .await?
+            let service = operit_host_api::tracked_lock!("aiService", serviceForFunction);
+            operit_host_api::anr::observe("context.calculateInputTokens",
+                service.calculate_input_tokens(preparedHistory, availableTools)).await?
         };
-        let breakdown =
-            calculate_context_window_breakdown(preparedHistory, availableTools, windowSize);
+        let breakdown = operit_host_api::anr::run("context.calculateBreakdown", || {
+            calculate_context_window_breakdown(preparedHistory, availableTools, windowSize)
+        });
         if publishEstimate {
             self.publishRequestWindowEstimateWithBreakdown(windowSize, breakdown);
         }
@@ -1105,7 +1106,7 @@ impl EnhancedAIService {
         chatId: String,
         configuration: &ChatConfigurationResult,
         options: SummaryConversationOptions,
-        progress: Option<crate::chat::enhance::ConversationService::SummaryProgressCallback>,
+        progress: Option<SharedAiResponseStream>,
         trigger: Option<crate::chat::enhance::ConversationService::SummaryTriggerContext>,
         onNonFatalError: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<(String, TokenCounts), AiServiceError> {
@@ -1125,7 +1126,7 @@ impl EnhancedAIService {
         )?;
         let mut manager = self.multi_service_manager.clone();
         ToolExecutionManager::scopeToolRuntimeContext(context,
-            self.conversation_service.generateSummaryWithProgress(prepared, previousSummary, &mut manager, progress, trigger, onNonFatalError),
+            self.conversation_service.generateSummaryWithProgress(prepared, previousSummary, options.summaryPrompt, &mut manager, progress, trigger, onNonFatalError),
         ).await
     }
 
@@ -1364,7 +1365,7 @@ impl EnhancedAIService {
         publishEstimate: bool,
         runtime: SendMessageRuntime,
     ) -> Result<(i64, Option<ContextWindowBreakdown>), AiServiceError> {
-        let (preparedHistory, finalization) = self
+        let (preparedHistory, finalization) = operit_host_api::anr::observe("context.prepareHistory", self
             .prepareConversationHistory(
                 chatHistory,
                 message.clone(),
@@ -1377,12 +1378,11 @@ impl EnhancedAIService {
                 false,
                 PromptPreparationPurpose::Estimate,
                 &runtime,
-            )
-            .await?;
-        let availableTools = self.composeAvailableTools(
+            )).await?;
+        let availableTools = operit_host_api::anr::observe("context.composeTools", self.composeAvailableTools(
             FunctionType::CHAT, chatId.clone(), promptFunctionType.clone(),
             workspacePath.clone(), workspaceFolders, &runtime,
-        ).await?;
+        )).await?;
         let mut metadata = btree_to_value_map(&runtime.promptMetadata);
         metadata.extend(self.buildPromptFinalizeMetadata(
             chatId.clone(),
@@ -1408,7 +1408,7 @@ impl EnhancedAIService {
         };
         let finalized = {
             let prompt_hooks = self.provider_runtime_context.prompt_hooks();
-            finalize_estimate_prompt(context, &prompt_hooks)
+            operit_host_api::anr::observe("context.finalizeHooks", finalize_estimate_prompt(context, &prompt_hooks))
                 .await.map_err(AiServiceError::RequestFailed)?
         };
         let processedInput = finalized.processed_input
@@ -1753,7 +1753,7 @@ impl EnhancedAIService {
         // Cancellation can occur while waiting for the provider handle. Do not
         // register or launch a task from a generation that has already been cancelled.
         let executionGeneration = self.shared_state().execution_generation;
-        let providerModel = runtime.aiService.lock().await.provider_model();
+        let providerModel = operit_host_api::tracked_lock!("aiService", runtime.aiService).provider_model();
         let execContext = {
             let mut shared = self.shared_state();
             let context = shared.createExecutionContext(executionGeneration, &options)?;
@@ -1971,7 +1971,7 @@ impl EnhancedAIService {
         )?;
         let requestHistory = &context.conversationHistory;
         let requestWindowSize =
-            runtime.aiService.lock().await.calculate_input_tokens(requestHistory, &availableTools).await?;
+            operit_host_api::tracked_lock!("aiService", runtime.aiService).calculate_input_tokens(requestHistory, &availableTools).await?;
         let mut window = PreparedRequestWindow::default();
         window.advance(requestHistory, availableTools);
         self.publishRequestWindowEstimateWithBreakdown(
@@ -2012,7 +2012,7 @@ impl EnhancedAIService {
         let logChatId = options.chatId.as_deref().unwrap_or("__DEFAULT_CHAT__");
         let requestStartTime = runtimeSupport.messageTimingNow();
         let providerModel = {
-            let service = runtime.aiService.lock().await;
+            let service = operit_host_api::tracked_lock!("aiService", runtime.aiService);
             service.provider_model()
         };
         AppLogger::v_with_level(
@@ -2022,7 +2022,7 @@ impl EnhancedAIService {
         );
         let (turnUsage, tokenRequest);
         let providerResult = {
-            let mut service = runtime.aiService.lock().await;
+            let mut service = operit_host_api::tracked_lock!("aiService", runtime.aiService);
             if !self.isExecutionContextActive(&execContext) {
                 self.unregisterExecutionContext(&execContext);
                 return Ok(());
@@ -2479,7 +2479,7 @@ impl EnhancedAIService {
         );
         let (turnUsage, tokenRequest);
         let responseResult = {
-            let mut service = runtime.aiService.lock().await;
+            let mut service = operit_host_api::tracked_lock!("aiService", runtime.aiService);
             if !self.isExecutionContextActive(context) {
                 return Ok(false);
             }
@@ -2732,26 +2732,20 @@ impl EnhancedAIService {
             ));
         }
 
-        let recognitionIntent = if (runtime.hasImageRecognition && !runtime.chatModelHasDirectImage)
-            || (runtime.hasAudioRecognition && !runtime.chatModelHasDirectAudio)
-            || (runtime.hasVideoRecognition && !runtime.chatModelHasDirectVideo)
-        {
-            context
-                .conversationHistory
-                .iter()
-                .rev()
-                .find(|turn| turn.kind == PromptTurnKind::USER)
-                .map(|turn| turn.content.as_str())
-        } else {
-            None
-        };
+        let userContext = context
+            .conversationHistory
+            .iter()
+            .rev()
+            .find(|turn| turn.kind == PromptTurnKind::USER)
+            .map(|turn| turn.content.as_str());
         for invocation in &mut toolInvocations {
             configureModelFileRead(
                 &mut invocation.tool,
                 runtime.chatModelHasDirectImage,
                 runtime.chatModelHasDirectAudio,
                 runtime.chatModelHasDirectVideo,
-                recognitionIntent,
+                userContext.filter(|_| runtime.hasImageRecognition && !runtime.chatModelHasDirectImage),
+                userContext.filter(|_| runtime.hasAudioRecognition && !runtime.chatModelHasDirectAudio),
             );
         }
 
@@ -3169,11 +3163,12 @@ fn configureModelFileRead(
     directImage: bool,
     directAudio: bool,
     directVideo: bool,
-    recognitionIntent: Option<&str>,
+    imageIntent: Option<&str>,
+    audioIntent: Option<&str>,
 ) {
     if tool.name != "read_file" { return; }
     tool.parameters.retain(|parameter| !matches!(parameter.name.as_str(),
-        "direct_image" | "direct_audio" | "direct_video" | "intent"));
+        "direct_image" | "direct_audio" | "direct_video" | "intent" | "audio_intent"));
     for (name, value) in [
         ("direct_image", directImage), ("direct_audio", directAudio), ("direct_video", directVideo),
     ] {
@@ -3181,10 +3176,12 @@ fn configureModelFileRead(
             name: name.into(), value: value.to_string(),
         });
     }
-    if let Some(intent) = recognitionIntent {
-        tool.parameters.push(operit_tools::ToolExecutionManager::ToolParameter {
-            name: "intent".into(), value: intent.into(),
-        });
+    for (name, intent) in [("intent", imageIntent), ("audio_intent", audioIntent)] {
+        if let Some(value) = intent {
+            tool.parameters.push(operit_tools::ToolExecutionManager::ToolParameter {
+                name: name.into(), value: value.into(),
+            });
+        }
     }
 }
 
@@ -3203,12 +3200,13 @@ mod model_file_read_tests {
                 ToolParameter { name: "intent".into(), value: "old".into() },
             ] };
             let before = tool.clone();
-            configureModelFileRead(&mut tool, true, false, false, Some("current question"));
+            configureModelFileRead(&mut tool, true, false, false, None, Some("current question"));
             if name == "read_file" {
                 let values = tool.parameters.iter().map(|p| (p.name.as_str(), p.value.as_str())).collect::<std::collections::BTreeMap<_, _>>();
                 assert_eq!(values["direct_image"], "true");
                 assert_eq!(values["direct_audio"], "false");
-                assert_eq!(values["intent"], "current question");
+                assert_eq!(values["audio_intent"], "current question");
+                assert!(!values.contains_key("intent"));
                 assert_eq!(tool.parameters.len(), 5);
             } else {
                 assert_eq!(tool, before);
@@ -3317,7 +3315,7 @@ fn resolve_workspace_path_mappings(
     workspace_folders: &[String],
 ) -> Vec<WorkspacePathMapping> {
     workspace_prompt_directories(workspace_path, workspace_folders).into_iter()
-        .filter_map(|path| filesystem.validatePath(path, "workspace").ok().and_then(|_| operit_vfs::VfsPath::canonicalizeVfsPath(path).ok()))
+        .filter_map(|path| filesystem.openWorkspacePath(path).ok())
         .map(|vfsPath| WorkspacePathMapping { vfsPath })
         .collect()
 }

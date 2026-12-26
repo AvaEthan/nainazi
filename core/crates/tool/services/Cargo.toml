@@ -14,6 +14,7 @@ default = ["javascript"]
 javascript = []
 
 [dependencies]
+arc-swap = "1.9.5"
 operit-vfs = { version = "0.1.0", path = "../../foundation/vfs" }
 async-trait.workspace = true
 aes = "0.8"
@@ -60,6 +61,7 @@ name = "native_filesystem_boundary"
 path = "build_support/native_filesystem.rs"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+operit-host-native-http = { path = "../../../../hosts/common/operit-host-native-http" }
 operit-host-native-terminal = { path = "../../../../hosts/common/operit-host-native-terminal" }
 operit-host-native-storage = { path = "../../../../hosts/common/operit-host-native-storage" }
 operit-host-native-scheduler = { path = "../../../../hosts/common/operit-host-native-scheduler" }
