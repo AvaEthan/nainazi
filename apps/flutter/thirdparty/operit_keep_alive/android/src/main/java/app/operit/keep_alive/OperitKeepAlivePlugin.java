@@ -29,12 +29,40 @@ public final class OperitKeepAlivePlugin implements FlutterPlugin, MethodChannel
     private ActivityPluginBinding activityBinding;
     private boolean keepScreenOn;
 
-    /** Applies the request to the current activity, including after configuration changes. */
+    private android.content.BroadcastReceiver screenReceiver;
+
+    /** Applies keep-screen-on only while the activity's screen is currently interactive. */
     private void updateScreen(boolean enabled) {
         if (activityBinding == null) return;
         android.view.Window window = activityBinding.getActivity().getWindow();
-        if (enabled) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        android.content.Context ctx = activityBinding.getActivity();
+        android.os.PowerManager power = ctx.getSystemService(android.os.PowerManager.class);
+        boolean apply = WorkKeepAliveOverlay.shouldKeepScreenOn(enabled, power != null && power.isInteractive());
+        if (apply) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    }
+
+    private void registerScreenReceiver() {
+        if (screenReceiver != null || activityBinding == null) return;
+        android.content.BroadcastReceiver receiver = new android.content.BroadcastReceiver() {
+            @Override public void onReceive(android.content.Context context, android.content.Intent intent) {
+                updateScreen(keepScreenOn);
+            }
+        };
+        android.content.IntentFilter filter = new android.content.IntentFilter(android.content.Intent.ACTION_SCREEN_ON);
+        filter.addAction(android.content.Intent.ACTION_SCREEN_OFF);
+        android.content.Context ctx = activityBinding.getActivity();
+        if (Build.VERSION.SDK_INT >= 33) ctx.registerReceiver(receiver, filter, android.content.Context.RECEIVER_NOT_EXPORTED);
+        else ctx.registerReceiver(receiver, filter);
+        screenReceiver = receiver;
+    }
+
+    private void unregisterScreenReceiver() {
+        if (screenReceiver == null) return;
+        if (activityBinding != null) {
+            try { activityBinding.getActivity().unregisterReceiver(screenReceiver); } catch (IllegalArgumentException error) { android.util.Log.w("OperitKeepAlive", "Screen receiver already unregistered", error); }
+        }
+        screenReceiver = null;
     }
     private final ArrayDeque<Map<String, Object>> pendingActions = new ArrayDeque<>();
     private boolean actionsReady;
@@ -44,7 +72,7 @@ public final class OperitKeepAlivePlugin implements FlutterPlugin, MethodChannel
     @Override
     public void onAttachedToActivity(ActivityPluginBinding binding) {
         activityBinding = binding;
-        if (keepScreenOn) updateScreen(true);
+        if (keepScreenOn) { registerScreenReceiver(); updateScreen(true); }
         binding.addOnNewIntentListener(this);
         binding.addRequestPermissionsResultListener(this);
         requestNotificationPermission();
@@ -63,7 +91,8 @@ public final class OperitKeepAlivePlugin implements FlutterPlugin, MethodChannel
     @Override
     public void onDetachedFromActivity() {
         if (activityBinding != null) {
-            if (keepScreenOn) updateScreen(false);
+            unregisterScreenReceiver();
+            updateScreen(false);
             activityBinding.removeOnNewIntentListener(this);
             activityBinding.removeRequestPermissionsResultListener(this);
         }
@@ -189,7 +218,9 @@ public final class OperitKeepAlivePlugin implements FlutterPlugin, MethodChannel
                     result.success(null);
                     return;
                 case "setKeepScreenOn":
-                    keepScreenOn = call.<Boolean>argument("enabled");
+                    Boolean enabled = call.argument("enabled");
+                    keepScreenOn = enabled != null && enabled;
+                    if (keepScreenOn) registerScreenReceiver(); else unregisterScreenReceiver();
                     updateScreen(keepScreenOn);
                     if (serviceType != null) KeepAliveServiceHost.setKeepScreenOn(keepScreenOn);
                     result.success(null);

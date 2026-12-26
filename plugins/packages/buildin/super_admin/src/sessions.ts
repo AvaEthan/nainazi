@@ -1,10 +1,11 @@
 type SessionRequest =
     | { action: "acquire_family" | "release_family"; sessionName: string }
-    | { action: "track"; sessionId: string; sessionName: string }
+    | { action: "track"; sessionId: string; sessionName: string; family?: string }
     | { action: "acquire_session" | "release_session" | "forget"; sessionId: string };
 
 interface ManagedSession {
     sessionName: string;
+    family: string;
     lastUsed: number;
     users: number;
     wasRunning: boolean;
@@ -37,17 +38,19 @@ export async function receiveSessionRequest(request: SessionRequest): Promise<vo
             if (request.action === "acquire_family") {
                 // Hold the family before yielding so no new close can overtake this acquisition.
                 await Promise.all([...sessions.values()]
-                    .filter(session => session.sessionName === request.sessionName && session.closing)
+                    .filter(session => session.family === request.sessionName && session.closing)
                     .map(session => session.closing));
             }
             return;
         }
         case "track": {
+            const family = request.family ?? request.sessionName;
             if (!sessions.has(request.sessionId)) sessions.set(request.sessionId, {
-                sessionName: request.sessionName, lastUsed: now, users: 0,
+                sessionName: request.sessionName, family, lastUsed: now, users: 0,
                 wasRunning: false, reportedError: false, revision: 0,
             });
             const session = sessions.get(request.sessionId)!;
+            session.family = family;
             session.users++;
             session.lastUsed = now;
             session.revision++;
@@ -75,7 +78,7 @@ function isIdle(sessionId: string, session: ManagedSession): boolean {
     const now = Date.now();
     if (session.lastUsed > now) session.lastUsed = now;
     return sessions.get(sessionId) === session && session.users === 0
-        && !families.has(session.sessionName) && now - session.lastUsed >= IDLE_TIMEOUT_MS;
+        && !families.has(session.family) && now - session.lastUsed >= IDLE_TIMEOUT_MS;
 }
 
 /** Revalidates an idle observation and reserves only its own session during atomic Host close. */

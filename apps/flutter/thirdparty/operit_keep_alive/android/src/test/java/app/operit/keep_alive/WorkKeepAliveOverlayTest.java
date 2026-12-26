@@ -171,4 +171,50 @@ public class WorkKeepAliveOverlayTest {
         verify(manager, times(1)).addView(any(View.class), any(WindowManager.LayoutParams.class));
         verify(manager, times(1)).removeViewImmediate(any(View.class));
     }
+
+    /** Work stays protected when the screen turns off, but the overlay never keeps the display lit. */
+    @Test
+    public void screenOffReleasesKeepScreenOnWhileKeepingOverlay() throws Exception {
+        android.os.PowerManager power = service.getSystemService(android.os.PowerManager.class);
+        org.robolectric.shadows.ShadowPowerManager shadow = org.robolectric.Shadows.shadowOf(power);
+        shadow.setIsInteractive(true);
+        overlay.setKeepScreenOn(true);
+        overlay.update(snapshot(1, "[{\"endedAtMillis\":null}]"));
+        ArgumentCaptor<View> view = ArgumentCaptor.forClass(View.class);
+        verify(manager).addView(view.capture(), any(WindowManager.LayoutParams.class));
+        assertTrue(view.getValue().getKeepScreenOn());
+
+        shadow.setIsInteractive(false);
+        service.sendBroadcast(
+            new android.content.Intent(android.content.Intent.ACTION_SCREEN_OFF));
+        org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+        assertFalse(view.getValue().getKeepScreenOn());
+        verify(manager, never()).removeViewImmediate(any(View.class));
+
+        shadow.setIsInteractive(true);
+        service.sendBroadcast(
+            new android.content.Intent(android.content.Intent.ACTION_SCREEN_ON));
+        org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+        assertTrue(view.getValue().getKeepScreenOn());
+        assertTrue(WorkKeepAliveOverlay.shouldKeepScreenOn(true, true));
+        assertFalse(WorkKeepAliveOverlay.shouldKeepScreenOn(true, false));
+        assertFalse(WorkKeepAliveOverlay.shouldKeepScreenOn(false, true));
+    }
+
+    /** Disabling keep-screen-on unregisters screen broadcasts and re-enabling re-registers them. */
+    @Test
+    public void keepScreenOnToggleRegistersAndUnregistersScreenReceiver() throws Exception {
+        android.os.PowerManager power = service.getSystemService(android.os.PowerManager.class);
+        org.robolectric.shadows.ShadowPowerManager shadow = org.robolectric.Shadows.shadowOf(power);
+        shadow.setIsInteractive(true);
+        overlay.setKeepScreenOn(true);
+        overlay.update(snapshot(1, "[{\"endedAtMillis\":null}]"));
+        assertTrue(Boolean.TRUE.equals(ReflectionHelpers.getField(overlay, "receiverRegistered")));
+        overlay.setKeepScreenOn(false);
+        assertFalse(Boolean.TRUE.equals(ReflectionHelpers.getField(overlay, "receiverRegistered")));
+        overlay.setKeepScreenOn(true);
+        assertTrue(Boolean.TRUE.equals(ReflectionHelpers.getField(overlay, "receiverRegistered")));
+        overlay.update(snapshot(2, "[]"));
+        assertFalse(Boolean.TRUE.equals(ReflectionHelpers.getField(overlay, "receiverRegistered")));
+    }
 }

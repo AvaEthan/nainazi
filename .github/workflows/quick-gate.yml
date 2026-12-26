@@ -1,0 +1,138 @@
+name: Quick Gate (compile & unit tests)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quick-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN_VERSION: 1.95.0
+
+jobs:
+  rust-core-check:
+    name: Rust core cargo check & unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+          shared-key: quick-gate-core
+      - name: Cargo check runtime and hook bridge crates
+        run: cargo check --locked --target-dir /tmp/cargo-core --manifest-path core/Cargo.toml -p operit-runtime -p operit-tools -p operit-host-api
+      - name: ProfileTerminalHost unit suites
+        run: cargo test --locked --target-dir /tmp/cargo-core --manifest-path core/Cargo.toml -p operit-host-api --test terminal_profiles
+      - name: Operit util unit suites
+        run: |
+          cargo test --locked --target-dir /tmp/cargo-core --manifest-path core/Cargo.toml -p operit-util --test github_release_update
+          cargo test --locked --target-dir /tmp/cargo-core --manifest-path core/Cargo.toml -p operit-util --lib
+
+  rust-android-native-check:
+    name: Android native terminal cross-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+          targets: aarch64-linux-android
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: hosts/android
+          shared-key: quick-gate-android-native
+      - name: Setup Android NDK linker
+        run: |
+          NDK_ROOT="${ANDROID_NDK_ROOT:-$ANDROID_NDK_HOME}"
+          NDK_BIN=$(find "$NDK_ROOT/toolchains/llvm/prebuilt" -maxdepth 4 -type f -name 'aarch64-linux-android*-clang' | head -1)
+          test -n "$NDK_BIN" || { echo "NDK clang not found" >&2; exit 1; }
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK_BIN" >> "$GITHUB_ENV"
+      - name: Cross cargo check android host native (lib + tests)
+        run: cargo check --locked --tests --target-dir /tmp/cargo-android --manifest-path hosts/android/Cargo.toml --target aarch64-linux-android
+
+  keepalive-unit-tests:
+    name: Keep-alive Robolectric unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      FVM_VERSION: 4.3.0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Setup Dart
+        uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.11.5
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+      - name: Install Flutter SDK for engine jar
+        working-directory: apps/flutter/app
+        run: |
+          dart pub global activate fvm "$FVM_VERSION"
+          "$HOME/.pub-cache/bin/fvm" install --skip-pub-get
+          "$HOME/.pub-cache/bin/fvm" flutter precache --android
+          echo "FLUTTER_ROOT=$(pwd)/.fvm/flutter_sdk" >> "$GITHUB_ENV"
+      - name: Run operit_keep_alive Robolectric suites in standalone harness
+        run: python3 tools/tests/run_keepalive_unit_tests.py
+
+  flutter-and-plugin-tests:
+    name: Screen-awake & super_admin session tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      FVM_VERSION: 4.3.0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Dart
+        uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.11.5
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Run super_admin session unit tests
+        run: node --test plugins/packages/buildin/super_admin/tests/sessions.test.mjs
+      - name: Install Rust for proxy codegen
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+      - name: Install FVM and Flutter SDK
+        working-directory: apps/flutter/app
+        run: |
+          dart pub global activate fvm "$FVM_VERSION"
+          echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
+          "$HOME/.pub-cache/bin/fvm" install --skip-pub-get
+      - name: Generate Dart proxy artifacts
+        run: cargo check --locked --target-dir /tmp/cargo-proxy --manifest-path core/crates/proxy/local/Cargo.toml --quiet
+        # test generated files below
+      - name: Verify proxy artifacts and run screen-awake Dart tests
+        run: |
+          test -s apps/flutter/app/lib/core/proxy/generated/CoreProxyClients.g.dart
+          test -s apps/flutter/app/lib/core/proxy/generated/CoreProxyModels.g.dart
+          python3 plugins/tools/sync_plugin_packages.py --source runtime --no-hot-reload
+          cd apps/flutter/app && "$HOME/.pub-cache/bin/fvm" flutter test test/work_screen_awake_test.dart

@@ -226,7 +226,7 @@ impl TerminalHost for TestTerminal {
             .lock()
             .unwrap()
             .remove(id)
-            .ok_or_else(|| HostError::new("session already closed"))?;
+            .ok_or_else(|| HostError::new(format!("Terminal session already closed: {id}")))?;
         Ok(())
     }
     /// Lists sessions belonging to this exact environment.
@@ -783,3 +783,19 @@ fn legacy_migration_storage_failure_preserves_the_original_registry() {
     assert_eq!(migrated.schemaVersion, 1);
     assert!(migrated.profiles[0].nameKey.is_some());
 }
+
+/// Closing an unknown or already-closed session through the profile registry succeeds idempotently.
+#[test]
+fn close_session_is_idempotent_for_unknown_and_twice_closed_ids() {
+    let storage = Arc::new(MemoryStorage::default());
+    let registry = ProfileTerminalHost::new(Arc::new(TestTerminal::default()), storage);
+    let unknown = registry.closeSession("missing-session").unwrap();
+    assert!(unknown.success);
+    let idle_unknown = registry.closeSessionIfIdle("missing-session", "missing").unwrap();
+    assert!(idle_unknown.success);
+    let created = registry.createOrGetSession("chat-idem").unwrap();
+    let first = registry.closeSession(&created.sessionId).unwrap();
+    let second = registry.closeSession(&created.sessionId).unwrap();
+    assert!(first.success && second.success);
+}
+

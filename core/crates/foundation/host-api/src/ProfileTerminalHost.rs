@@ -244,6 +244,21 @@ impl ProfileTerminalHost {
     }
 }
 
+
+/// Matches only explicit session-handle missing errors, never resource or PTY device failures.
+fn isSessionNotFoundMessage(message: &str) -> bool {
+    if message == "Shizuku terminal session does not exist" { return true; }
+    const PREFIXES: [&str; 4] = [
+        "Terminal session is not registered:",
+        "Android PTY session does not exist:",
+        "Terminal session does not exist:",
+        "Terminal session already closed:",
+    ];
+    PREFIXES.iter().any(|&p| message.strip_prefix(p).is_some_and(|rest| {
+        let id = rest.strip_prefix(' ').unwrap_or(rest);
+        !id.is_empty() && !id.contains(char::is_whitespace)
+    }))
+}
 impl TerminalHost for ProfileTerminalHost {
     /// Resolves the immutable launch profile and remembers the actual process owner.
     fn openTerminalSession(&self, request: &TerminalSessionRequest) -> HostResult<TerminalSessionInfo> {
@@ -728,13 +743,30 @@ impl TerminalHost for ProfileTerminalHost {
     /// Releases a named session after successful host closure.
     fn closeSession(&self, id: &str) -> HostResult<TerminalCloseOutput> {
         let mut state = self.state()?;
-        let host = state
-            .sessions
-            .get(id)
-            .ok_or_else(|| HostError::new(format!("Terminal session is not registered: {id}")))?;
-        let result = host.closeSession(id)?;
-        Self::forget(state, id);
-        Ok(result)
+        let Some(host) = state.sessions.get(id).cloned() else {
+            // Close must be idempotent: retrying after timeout or cleanup must still release tracking.
+            Self::forget(state, id);
+            return Ok(TerminalCloseOutput {
+                sessionId: id.to_string(),
+                success: true,
+                message: format!("Terminal session already closed: {id}"),
+            });
+        };
+        match host.closeSession(id) {
+            Ok(result) => {
+                Self::forget(state, id);
+                Ok(result)
+            }
+            Err(error) if isSessionNotFoundMessage(&error.message) => {
+                Self::forget(state, id);
+                Ok(TerminalCloseOutput {
+                    sessionId: id.to_string(),
+                    success: true,
+                    message: format!("Terminal session already closed: {id}"),
+                })
+            }
+            Err(error) => Err(error),
+        }
     }
     /// Preserves the original host's atomic idle-session ownership check.
     fn closeSessionIfIdle(&self, id: &str, name: &str) -> HostResult<TerminalCloseOutput> {
@@ -743,16 +775,50 @@ impl TerminalHost for ProfileTerminalHost {
             Some((_, prefix)) => format!("{prefix}{name}"),
             None => name.to_string(),
         };
-        let host = state
-            .sessions
-            .get(id)
-            .ok_or_else(|| HostError::new(format!("Terminal session is not registered: {id}")))?;
-        let result = host.closeSessionIfIdle(id, &actual)?;
-        Self::forget(state, id);
-        Ok(result)
+        let Some(host) = state.sessions.get(id).cloned() else {
+            Self::forget(state, id);
+            return Ok(TerminalCloseOutput {
+                sessionId: id.to_string(),
+                success: true,
+                message: format!("Terminal session already closed: {id}"),
+            });
+        };
+        match host.closeSessionIfIdle(id, &actual) {
+            Ok(result) => { Self::forget(state, id); Ok(result) }
+            Err(error) if isSessionNotFoundMessage(&error.message) => {
+                Self::forget(state, id);
+                Ok(TerminalCloseOutput {
+                    sessionId: id.to_string(),
+                    success: true,
+                    message: format!("Terminal session already closed: {id}"),
+                })
+            }
+            Err(error) => Err(error),
+        }
     }
     /// Reads screen state from the original environment after profile changes.
     fn getSessionScreen(&self, id: &str) -> HostResult<TerminalScreenOutput> {
         self.session(id)?.getSessionScreen(id)
+    }
+}
+
+#[cfg(test)]
+mod close_idempotency_tests {
+    use super::isSessionNotFoundMessage;
+
+    #[test]
+    fn is_session_not_found_matches_only_exact_handle_missing_phrases() {
+        assert!(isSessionNotFoundMessage("Terminal session is not registered: abc"));
+        assert!(isSessionNotFoundMessage("Terminal session does not exist: abc"));
+        assert!(isSessionNotFoundMessage("Android PTY session does not exist: abc"));
+        assert!(isSessionNotFoundMessage("Shizuku terminal session does not exist"));
+        assert!(isSessionNotFoundMessage("Terminal session already closed: abc"));
+        assert!(!isSessionNotFoundMessage("prefix Terminal session is not registered: abc"));
+        assert!(!isSessionNotFoundMessage("close failed: PTY session already closed unexpectedly"));
+        assert!(!isSessionNotFoundMessage("Terminal session already closed: "));
+        assert!(!isSessionNotFoundMessage("Terminal session is not registered: abc extra words"));
+        assert!(!isSessionNotFoundMessage("Shizuku terminal session does not exist: extra"));
+        assert!(!isSessionNotFoundMessage("working directory does not exist"));
+        assert!(!isSessionNotFoundMessage("PTY device does not exist"));
     }
 }

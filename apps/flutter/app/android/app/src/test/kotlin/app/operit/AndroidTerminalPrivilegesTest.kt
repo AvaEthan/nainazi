@@ -127,4 +127,15 @@ class AndroidTerminalPrivilegesTest {
             assertSame(fixture.binder, fixture.cachedService)
         }
     }
+
+    /** Closing an unknown or already-retired handle is a no-op instead of an error. */
+    @Test
+    fun closeUnknownHandleSucceedsWithoutBinderOrError() {
+        val fixture = Fixture()
+        val result = fixture.execute("close", 999)
+        assertFalse(result.has("error"))
+        verify(fixture.data, never()).writeString(any())
+    }
+
+
 }

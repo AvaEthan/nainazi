@@ -48,6 +48,7 @@ class AndroidTerminalPrivileges private constructor(private val context: Context
             shared ?: synchronized(this) {
                 shared ?: AndroidTerminalPrivileges(context.applicationContext).also { shared = it }
             }
+
     }
 
     private val owner = Binder()
@@ -164,7 +165,10 @@ class AndroidTerminalPrivileges private constructor(private val context: Context
         if (starting) check(AndroidPrivilegeAuthorization.isShizukuAuthorized()) { "Shizuku authorization is not granted" }
         val handle = if (starting) nextSession.getAndIncrement() else request.getInt("pid")
         check(handle > 0) { "Shizuku terminal handle exhausted" }
-        val session = if (starting) null else checkNotNull(sessions[handle]) { "Shizuku terminal session does not exist" }
+        if (operation == "close" && !sessions.containsKey(handle)) return JSONObject()
+        val session = if (starting) null else if (operation == "close") sessions[handle]
+            else checkNotNull(sessions[handle]) { "Shizuku terminal session does not exist" }
+        if (operation == "close" && session == null) return JSONObject()
         val binder = session?.binder ?: terminalBinder()
         // A restarted Shizuku service must never receive an old session's recycled PID.
         session?.let { request.put("pid", it.pid) }

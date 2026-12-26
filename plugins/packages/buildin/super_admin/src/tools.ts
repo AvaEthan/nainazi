@@ -373,7 +373,7 @@ const superAdmin = (function () {
                     continue;
                 }
                 if (event.type === "start") {
-                    await manageSessions({ action: "track", sessionId: event.sessionId, sessionName: sessionFamily });
+                    await manageSessions({ action: "track", sessionId: event.sessionId, sessionName, family: sessionFamily });
                     activeSession = event.sessionId;
                     await manageSessions({ action: "release_family", sessionName: sessionFamily });
                     acquiredFamily = undefined;
@@ -410,7 +410,18 @@ const superAdmin = (function () {
     async function close(params: TerminalSessionParams) {
         await manageSessions({ action: "acquire_session", sessionId: params.sessionId });
         try {
-            const result = await Tools.System.terminal.close(params.sessionId);
+            let result: { success: boolean; message: string; sessionId?: string };
+            try {
+                result = await Tools.System.terminal.close(params.sessionId);
+            } catch (error) {
+                const message = String(error?.message ?? error);
+                // A session already gone on the host is closed for our bookkeeping purposes.
+                if (/^(Terminal session is not registered: \S+|Android PTY session does not exist: \S+|Terminal session does not exist: \S+|Shizuku terminal session does not exist|Terminal session already closed: \S+)$/.test(message)) {
+                    await manageSessions({ action: "forget", sessionId: params.sessionId });
+                    return { sessionId: params.sessionId, success: true, message: `Terminal session already closed: ${params.sessionId}` };
+                }
+                throw error;
+            }
             if (result.success) await manageSessions({ action: "forget", sessionId: params.sessionId });
             return result;
         } finally {
@@ -485,7 +496,7 @@ const superAdmin = (function () {
             profileId,
             ...(params.cwd !== undefined ? { cwd: params.cwd } : {}),
         });
-        await manageSessions({ action: "track", sessionId: session.sessionId, sessionName: sessionFamily });
+        await manageSessions({ action: "track", sessionId: session.sessionId, sessionName, family: sessionFamily });
         await manageSessions({ action: "release_session", sessionId: session.sessionId });
         return { ...session, context_preserved: true, mode: "interactive",
             message: "交互终端已打开。input 发送文本或按键，get_screen 读屏；用 close 显式关闭。交互输入不提供单条命令退出码。" };

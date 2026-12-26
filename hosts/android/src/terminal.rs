@@ -107,6 +107,8 @@ struct AndroidPtySession {
     commandRunning: bool,
     processOwned: bool,
     exitCode: Option<i32>,
+    lastActive: Instant,
+    exitReportedInList: bool,
 }
 
 type AndroidPtyCommandOutput = Arc<operit_host_api::TerminalCommand::TerminalCommandBuffer>;
@@ -145,6 +147,35 @@ impl AndroidPtySession {
         if let Some(close) = self.reader.take() { close(); }
         terminated
     }
+}
+
+/// Maximum idle lifetime of pooled PTY sessions before native reclamation closes them.
+const POOLED_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+fn isStaleAndroidSession(name: &str, exited: bool, running: bool, idleElapsed: Duration, idleLimit: Duration) -> bool {
+    if exited { return true; }
+    if running || idleElapsed < idleLimit { return false; }
+    name.rsplit_once("_generation_").is_some_and(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ListSessionDisposition {
+    EmitAndKeep,
+    EmitAndMarkReported,
+    SkipAndReap,
+}
+
+/// In-place state machine: a process-owned exited session is emitted once (flag flipped in place), then reaped.
+fn advanceListSessionState(exited: bool, processOwned: bool, exitReportedInList: &mut bool, staleIdle: bool) -> ListSessionDisposition {
+    if exited {
+        if processOwned && !*exitReportedInList {
+            *exitReportedInList = true;
+            return ListSessionDisposition::EmitAndMarkReported;
+        }
+        return ListSessionDisposition::SkipAndReap;
+    }
+    if staleIdle { return ListSessionDisposition::SkipAndReap; }
+    ListSessionDisposition::EmitAndKeep
 }
 
 impl AndroidTerminalHost {
@@ -208,10 +239,12 @@ impl AndroidTerminalHost {
 
     pub fn writePtySession(&self, sessionId: &str, data: &[u8]) -> HostResult<usize> {
         let writer = {
-            let state = self.lockState()?;
-            state.ptySessions.get(sessionId).ok_or_else(|| {
+            let mut state = self.lockState()?;
+            let session = state.ptySessions.get_mut(sessionId).ok_or_else(|| {
                 HostError::new(format!("Android PTY session does not exist: {sessionId}"))
-            })?.writer.clone()
+            })?;
+            session.lastActive = Instant::now();
+            session.writer.clone()
         };
         writeAndroidPtyBytes(&writer, data)
     }
@@ -585,28 +618,45 @@ impl TerminalHost for AndroidTerminalHost {
 
     fn listSessions(&self) -> HostResult<Vec<TerminalSessionListEntry>> {
         let mut state = self.lockState()?;
-        let mut entries = Vec::new();
-        for (sessionId, session) in state.ptySessions.iter_mut() {
+        for session in state.ptySessions.values_mut() {
             if session.exitCode.is_none() {
                 if let Some(exitCode) = pollPidExitCode(&mut session.process)? {
                     session.exitCode = Some(exitCode);
                 }
             }
             if session.exitCode.is_some() { session.commandRunning = false; }
-            if session.exitCode.is_some() && !session.processOwned {
-                continue;
-            }
-            entries.push(TerminalSessionListEntry {
-                sessionId: sessionId.clone(),
-                sessionName: session.sessionName.clone(),
-                platform: PLATFORM.to_string(),
-                terminal: session.terminal.clone(),
-                terminalType: session.terminalType.clone(),
-                sessionKind: "pty".to_string(),
-                workingDir: session.workingDir.clone(),
-                commandRunning: session.commandRunning,
-            });
         }
+        let now = Instant::now();
+        let mut toReap = Vec::new();
+        let mut entries = Vec::new();
+        for (sessionId, session) in state.ptySessions.iter_mut() {
+            let idleElapsed = now.checked_duration_since(session.lastActive).unwrap_or_default();
+            let staleIdle = isStaleAndroidSession(&session.sessionName, false, session.commandRunning, idleElapsed, POOLED_SESSION_IDLE_TIMEOUT);
+            match advanceListSessionState(session.exitCode.is_some(), session.processOwned, &mut session.exitReportedInList, staleIdle) {
+                ListSessionDisposition::SkipAndReap => toReap.push(sessionId.clone()),
+                ListSessionDisposition::EmitAndKeep | ListSessionDisposition::EmitAndMarkReported => {
+                    entries.push(TerminalSessionListEntry {
+                        sessionId: sessionId.clone(),
+                        sessionName: session.sessionName.clone(),
+                        platform: PLATFORM.to_string(),
+                        terminal: session.terminal.clone(),
+                        terminalType: session.terminalType.clone(),
+                        sessionKind: "pty".to_string(),
+                        workingDir: session.workingDir.clone(),
+                        commandRunning: session.commandRunning,
+                    });
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        for sessionId in toReap {
+            if let Some(session) = state.ptySessions.remove(&sessionId) {
+                removeAndroidSessionMappings(&mut state, &sessionId);
+                removed.push(session);
+            }
+        }
+        drop(state);
+        drop(removed);
         Ok(entries)
     }
 
@@ -801,6 +851,7 @@ impl TerminalHost for AndroidTerminalHost {
             .ok_or_else(|| {
                 HostError::new(format!("Terminal session does not exist: {sessionId}"))
             })?;
+        session.lastActive = Instant::now();
         if session.processOwned && session.exitCode.is_none() {
             session.exitCode = pollPidExitCode(&mut session.process)?;
             if session.exitCode.is_some() { session.commandRunning = false; }
@@ -874,6 +925,7 @@ impl AndroidTerminalHost {
             let commandInput = format!("{commandLine}\r");
             writeAndroidPtyBytes(&session.writer, commandInput.as_bytes())?;
             session.commandRunning = true;
+            session.lastActive = Instant::now();
             (
                 session.terminal.clone(),
                 session.terminalType.clone(),
@@ -1103,6 +1155,8 @@ fn createAndroidPtyProcess(
         commandRunning: !managedPrompt,
         processOwned: !managedPrompt,
         exitCode: None,
+        lastActive: Instant::now(),
+        exitReportedInList: false,
     };
     session.reader = Some(scheduleAndroidPtyReader(
         readerFd,
@@ -3179,6 +3233,59 @@ mod tests {
         .unwrap_err();
         assert_eq!(broken.kind(), std::io::ErrorKind::BrokenPipe);
         assert_eq!(writePtyBytesWith(|_| panic!("empty input must not write"), b"").unwrap(), 0);
+    }
+
+    /// Idle or exited sessions are selected for reclamation, while running fresh sessions stay alive.
+    #[test]
+    fn stale_session_policy_reaps_exited_and_idle_only() {
+        let limit = Duration::from_secs(30 * 60);
+        assert!(isStaleAndroidSession("chat_generation_2", true, false, Duration::from_secs(0), limit));
+        assert!(isStaleAndroidSession("chat_generation_2", false, false, Duration::from_secs(31 * 60), limit));
+        assert!(!isStaleAndroidSession("chat_generation_2", false, false, Duration::from_secs(5 * 60), limit));
+        assert!(!isStaleAndroidSession("chat_generation_2", false, true, Duration::from_secs(60 * 60), limit));
+        assert!(!isStaleAndroidSession("user_shell", false, false, Duration::from_secs(3600 * 5), limit));
+        assert!(!isStaleAndroidSession("chat_generation_abc", false, false, Duration::from_secs(3600 * 5), limit));
+    }
+
+    /// Two-round listSessions lifecycle: exited processOwned entry is reported once, then reaped.
+    #[test]
+    fn exited_session_is_listed_once_then_reaped_on_next_list() {
+        let mut sessions: std::collections::BTreeMap<String, (bool, bool, bool)> = std::collections::BTreeMap::new();
+        sessions.insert("s1".to_string(), (true, true, false));
+        let mut name_map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        name_map.insert("chat_generation_1".to_string(), "s1".to_string());
+
+        let run_round = |sessions: &mut std::collections::BTreeMap<String, (bool, bool, bool)>,
+                        name_map: &mut std::collections::BTreeMap<String, String>| {
+            let mut listed = Vec::new();
+            let mut to_reap = Vec::new();
+            for (id, state) in sessions.iter_mut() {
+                match advanceListSessionState(state.0, state.1, &mut state.2, false) {
+                    ListSessionDisposition::SkipAndReap => to_reap.push(id.clone()),
+                    ListSessionDisposition::EmitAndKeep | ListSessionDisposition::EmitAndMarkReported => listed.push(id.clone()),
+                }
+            }
+            for id in to_reap {
+                sessions.remove(&id);
+                name_map.retain(|_, v| v != &id);
+            }
+            listed
+        };
+
+        let round1 = run_round(&mut sessions, &mut name_map);
+        assert_eq!(round1, vec!["s1".to_string()]);
+        assert_eq!(sessions.get("s1").map(|v| v.2), Some(true), "flag must be flipped in place on round 1");
+        assert_eq!(name_map.get("chat_generation_1").map(String::as_str), Some("s1"));
+
+        let round2 = run_round(&mut sessions, &mut name_map);
+        assert!(round2.is_empty(), "round 2 must not emit the already-reported exited session");
+        assert!(sessions.is_empty(), "round 2 must reap the session entry");
+        assert!(name_map.is_empty(), "reaping must clean sessionNameToId mappings");
+
+        let mut running_flag = false;
+        assert_eq!(advanceListSessionState(false, true, &mut running_flag, false), ListSessionDisposition::EmitAndKeep);
+        assert!(!running_flag);
+        assert_eq!(advanceListSessionState(true, false, &mut running_flag, false), ListSessionDisposition::SkipAndReap);
     }
 
     fn proc(pid: i32, ppid: i32, pgrp: i32, sid: i32) -> ProcRecord {

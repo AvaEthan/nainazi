@@ -1,9 +1,14 @@
 package app.operit.keep_alive;
 
 import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.os.Build;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.Gravity;
@@ -22,11 +27,53 @@ final class WorkKeepAliveOverlay {
     private boolean permissionMissingLogged;
     private View view;
     private boolean keepScreenOn;
+    private boolean receiverRegistered;
+    private final BroadcastReceiver screenReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            applyEffectiveKeepScreenOn();
+        }
+    };
 
     /** Updates the existing window without changing its lifetime or input handling. */
     void setKeepScreenOn(boolean enabled) {
         keepScreenOn = enabled;
-        if (view != null) view.setKeepScreenOn(enabled);
+        if (enabled && (active || view != null)) registerScreenReceiver();
+        else if (!enabled) unregisterScreenReceiver();
+        applyEffectiveKeepScreenOn();
+    }
+
+    /** A work overlay keeps a screen lit only while the user already has the screen on. */
+    boolean effectiveKeepScreenOn() {
+        return shouldKeepScreenOn(keepScreenOn, isInteractive());
+    }
+
+    /** Pure gate shared with unit tests: never keep a non-interactive display lit. */
+    static boolean shouldKeepScreenOn(boolean requested, boolean interactive) {
+        return requested && interactive;
+    }
+
+    private boolean isInteractive() {
+        PowerManager power = service.getSystemService(PowerManager.class);
+        return power != null && power.isInteractive();
+    }
+
+    private void applyEffectiveKeepScreenOn() {
+        if (view != null) view.setKeepScreenOn(effectiveKeepScreenOn());
+    }
+
+    private void registerScreenReceiver() {
+        if (receiverRegistered) return;
+        IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_ON);
+        filter.addAction(Intent.ACTION_SCREEN_OFF);
+        if (Build.VERSION.SDK_INT >= 33) service.registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        else service.registerReceiver(screenReceiver, filter);
+        receiverRegistered = true;
+    }
+
+    private void unregisterScreenReceiver() {
+        if (!receiverRegistered) return;
+        receiverRegistered = false;
+        try { service.unregisterReceiver(screenReceiver); } catch (IllegalArgumentException error) { Log.w(TAG, "Screen receiver already unregistered", error); }
     }
 
     /** Uses the service context so destroying a Flutter activity cannot remove the window. */
@@ -62,9 +109,13 @@ final class WorkKeepAliveOverlay {
             return;
         }
         permissionMissingLogged = false;
-        if (view != null) return;
+        if (view != null) {
+            applyEffectiveKeepScreenOn();
+            return;
+        }
+        if (keepScreenOn) registerScreenReceiver();
         View next = new View(service);
-        next.setKeepScreenOn(keepScreenOn);
+        next.setKeepScreenOn(effectiveKeepScreenOn());
         next.setBackgroundColor(Color.BLACK);
         next.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         int type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
@@ -92,10 +143,12 @@ final class WorkKeepAliveOverlay {
     void close() {
         active = false;
         remove();
+        unregisterScreenReceiver();
     }
 
     /** Removes the actual window without waiting for a notification result to expire. */
     private void remove() {
+        unregisterScreenReceiver();
         if (view == null) return;
         View current = view;
         view = null;

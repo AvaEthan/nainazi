@@ -30,3 +30,12 @@
 - Runtime plumbing: `ToolPkgRegisteredFunctionHook.mode` / `ToolPkgFunctionHookRuntime.mode` (`Option<String>`, default `None` = `"intercept"`), validated in `validateFunctionHooks` (only `intercept` or `observe` allowed).
 - `ToolPkgToolLifecycleBridge::onToolCallInterceptAsync` skips hooks with `mode == Some("observe")`; observe hooks still receive all lifecycle notifications via the async `deliver` path (`scheduleToolPkgNotification`).
 - Timeout policy on `tool_call_intercept` remains `ToolCallFailClosed` for non-observe hooks, returning a single-call failed tool result with explicit retry instructions (never aborting the chat session).
+
+## 2026-12-26 亮屏交互门禁与终端会话回收
+- **工作时保持亮屏**：`WorkKeepAliveOverlay` 与 `OperitKeepAlivePlugin` 增加 `PowerManager.isInteractive` 硬门禁与 `ACTION_SCREEN_ON`/`ACTION_SCREEN_OFF` 监听——只有屏幕当前处于交互态（亮屏）且存在 `running` 会话时才保持 `FLAG_KEEP_SCREEN_ON`；息屏后悬浮窗继续保留用于后台保活，但立即撤下亮屏标志，绝不拉亮屏幕。
+- **终端 close 幂等与孤儿回收**：
+  - `AndroidTerminalPrivileges` 对未知 handle 或远端进程已不存在的 `close` 返回幂等成功（不再抛 `Shizuku terminal session does not exist`）。
+  - `ProfileTerminalHost::closeSession`/`closeSessionIfIdle` 对未注册或已关闭会话返回 `success: true`，保证插件 `forget` 清理内存账本。
+  - 内置插件 `super_admin`（version 1.0.3）`track` 请求新增可选 `family` 字段：`sessionName` 传真实会话名前缀（用于 `closeIfIdle` 匹配），`family` 用于家族租约计数，修复此前 family 名不匹配导致空闲回收全部失败的问题。
+  - `AndroidTerminalHost::listSessions` 回收已退出及连续 30 分钟无活动且未运行命令的原生 PTY 会话，防止 JS runtime 销毁后遗留孤儿 `bash -i`。
+- **快速门禁 CI**：新增 `.github/workflows/quick-gate.yml`，并行执行 Rust 核心 `cargo check`/单测、Android native Rust 交叉 `cargo check`、keep-alive Robolectric 单测与 `work_screen_awake_test.dart` + super_admin 会话单测。
