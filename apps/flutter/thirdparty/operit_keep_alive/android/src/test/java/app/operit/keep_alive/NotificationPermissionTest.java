@@ -46,6 +46,7 @@ public class NotificationPermissionTest {
         plugin.onAttachedToEngine(engine);
         binding = mock(ActivityPluginBinding.class);
         activity = mock(Activity.class);
+        when(activity.getWindow()).thenReturn(mock(android.view.Window.class));
         when(binding.getActivity()).thenReturn(activity);
         when(activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS))
             .thenReturn(PackageManager.PERMISSION_DENIED);
@@ -85,6 +86,18 @@ public class NotificationPermissionTest {
         initialize();
         plugin.onAttachedToActivity(binding);
         verify(activity).requestPermissions(eq(new String[] {Manifest.permission.POST_NOTIFICATIONS}), anyInt());
+    }
+
+    /** Activity windows can be absent while the framework tears down an activity; detach must still succeed. */
+    @Test
+    public void windowlessActivityDetachStillRemovesListenersWithoutCrashing() {
+        android.view.Window window = activity.getWindow();
+        when(activity.getWindow()).thenReturn(null);
+        plugin.onAttachedToActivity(binding);
+        plugin.onDetachedFromActivity();
+        verify(binding).removeOnNewIntentListener(plugin);
+        verify(binding).removeRequestPermissionsResultListener(plugin);
+        verify(window, never()).clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
 
     /** Preserves existing grants without asking the user again. */

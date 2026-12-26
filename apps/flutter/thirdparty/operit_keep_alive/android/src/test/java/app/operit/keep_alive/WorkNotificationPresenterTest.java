@@ -175,6 +175,7 @@ public class WorkNotificationPresenterTest {
         clearInvocations(manager);
         ActivityPluginBinding binding = mock(ActivityPluginBinding.class);
         Activity activity = mock(Activity.class);
+        when(activity.getWindow()).thenReturn(mock(android.view.Window.class));
         when(binding.getActivity()).thenReturn(activity);
         when(activity.getIntent()).thenReturn(activation("completed"));
         plugin.onAttachedToActivity(binding);
