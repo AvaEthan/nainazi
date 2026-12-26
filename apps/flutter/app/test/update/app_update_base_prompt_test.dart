@@ -146,6 +146,8 @@ void main() {
         deleteSelection: (path) async {
           removed.add(path);
         },
+        loadSettings: () async => <String, Object?>{},
+        saveSettings: (values) async {},
       );
       await controller.check();
       await controller.start();
@@ -175,6 +177,8 @@ void main() {
         backend: backend,
         pickBase: () async => cancel ? null : '/wrong',
         deleteSelection: (_) async {},
+        loadSettings: () async => <String, Object?>{},
+        saveSettings: (values) async {},
       );
       await controller.check();
       await controller.start();
@@ -196,7 +200,11 @@ void main() {
   test('no-original choice uses full only when declared available', () async {
     for (final full in [true, false]) {
       final backend = _Backend()..fullAvailable = full;
-      final controller = AppUpdateController(backend: backend);
+      final controller = AppUpdateController(
+        backend: backend,
+        loadSettings: () async => <String, Object?>{},
+        saveSettings: (values) async {},
+      );
       await controller.check();
       await controller.start();
       await controller.withoutBase();
@@ -223,6 +231,8 @@ void main() {
       final controller = AppUpdateController(
         backend: backend,
         pickBase: () async => throw StateError('Picker must not open'),
+        loadSettings: () async => <String, Object?>{},
+        saveSettings: (values) async {},
       );
       await controller.check();
       await controller.start();
@@ -236,7 +246,11 @@ void main() {
     'prompt has the required choices and unavailable state has only acknowledgement',
     (tester) async {
       final backend = _Backend()..fullAvailable = false;
-      final controller = AppUpdateController(backend: backend);
+      final controller = AppUpdateController(
+        backend: backend,
+        loadSettings: () async => <String, Object?>{},
+        saveSettings: (values) async {},
+      );
       await controller.check();
       await tester.pumpWidget(_app(AppUpdateDialog(controller: controller)));
       await tester.pumpAndSettle();
@@ -266,7 +280,11 @@ void main() {
         buildSignature: '',
       );
       final backend = _Backend()..failCheck = true;
-      final controller = AppUpdateController(backend: backend);
+      final controller = AppUpdateController(
+        backend: backend,
+        loadSettings: () async => <String, Object?>{},
+        saveSettings: (values) async {},
+      );
       await controller.check();
       await tester.pumpWidget(
         _app(
@@ -304,7 +322,11 @@ void main() {
         buildSignature: '',
       );
       final backend = _Backend()..hasUpdate = false;
-      final controller = AppUpdateController(backend: backend);
+      final controller = AppUpdateController(
+        backend: backend,
+        loadSettings: () async => <String, Object?>{},
+        saveSettings: (values) async {},
+      );
       await tester.pumpWidget(
         _app(
           AppUpdateScope(

@@ -83,7 +83,18 @@ void main() {
         containsAll(<String>['终端与后台', '问题修复']));
     expect(blocks.any((b) => b.text.startsWith('##') || b.text.contains('`')), isFalse);
     expect(blocks.any((b) => b.text.startsWith('对比上一版本')), isFalse);
-    expect(blocks.where((b) => b.kind == ReleaseNoteBlockKind.bullet).length, 2);
+    final detailsIndex = blocks.indexWhere((b) => b.kind == ReleaseNoteBlockKind.detailsStart);
+    expect(detailsIndex, greaterThan(0));
+    final mainBullets = blocks
+        .take(detailsIndex)
+        .where((b) => b.kind == ReleaseNoteBlockKind.bullet)
+        .toList();
+    expect(mainBullets, hasLength(2));
+    final detailBullets = blocks
+        .skip(detailsIndex)
+        .where((b) => b.kind == ReleaseNoteBlockKind.bullet)
+        .map((b) => b.text);
+    expect(detailBullets, contains('构建号：build 70'));
   });
   test('summary strips backticks and generic angle brackets are not mistaken for html', () {
     final s = parseReleaseNoteBlocks('<summary>构建 `v1` 信息</summary>');
