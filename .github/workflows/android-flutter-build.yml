@@ -374,6 +374,26 @@ jobs:
             tools/release/dist/nova-provenance.json
             tools/release/dist/SHA256SUMS
 
+      # Patches are strictly best-effort: the full APK release above is already
+      # published, so any patch/download/reconstruction failure never blocks a release.
+      - name: Build incremental update patches (best effort)
+        if: github.event_name != 'workflow_dispatch' || !inputs.skip_regressions
+        continue-on-error: true
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.NOVA_RELEASE_TOKEN != '' && secrets.NOVA_RELEASE_TOKEN || github.token }}
+          TAG_VERSION: ${{ steps.nova_assets.outputs.tag_version }}
+        run: python tools/build_scripts/nova_incremental.py build --tag-version "$TAG_VERSION" --base-count 2
+
+      - name: Upload incremental update assets (best effort)
+        if: github.event_name != 'workflow_dispatch' || !inputs.skip_regressions
+        continue-on-error: true
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.NOVA_RELEASE_TOKEN != '' && secrets.NOVA_RELEASE_TOKEN || github.token }}
+          TAG_NAME: v${{ steps.nova_assets.outputs.tag_version }}
+        run: python tools/build_scripts/nova_incremental.py upload --tag "$TAG_NAME"
+
       - name: Build and package Android module
         if: github.event_name == 'workflow_dispatch'
         shell: pwsh
