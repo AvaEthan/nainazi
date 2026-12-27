@@ -373,7 +373,7 @@ internal class AndroidPackageOperations(
                 }
             } catch (error: Throwable) {
                 // Never silently swallow: log the concrete exception type and surface it in status snippet.
-                app.operit.util.AppLogger.w("SelfUpdate", "Status file read failed ($statusPath): ${error.javaClass.simpleName}: ${error.message}")
+                app.operit.util.AppLogger.e("SelfUpdate", "Status file read failed ($statusPath): ${error.javaClass.simpleName}: ${error.message}")
                 "STATUS_FILE_READ_ERROR:${error.javaClass.simpleName}"
             }
         }

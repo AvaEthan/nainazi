@@ -212,7 +212,7 @@ class OwnerSystemCapabilityChannel(
                         val report = AndroidPackageOperations.peekSelfUpdateVerification(activity)
                         activity.runOnUiThread { result.success(report) }
                     } catch (error: Throwable) {
-                        app.operit.util.AppLogger.w("SelfUpdate", "peek failed, will retry: ${error.message}")
+                        app.operit.util.AppLogger.e("SelfUpdate", "peek failed, will retry: ${error.message}")
                         activity.runOnUiThread { result.error("SELF_UPDATE_VERIFY_RETRY", error.message, null) }
                     }
                 }
@@ -2645,7 +2645,7 @@ class OwnerSystemCapabilityChannel(
                         .put("activation", org.json.JSONObject().put("type", "self_update_verify"))
                     systemSendNotification(params)
                 }.onFailure { notifyError ->
-                    app.operit.util.AppLogger.w("SelfUpdate", "Failed to post self-update failure notification: ${notifyError.message}")
+                    app.operit.util.AppLogger.e("SelfUpdate", "Failed to post self-update failure notification: ${notifyError.message}")
                 }
             }
         }
