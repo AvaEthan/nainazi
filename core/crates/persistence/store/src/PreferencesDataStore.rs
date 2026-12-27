@@ -782,8 +782,25 @@ where
         drop(subscribers);
         // Reconcile after registration so an update during the initial callback
         // cannot leave a live observer permanently holding the old snapshot.
-        if let Ok(mut subscriber) = callback.lock() {
-            subscriber.emit(self.versionedValue());
+        // Only clone the full snapshot when the revision actually advanced.
+        if let Ok(subscriber) = callback.lock() {
+            let needsReplay = match subscriber.lastVersion {
+                Some(last) => {
+                    let currentVersion = *self
+                        .inner
+                        .version
+                        .lock()
+                        .expect("StateFlow version mutex must not be poisoned");
+                    currentVersion > last
+                }
+                None => true,
+            };
+            drop(subscriber);
+            if needsReplay {
+                if let Ok(mut subscriber) = callback.lock() {
+                    subscriber.emit(self.versionedValue());
+                }
+            }
         }
         id
     }
@@ -806,26 +823,16 @@ where
         F: Fn(T) -> U + Send + Sync + 'static,
     {
         let transform = Arc::new(transform);
-        let initialValue = self.value();
-        let latest = Arc::new(Mutex::new(initialValue.clone()));
-        let stateFlow = StateFlow::new(transform(initialValue));
+        let initialProjected = transform(self.value());
+        let stateFlow = StateFlow::new(initialProjected);
         let target = Arc::downgrade(&stateFlow.inner);
-        let latestForSubscriber = Arc::clone(&latest);
-        let transformForSubscriber = Arc::clone(&transform);
+        // `subscribe` already deduplicates by revision and `set_value` deduplicates projected
+        // results, so retaining a full source clone in `latest` is unnecessary overhead.
         let subscriptionId = self.subscribe(move |value| {
             let Some(inner) = target.upgrade() else {
                 return;
             };
-            {
-                let mut latest = latestForSubscriber
-                    .lock()
-                    .expect("StateFlow map latest mutex must not be poisoned");
-                if *latest == value {
-                    return;
-                }
-                *latest = value.clone();
-            }
-            StateFlow { inner }.set_value(transformForSubscriber(value));
+            StateFlow { inner }.set_value(transform(value));
         });
         let source = self.clone();
         stateFlow.addUpstreamStateSubscription(StateFlowUpstreamSubscription::new(move || {
