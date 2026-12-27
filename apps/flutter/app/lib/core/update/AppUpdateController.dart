@@ -3,6 +3,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 
 import '../../l10n/AppLocalization.dart';
 import '../application/OperitBuildIdentity.dart';
@@ -52,6 +53,71 @@ class AppUpdateController extends ChangeNotifier {
        _loadSettings = loadSettings ?? _loadUpdateSettings,
        _saveSettings = saveSettings ?? _saveUpdateSettings {
     unawaited(_restoreSettings());
+    unawaited(_loadSelfUpdateVerification());
+  }
+
+  /// Reads the native post-restart Shizuku self-update verification report and
+  /// surfaces a failure to the user inside the update UI instead of hiding it in logcat.
+  /// Uses non-destructive peek on the native side; persists until ackSelfUpdateVerification.
+  Future<void> _loadSelfUpdateVerification() async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    const channel = MethodChannel('operit/runtime');
+    final stopwatch = Stopwatch()..start();
+    for (var attempt = 0; attempt < 300; attempt++) {
+      if (_disposed) return;
+      try {
+        final report = await channel.invokeMethod<String>(
+          'peekSelfUpdateVerification',
+        );
+        if (report == null) {
+          // No pending self-update (normal cold start): do not burn timer loops for 120s.
+          // Long-running pm install after an actual update is tracked by the native singleton poller
+          // and persisted in SharedPreferences until acked on a future launch.
+          return;
+        }
+        if (report.contains('仍在后台进行中')) {
+          await Future<void>.delayed(const Duration(seconds: 2));
+          continue;
+        }
+        // Surface failure in UI FIRST, then acknowledge native persistence so a failure between
+        // ack and _emit() can never cause the report to be lost without being shown.
+        if (report.startsWith('静默安装未生效') && !_disposed) {
+          error = report;
+          phase = AppUpdatePhase.failed;
+          _emit();
+        }
+        try {
+          await channel.invokeMethod<void>('ackSelfUpdateVerification');
+        } catch (ackError, ackStack) {
+          ClientLogger.w(
+            'Acknowledging self-update report failed',
+            tag: 'AppUpdate',
+            error: ackError,
+            stackTrace: ackStack,
+          );
+        }
+        return;
+      } on MissingPluginException catch (exception, stack) {
+        ClientLogger.w(
+          'Self-update verification channel not ready (attempt $attempt)',
+          tag: 'AppUpdate',
+          error: exception,
+          stackTrace: stack,
+        );
+      } catch (exception, stack) {
+        ClientLogger.w(
+          'Reading self-update verification failed (attempt $attempt)',
+          tag: 'AppUpdate',
+          error: exception,
+          stackTrace: stack,
+        );
+      }
+      await Future<void>.delayed(const Duration(seconds: 1));
+    }
+    ClientLogger.w(
+      'Self-update verification gave up after ${stopwatch.elapsed.inSeconds}s of polling',
+      tag: 'AppUpdate',
+    );
   }
 
   static final instance = AppUpdateController(

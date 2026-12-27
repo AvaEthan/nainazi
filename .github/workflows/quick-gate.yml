@@ -28,6 +28,11 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+      - name: Self-update and hot-reload contract tests
+        run: |
+          python3 apps/flutter/app/test/shizuku_self_update_contract_test.py
+          python3 apps/flutter/app/test/toolpkg_core_revision_hot_reload_contract_test.py
+          python3 apps/flutter/app/test/toolpkg_ui_reload_and_chat_switch_contract_test.py
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:

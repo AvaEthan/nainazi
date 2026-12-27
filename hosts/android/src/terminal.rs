@@ -1020,8 +1020,13 @@ impl operit_host_api::TerminalCommand::TerminalCommandExecution for CooperativeC
         result: HostResult<TerminalCommandOutput>,
         settled: HostResult<()>,
     ) -> HostResult<TerminalCommandOutput> {
+        // A timed-out command must never leave its PTY session alive: soft Ctrl+C (\x03) only returns
+        // bash to its prompt while background children (e.g. setsid-escaped or pipe-blocked jobs) keep
+        // running under the still-open proot. Retire the session unconditionally on timeout so Drop ->
+        // shutdown() -> terminateAndroidPtyProcess() reaps the entire process tree.
+        let timed_out = result.as_ref().map(|receipt| receipt.timedOut).unwrap_or(false);
         let mut state = self.host.lockState()?;
-        if result.is_err() || settled.is_err() {
+        if result.is_err() || settled.is_err() || timed_out {
             removeAndroidSessionMappings(&mut state, &self.sessionId);
             let removed = state.ptySessions.remove(&self.sessionId);
             drop(state);
@@ -2939,6 +2944,156 @@ mod tests {
 
         assert_eq!(error.message, "Android PTY reached EOF or stopped: I/O error (os error 5)");
         assert!(host.lockState().unwrap().hiddenExecutorKeyToSessionId.is_empty());
+    }
+
+    #[test]
+    fn timed_out_command_removes_only_target_session_and_leaves_unrelated_sessions_alive() {
+        fn stub_session(tag: &str) -> AndroidPtySession {
+            AndroidPtySession {
+                sessionName: format!("profile_test:{tag}"),
+                terminal: PROOT_TERMINAL.to_string(),
+                terminalType: "bash".to_string(),
+                workingDir: "/".to_string(),
+                process: AndroidPtyProcess::Local(999_999_900, Vec::new(), None),
+                masterFd: -1,
+                writer: Arc::new(Mutex::new(-1)),
+                reader: None,
+                output: Arc::new(TerminalPtyOutputBuffer::new(4096)),
+                commandOutput: Arc::new(operit_host_api::TerminalCommand::TerminalCommandBuffer::new(4096)),
+                screenOutput: Arc::new(Mutex::new(VecDeque::new())),
+                commandRunning: true,
+                processOwned: true,
+                exitCode: None,
+            }
+        }
+        let host = AndroidTerminalHost::new();
+        {
+            let mut state = host.lockState().unwrap();
+            state.ptySessions.insert("timeout-session".into(), stub_session("timeout"));
+            state.ptySessions.insert("other-session".into(), stub_session("other"));
+            state.hiddenExecutorKeyToSessionId.insert("bash:timeout-test".into(), "timeout-session".into());
+            state.hiddenExecutorKeyToSessionId.insert("bash:other-test".into(), "other-session".into());
+            state.sessionNameToId.insert("profile_test:timeout".into(), "timeout-session".into());
+            state.sessionNameToId.insert("profile_test:other".into(), "other-session".into());
+        }
+        let command = Box::new(CooperativeCommand {
+            host: host.clone(),
+            sessionId: "timeout-session".into(),
+            command: "sleep 30".to_string(),
+            terminal: "bash".to_string(),
+            terminalType: "bash".to_string(),
+            commandEcho: "sleep 30".to_string(),
+            commandNonce: "nonce-timeout-isolation".to_string(),
+            commandOutput: Arc::new(operit_host_api::TerminalCommand::TerminalCommandBuffer::new(16)),
+            timeoutMs: 100,
+            collected: Vec::new(),
+            workingDir: None,
+            writer: Arc::new(Mutex::new(-1)),
+        });
+        let receipt = operit_host_api::TerminalCommand::TerminalCommandExecution::finish(
+            command,
+            Ok(TerminalCommandOutput {
+                command: "sleep 30".into(),
+                output: String::new(),
+                exitCode: -1,
+                sessionId: "timeout-session".into(),
+                platform: PLATFORM.to_string(),
+                terminal: "bash".into(),
+                terminalType: "bash".into(),
+                timedOut: true,
+            }),
+            Ok(()),
+        )
+        .expect("timed-out receipt returned");
+        assert!(receipt.timedOut);
+        let state = host.lockState().unwrap();
+        assert!(!state.ptySessions.contains_key("timeout-session"), "timed-out session must be retired");
+        assert!(!state.hiddenExecutorKeyToSessionId.values().any(|v| v == "timeout-session"));
+        assert!(!state.sessionNameToId.values().any(|v| v == "timeout-session"));
+        assert!(state.ptySessions.contains_key("other-session"), "unrelated session must NOT be reaped");
+        assert_eq!(state.hiddenExecutorKeyToSessionId.get("bash:other-test").map(String::as_str), Some("other-session"));
+        assert_eq!(state.sessionNameToId.get("profile_test:other").map(String::as_str), Some("other-session"));
+        assert!(state.ptySessions.get("other-session").unwrap().commandRunning);
+    }
+
+    #[test]
+    fn timed_out_command_closes_session_even_when_interrupt_settles() {
+        let host = AndroidTerminalHost::new();
+        {
+            let mut state = host.lockState().unwrap();
+            state.hiddenExecutorKeyToSessionId.insert("bash:timeout-test".into(), "timeout-session".into());
+        }
+        let command = Box::new(CooperativeCommand {
+            host: host.clone(),
+            sessionId: "timeout-session".into(),
+            command: "sleep 30".to_string(),
+            terminal: "bash".to_string(),
+            terminalType: "bash".to_string(),
+            commandEcho: "sleep 30".to_string(),
+            commandNonce: "nonce-timeout-test".to_string(),
+            commandOutput: Arc::new(operit_host_api::TerminalCommand::TerminalCommandBuffer::new(16)),
+            timeoutMs: 100,
+            collected: Vec::new(),
+            workingDir: None,
+            writer: Arc::new(Mutex::new(-1)),
+        });
+        let receipt = operit_host_api::TerminalCommand::TerminalCommandExecution::finish(
+            command,
+            Ok(TerminalCommandOutput {
+                command: "sleep 30".into(),
+                output: String::new(),
+                exitCode: -1,
+                sessionId: "timeout-session".into(),
+                platform: PLATFORM.to_string(),
+                terminal: "bash".into(),
+                terminalType: "bash".into(),
+                timedOut: true,
+            }),
+            Ok(()),
+        )
+        .expect("timed-out receipt is still returned to caller");
+        assert!(receipt.timedOut);
+        let state = host.lockState().unwrap();
+        assert!(state.hiddenExecutorKeyToSessionId.is_empty());
+    }
+
+    #[test]
+    fn completed_command_keeps_session_reusable() {
+        let host = AndroidTerminalHost::new();
+        {
+            let mut state = host.lockState().unwrap();
+            state.hiddenExecutorKeyToSessionId.insert("bash:keep-test".into(), "keep-session".into());
+        }
+        let command = Box::new(CooperativeCommand {
+            host: host.clone(),
+            sessionId: "keep-session".into(),
+            command: "echo ok".to_string(),
+            terminal: "bash".to_string(),
+            terminalType: "bash".to_string(),
+            commandEcho: "echo ok".to_string(),
+            commandNonce: "nonce-keep-test".to_string(),
+            commandOutput: Arc::new(operit_host_api::TerminalCommand::TerminalCommandBuffer::new(16)),
+            timeoutMs: 5000,
+            collected: Vec::new(),
+            workingDir: None,
+            writer: Arc::new(Mutex::new(-1)),
+        });
+        let _ = operit_host_api::TerminalCommand::TerminalCommandExecution::finish(
+            command,
+            Ok(TerminalCommandOutput {
+                command: "echo ok".into(),
+                output: "ok".into(),
+                exitCode: 0,
+                sessionId: "keep-session".into(),
+                platform: PLATFORM.to_string(),
+                terminal: "bash".into(),
+                terminalType: "bash".into(),
+                timedOut: false,
+            }),
+            Ok(()),
+        );
+        let state = host.lockState().unwrap();
+        assert!(state.hiddenExecutorKeyToSessionId.contains_key("bash:keep-test"));
     }
 
     /// Resolves custom host mount roots and descendants without matching sibling names.

@@ -542,8 +542,10 @@ async fn native_restart_reopens_closed_cached_session_and_renders() {
     old.submit(old_commands).await.unwrap();
     assert!(old_updates.recv().await.is_none());
     assert!(ToolPkgComposeDslSession::resolve(&old.id()).is_err());
-    let id = openComposeDslSessionForContext(&mut cache, key.clone(), || {
-        Ok(ToolPkgComposeDslSession::new(Arc::new(engine.clone()), Arc::new(BTreeMap::new())))
+    let shared_engine: Arc<dyn operit_plugin_sdk::javascript::JsExecutionEngine> = Arc::new(engine.clone());
+    let create_engine = Arc::clone(&shared_engine);
+    let id = openComposeDslSessionForContext(&mut cache, key.clone(), &shared_engine, || {
+        Ok(ToolPkgComposeDslSession::new(create_engine, Arc::new(BTreeMap::new())))
     }).unwrap();
     assert_ne!(id, old.id(), "the live Rust manager must not return the closed capability");
     let reopened = ToolPkgComposeDslSession::resolve(&id).unwrap();
@@ -736,4 +738,35 @@ async fn native_initial_effect_publishes_after_render_completion() {
     }).await.expect("an effect state update must stream without a click");
     assert_revisions(&events);
     session.close(); engine.destroy();
+}
+
+/// Ensures a cached Compose session is never reused after its JS engine was replaced by a package reload.
+#[tokio::test(flavor = "current_thread")]
+async fn cached_session_rejects_replaced_engine() {
+    use crate::tools::packTool::RuntimePackageManager::openComposeDslSessionForContext;
+    setDefaultHostJavaScriptRuntimeHost(Arc::new(NativeHostJavaScriptRuntimeHost::new()));
+    setDefaultHostRuntimeTaskSchedulerHost(Arc::new(NativeHostRuntimeTaskSchedulerHost::new()));
+    let first_engine: Arc<dyn operit_plugin_sdk::javascript::JsExecutionEngine> =
+        Arc::new(JsEngine::new_toolpkg_registration_engine().unwrap());
+    let second_engine: Arc<dyn operit_plugin_sdk::javascript::JsExecutionEngine> =
+        Arc::new(JsEngine::new_toolpkg_registration_engine().unwrap());
+    let mut cache = std::collections::BTreeMap::new();
+    let key = ("reloaded-ui-page".to_string(), "package".to_string());
+
+    let first_id = openComposeDslSessionForContext(&mut cache, key.clone(), &first_engine, || {
+        Ok(ToolPkgComposeDslSession::new(Arc::clone(&first_engine), Arc::new(BTreeMap::new())))
+    }).unwrap();
+    let same_id = openComposeDslSessionForContext(&mut cache, key.clone(), &first_engine, || {
+        Ok(ToolPkgComposeDslSession::new(Arc::clone(&first_engine), Arc::new(BTreeMap::new())))
+    }).unwrap();
+    assert_eq!(first_id, same_id, "same live engine keeps its cached session");
+
+    let new_id = openComposeDslSessionForContext(&mut cache, key.clone(), &second_engine, || {
+        Ok(ToolPkgComposeDslSession::new(Arc::clone(&second_engine), Arc::new(BTreeMap::new())))
+    }).unwrap();
+    assert_ne!(first_id, new_id, "replaced engine must open a fresh session instead of reusing the stale one");
+    let old = ToolPkgComposeDslSession::resolve(&first_id);
+    if let Ok(old) = old { assert!(old.isClosed(), "stale cached session must be closed"); }
+    let current = ToolPkgComposeDslSession::resolve(&new_id).unwrap();
+    current.close();
 }

@@ -287,6 +287,13 @@ class NovaReleaseTests(unittest.TestCase):
         self.assertIn("if: ${{ github.event_name != 'workflow_dispatch' || !inputs.skip_regressions }}", text)
 
 
+    def test_quick_gate_runs_self_update_and_hot_reload_contracts(self):
+        workflow = (ROOT / ".github/workflows/quick-gate.yml").read_text(encoding="utf-8")
+        self.assertIn("python3 apps/flutter/app/test/shizuku_self_update_contract_test.py", workflow)
+        self.assertIn("python3 apps/flutter/app/test/toolpkg_core_revision_hot_reload_contract_test.py", workflow)
+        self.assertIn("python3 apps/flutter/app/test/toolpkg_ui_reload_and_chat_switch_contract_test.py", workflow)
+
+
 class ReleaseNotesStructuredTests(unittest.TestCase):
     def test_extract_changelog_stops_at_next_heading_and_trailers(self):
         import release_notes as rn

@@ -203,7 +203,10 @@ fn resolve_hook_result_with_policy(
 
 #[cfg(test)]
 mod tests {
-    use super::ToolPkgPreHookTimeout;
+    use super::{
+        toolPkgHookTimeoutPolicy, resolveHookResultByPolicy, ToolPkgHookTimeoutPolicy,
+        ToolPkgPreHookTimeout,
+    };
 
     /// Keeps after-event notifications and custom notification stages outside the before-hook deadline policy.
     /// Inner JS-engine timeout errors (TOOLPKG_BEFORE_HOOK_TIMEOUT: ...) must NEVER be swallowed

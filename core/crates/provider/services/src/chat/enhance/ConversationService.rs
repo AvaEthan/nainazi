@@ -279,6 +279,8 @@ impl ConversationService {
         summaryPrompt = beforePrepareContext.summary_prompt.expect(
             "SummaryHookContext.summary_prompt must be present after before_prepare_summary_prompt",
         );
+        let prepareSkipSummaryModelCall = beforePrepareContext.metadata.get("skipSummaryModelCall").and_then(|v| v.as_bool()).unwrap_or(false);
+        let prepareSummaryResult = beforePrepareContext.summary_result.clone();
         let beforeSendBaseContext = SummaryHookContext {
             stage: "before_send_to_model".to_string(),
             chat_id: summaryChatId.clone(),
@@ -303,6 +305,7 @@ impl ConversationService {
             self.runtime_context.summary_hooks().dispatchSummaryGenerateHooks(beforeSendBaseContext.clone())
             .await
             .map_err(AiServiceError::RequestFailed)?;
+        let prebuiltSummary = deterministicSummaryOverrideFlags(prepareSkipSummaryModelCall, &prepareSummaryResult, beforeSendContext.metadata.get("skipSummaryModelCall").and_then(|v| v.as_bool()).unwrap_or(false), &beforeSendContext.summary_result);
         preparedHistory = reconcileSummaryPreparedHistory(&beforeSendBaseContext, &beforeSendContext);
         summaryHistory = beforeSendContext.chat_history;
         systemPrompt = beforeSendContext
@@ -313,33 +316,40 @@ impl ConversationService {
             .expect("SummaryHookContext.summary_prompt must be present after before_send_to_model");
         let startedAtMs = currentTimeMillis();
         let mut firstOutputAtMs = None::<i64>;
-        let summaryStream = {
-            let mut service = summaryService.lock().await;
-            service.reset_token_counts();
-            service
-                .send_message(SendMessageRequest {
-                    chat_history: preparedHistory.clone(),
-                    model_parameters: modelParameters,
-                    thinking,
-                    stream: true,
-                    available_tools: availableTools,
-                    preserve_think_in_history: false,
-                    enable_retry: true,
-                    on_non_fatal_error: Some(onNonFatalError),
-                    on_tool_invocation: None,
-                })
-                .await?
+        let (mut summaryContent, usage, reportedUsage) = if let Some(text) = prebuiltSummary {
+            operit_util::AppLogger::AppLogger::i("ConversationService", &format!(
+                "chat.summary.deterministic skipModelCall=true chars={}", text.len(),
+            ));
+            (text.trim().to_string(), TokenCounts { input: 0, cached_input: 0, output: 0 }, None)
+        } else {
+            let summaryStream = {
+                let mut service = summaryService.lock().await;
+                service.reset_token_counts();
+                service
+                    .send_message(SendMessageRequest {
+                        chat_history: preparedHistory.clone(),
+                        model_parameters: modelParameters,
+                        thinking,
+                        stream: true,
+                        available_tools: availableTools,
+                        preserve_think_in_history: false,
+                        enable_retry: true,
+                        on_non_fatal_error: Some(onNonFatalError),
+                        on_tool_invocation: None,
+                    })
+                    .await?
+            };
+            let content = collect_response_text_observed(summaryStream, progress.as_ref(), || {
+                if firstOutputAtMs.is_none() {
+                    firstOutputAtMs = Some(currentTimeMillis());
+                }
+            })
+            .await?;
+            let reportedUsage = summaryService.lock().await.reported_token_usage();
+            let usage = TokenCounts::from_reported(reportedUsage.as_ref());
+            (content.trim().to_string(), usage, reportedUsage)
         };
-        let content = collect_response_text_observed(summaryStream, progress.as_ref(), || {
-            if firstOutputAtMs.is_none() {
-                firstOutputAtMs = Some(currentTimeMillis());
-            }
-        })
-        .await?;
         let completedAtMs = currentTimeMillis();
-        let mut summaryContent = content.trim().to_string();
-        let reportedUsage = summaryService.lock().await.reported_token_usage();
-        let usage = TokenCounts::from_reported(reportedUsage.as_ref());
         operit_util::AppLogger::AppLogger::i("ConversationService", &format!(
             "chat.summary.usage providerModel={providerModel} sameConversationModel={sameModel} reported={reportedUsage:?}",
         ));
@@ -671,6 +681,40 @@ fn summarySourceHistory(mut history: Vec<PromptTurn>, sameModel: bool) -> Vec<Pr
         });
     }
     history
+}
+
+/// Returns an explicit non-empty summary from hooks only when deterministic skipping is requested.
+///
+/// Requiring the opt-in flag in metadata (and never treating the pre-existing `summary_result`
+/// placeholder as authoritative) prevents accidental or partial hooks from bypassing model summary.
+#[allow(non_snake_case)]
+fn deterministicSummaryOverride(beforePrepare: &SummaryHookContext, beforeSend: &SummaryHookContext) -> Option<String> {
+    deterministicSummaryOverrideFlags(
+        beforePrepare.metadata.get("skipSummaryModelCall").and_then(|v| v.as_bool()).unwrap_or(false),
+        &beforePrepare.summary_result,
+        beforeSend.metadata.get("skipSummaryModelCall").and_then(|v| v.as_bool()).unwrap_or(false),
+        &beforeSend.summary_result,
+    )
+}
+
+#[allow(non_snake_case)]
+fn deterministicSummaryOverrideFlags(
+    prepareFlag: bool,
+    prepareResult: &Option<String>,
+    sendFlag: bool,
+    sendResult: &Option<String>,
+) -> Option<String> {
+    if sendFlag {
+        if let Some(value) = sendResult.as_ref().filter(|value| !value.trim().is_empty()) {
+            return Some(value.clone());
+        }
+    }
+    if prepareFlag {
+        if let Some(value) = prepareResult.as_ref().filter(|value| !value.trim().is_empty()) {
+            return Some(value.clone());
+        }
+    }
+    None
 }
 
 /// Preserves explicit prepared-history edits and rebuilds only changed source components.
@@ -1088,5 +1132,59 @@ mod summary_tests {
         let prefix = original["input"].as_array().unwrap();
         assert_eq!(&compact["input"].as_array().unwrap()[..prefix.len()], prefix.as_slice());
         assert_eq!(original["tools"], compact["tools"]);
+    }
+}
+
+#[cfg(test)]
+mod deterministic_summary_tests {
+    use super::*;
+
+    fn context_with(flag: Option<bool>, result: Option<&str>) -> SummaryHookContext {
+        let mut metadata = std::collections::HashMap::new();
+        if let Some(flag) = flag {
+            metadata.insert("skipSummaryModelCall".to_string(), json!(flag));
+        }
+        SummaryHookContext {
+            stage: "before_send_to_model".into(),
+            chat_id: None,
+            use_english: None,
+            previous_summary: None,
+            chat_history: Vec::new(),
+            prepared_history: Vec::new(),
+            system_prompt: None,
+            summary_prompt: None,
+            summary_result: result.map(str::to_string),
+            model_parameters: Vec::new(),
+            metadata,
+        }
+    }
+
+    #[test]
+    fn skip_flag_and_nonempty_summary_are_both_required() {
+        let base = context_with(None, None);
+        // Flag absent: a non-empty summary_result alone never skips the model.
+        let result_only = context_with(None, Some("prebuilt"));
+        assert!(deterministicSummaryOverride(&base, &result_only).is_none());
+        // Flag present: non-empty summary overrides model generation.
+        let with_flag = context_with(Some(true), Some("确定性账本摘要"));
+        assert_eq!(deterministicSummaryOverride(&base, &with_flag).as_deref(), Some("确定性账本摘要"));
+        // Flag present with blank summary: fall back to model instead of empty summary error.
+        let blank = context_with(Some(true), Some("   "));
+        assert!(deterministicSummaryOverride(&base, &blank).is_none());
+        assert!(deterministicSummaryOverride(&base, &context_with(Some(true), None)).is_none());
+        // Flags must pair with their own stage result: flag only on send must never authorize a
+        // leftover prepareResult, and flag only on prepare must never return a leftover sendResult.
+        assert_eq!(
+            deterministicSummaryOverrideFlags(false, &Some("leftover-send".into()), false, &Some("stale-send".into())),
+            None,
+        );
+        assert_eq!(
+            deterministicSummaryOverrideFlags(true, &None, false, &Some("stale-send".into())),
+            None,
+        );
+        assert_eq!(
+            deterministicSummaryOverrideFlags(false, &Some("stale-prepare".into()), true, &None),
+            None,
+        );
     }
 }

@@ -106,6 +106,16 @@ impl RuntimeStorageHost for MemoryStorage {
             .cloned()
             .ok_or_else(|| HostError::new("missing fixture file"))
     }
+    /// Reads a bounded slice of a committed virtual file.
+    fn readBytesRange(&self, path: &str, offset: u64, length: usize) -> HostResult<Vec<u8>> {
+        let guard = self.files.lock().unwrap();
+        let bytes = guard
+            .get(path)
+            .ok_or_else(|| HostError::new("missing fixture file"))?;
+        let start = (offset as usize).min(bytes.len());
+        let end = start.saturating_add(length).min(bytes.len());
+        Ok(bytes[start..end].to_vec())
+    }
     /// Writes fixture files into the virtual storage map.
     fn writeBytes(&self, path: &str, content: &[u8]) -> HostResult<()> {
         self.files
@@ -407,4 +417,47 @@ async fn cancellation_and_dropped_future_discard_only_their_attempt() {
             usize::from(scenario != 0)
         );
     }
+}
+
+/// BF5 regression: partSizeBytes must propagate storage.list IO errors instead of returning 0
+/// (returning 0 in append mode would re-download already written bytes and corrupt the part).
+struct FailingListStorage;
+impl RuntimeStorageHost for FailingListStorage {
+    fn runtimeRootDir(&self) -> Option<std::path::PathBuf> { None }
+    fn workspaceRootDir(&self) -> Option<std::path::PathBuf> { None }
+    fn readBytes(&self, _: &str) -> HostResult<Vec<u8>> { Err(HostError::new("unsupported")) }
+    fn readBytesRange(&self, _: &str, _: u64, _: usize) -> HostResult<Vec<u8>> { Err(HostError::new("unsupported")) }
+    fn writeBytes(&self, _: &str, _: &[u8]) -> HostResult<()> { Err(HostError::new("unsupported")) }
+    fn appendBytes(&self, _: &str, _: &[u8]) -> HostResult<()> { Err(HostError::new("unsupported")) }
+    fn flushFile(&self, _: &str) -> HostResult<()> { Ok(()) }
+    fn delete(&self, _: &str, _: bool) -> HostResult<()> { Ok(()) }
+    fn exists(&self, _: &str) -> HostResult<bool> { Ok(false) }
+    fn list(&self, _: &str) -> HostResult<Vec<RuntimeStorageEntry>> { Err(HostError::new("simulated EIO on list")) }
+}
+
+#[test]
+fn part_size_bytes_propagates_storage_list_errors() {
+    let err = partSizeBytes(&FailingListStorage, "updates/pkg.parts", "updates/pkg.parts/part-0")
+        .unwrap_err();
+    assert!(err.contains("simulated EIO"), "{err}");
+    // Missing part entry (Ok(empty)) returns 0 legitimately.
+    let memory = MemoryStorage {
+        files: Arc::new(Mutex::new(BTreeMap::new())),
+        pending: Arc::new(AtomicUsize::new(0)),
+        discarded: Arc::new(AtomicUsize::new(0)),
+    };
+    assert_eq!(partSizeBytes(&memory, "updates/pkg.parts", "updates/pkg.parts/part-0").unwrap(), 0);
+}
+
+/// BF5 regression: slow-window throughput on resumed part must exclude pre-existing bytes.
+#[test]
+fn resumed_window_start_bytes_excludes_prior_part_bytes() {
+    let existing = 4 * 1024 * 1024u64;
+    // 15s window, 30 KiB/s trickle AFTER 4 MiB already on disk -> must be ~30 KiB/s (< 128 KiB/s), not > 128 KiB/s.
+    let total_done = existing + 30 * 1024 * 15;
+    let bps_fixed = segmentWindowBps(total_done, existing, 15_000);
+    assert_eq!(bps_fixed, 30 * 1024);
+    // Old bug: windowStartBytes = 0 would report (existing + delta) / 15s ≈ 307 KiB/s (false healthy).
+    let bps_buggy = segmentWindowBps(total_done, 0, 15_000);
+    assert!(bps_buggy > SEGMENT_MIN_BYTES_PER_SEC && bps_fixed < SEGMENT_MIN_BYTES_PER_SEC);
 }

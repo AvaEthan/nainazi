@@ -1,3 +1,4 @@
+import 'dart:async';
 // ignore_for_file: file_names
 
 import 'package:flutter/material.dart';
@@ -51,19 +52,25 @@ Future<ContributionPresentationResult?> showEmbeddedContributionDialog({
     throw ArgumentError('Host state cannot replace the presentation envelope.');
   }
   final presentation = ContributionPresentationContext.create(input: input);
+  final isFullScreen =
+      (input is Map && input['fullscreen'] == true) ||
+      registered.moduleSpec['fullscreen'] == true;
+  final dialogTitle = isFullScreen ? null : registered.title;
   var completed = false;
+
+  bool switchingChat = false;
+  final dialogScaffoldMessengerKey = GlobalKey<ScaffoldMessengerState>();
   return showDialog<ContributionPresentationResult>(
     context: context,
-    barrierDismissible: false,
-    builder: (dialogContext) => PopScope(
-      canPop: false,
-      child: ToolPkgUiLauncherScreen(
+    barrierDismissible: isFullScreen,
+    builder: (dialogContext) {
+      final screen = ToolPkgUiLauncherScreen(
         clients: clients,
         plugin: plugin,
         initialRouteId: registered.routeId,
         embeddedScreenPath: registered.screen,
         showLauncherChrome: false,
-        dialogTitle: registered.title,
+        dialogTitle: dialogTitle,
         initialState: <String, Object?>{
           ...hostState,
           'presentation': presentation.toJson(),
@@ -72,8 +79,42 @@ Future<ContributionPresentationResult?> showEmbeddedContributionDialog({
           registered.moduleSpec,
         ),
         onActionResult: (raw) {
-          if (completed || !dialogContext.mounted) {
+          if (completed || switchingChat || !dialogContext.mounted) {
             return;
+          }
+          if (isFullScreen && raw is Map) {
+            final value = raw['type'] == 'toolpkg.presentation.complete' && raw['value'] is Map
+                ? raw['value'] as Map
+                : raw;
+            if (value['type'] == 'toolpkg.chat.activate' &&
+                value['chatId'] is String &&
+                (value['chatId'] as String).trim().isNotEmpty) {
+              final targetChatId = value['chatId'] as String;
+              if (targetChatId == hostState['chatId']) {
+                completed = true;
+                Navigator.of(dialogContext).pop();
+                return;
+              }
+              switchingChat = true;
+              final messenger = dialogScaffoldMessengerKey.currentState ??
+                  ScaffoldMessenger.maybeOf(dialogContext);
+              unawaited(() async {
+                try {
+                  await clients.chatRuntimeHolderMain.switchChat(chatId: targetChatId);
+                  completed = true;
+                  if (dialogContext.mounted) {
+                    Navigator.of(dialogContext).pop();
+                  }
+                } catch (error) {
+                  switchingChat = false;
+                  if (dialogContext.mounted) {
+                    (messenger ?? ScaffoldMessenger.maybeOf(dialogContext))
+                        ?.showSnackBar(SnackBar(content: Text('切换会话失败：$error')));
+                  }
+                }
+              }());
+              return;
+            }
           }
           final result = ContributionPresentationResult.fromActionResult(
             raw,
@@ -91,7 +132,17 @@ Future<ContributionPresentationResult?> showEmbeddedContributionDialog({
           completed = true;
           Navigator.of(dialogContext).pop(result);
         },
-      ),
-    ),
+      );
+      if (!isFullScreen) return PopScope(canPop: false, child: screen);
+      // Fullscreen Dialog sits above the root ScaffoldMessenger; wrap its own local ScaffoldMessenger
+      // so SnackBars (e.g. switchChat failure) render inside the fullscreen overlay.
+      return Dialog(
+        insetPadding: EdgeInsets.zero,
+        child: ScaffoldMessenger(
+          key: dialogScaffoldMessengerKey,
+          child: Scaffold(body: SizedBox.expand(child: screen)),
+        ),
+      );
+    },
   );
 }

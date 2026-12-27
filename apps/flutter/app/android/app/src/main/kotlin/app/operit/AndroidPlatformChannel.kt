@@ -77,6 +77,27 @@ class AndroidPlatformChannel(
             "setLocalRuntimeStorage" -> setLocalRuntimeStorage(call, result)
             "startLocalCoreService" -> startLocalCoreService(result)
             "switchRuntimeIdentity" -> result.success("{\"ok\":true,\"restartRequired\":true}")
+            // Android hosts the Core in-process: the following terminateApplication destroys the
+            // runtime, stops OperitCoreService and kills the process. Acknowledge explicitly so
+            // restartToInstall never fails with MethodChannel notImplemented (Not found).
+            "stopGateway" -> result.success("{\"ok\":true}")
+            "peekSelfUpdateVerification", "consumeSelfUpdateVerification" -> {
+                val activity = activity
+                runtimeHost.runBackground {
+                    try {
+                        val report = AndroidPackageOperations.peekSelfUpdateVerification(activity)
+                        activity.runOnUiThread { result.success(report) }
+                    } catch (error: Throwable) {
+                        activity.runOnUiThread { result.error("SELF_UPDATE_VERIFY_RETRY", error.message, null) }
+                    }
+                }
+            }
+            "ackSelfUpdateVerification" -> {
+                runtimeHost.runBackground {
+                    AndroidPackageOperations.ackSelfUpdateVerification(activity)
+                    activity.runOnUiThread { result.success(null) }
+                }
+            }
             "restartApplication",
             "terminateApplication" -> terminateApplication(result)
             "localRuntimeStartupStatus" -> localRuntimeStartupStatus(result)

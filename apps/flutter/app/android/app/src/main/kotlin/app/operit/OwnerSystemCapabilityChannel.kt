@@ -205,6 +205,24 @@ class OwnerSystemCapabilityChannel(
             "ownerSystemLanguageCode" -> ownerSystemLanguageCode(result)
             "ownerSystemRecognizeText" -> ownerSystemRecognizeText(call, result)
             "ownerSystemOperation" -> ownerSystemOperation(call, result)
+            "peekSelfUpdateVerification", "consumeSelfUpdateVerification" -> {
+                // SHA-256 of the installed APK runs on background executor, never on main thread.
+                runtimeHost.runBackground {
+                    try {
+                        val report = AndroidPackageOperations.peekSelfUpdateVerification(activity)
+                        activity.runOnUiThread { result.success(report) }
+                    } catch (error: Throwable) {
+                        app.operit.util.AppLogger.w("SelfUpdate", "peek failed, will retry: ${error.message}")
+                        activity.runOnUiThread { result.error("SELF_UPDATE_VERIFY_RETRY", error.message, null) }
+                    }
+                }
+            }
+            "ackSelfUpdateVerification" -> {
+                runtimeHost.runBackground {
+                    AndroidPackageOperations.ackSelfUpdateVerification(activity)
+                    activity.runOnUiThread { result.success(null) }
+                }
+            }
             "ownerSystemVideoRead" -> ownerSystemVideoRead(call, result)
             "ownerFileOpen" -> ownerFilePresentation(call, result, "openFile")
             "ownerFileShare" -> ownerFilePresentation(call, result, "shareFile")
@@ -2613,6 +2631,23 @@ class OwnerSystemCapabilityChannel(
             cachedMediaProjectionCaptureManager = null
             cachedMediaProjection = null
             null
+        }
+    }
+    init {
+        // Only start the singleton background poller when a self-update is actually pending.
+        // Poller deduplicates via selfUpdateVerifyThread guard; SHA hashing runs off main thread.
+        if (AndroidPackageOperations.hasPendingSelfUpdateVerification(activity)) {
+            AndroidPackageOperations.ensureSelfUpdateVerificationPoller(activity) { report ->
+                runCatching {
+                    val params = org.json.JSONObject()
+                        .put("title", "Operit 静默安装未生效")
+                        .put("message", report)
+                        .put("activation", org.json.JSONObject().put("type", "self_update_verify"))
+                    systemSendNotification(params)
+                }.onFailure { notifyError ->
+                    app.operit.util.AppLogger.w("SelfUpdate", "Failed to post self-update failure notification: ${notifyError.message}")
+                }
+            }
         }
     }
 }

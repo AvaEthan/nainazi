@@ -165,6 +165,7 @@ export interface ToolResultMap {
   chat_schedule_message: ChatScheduleMessageResultData;
   chat_cancel_scheduled_message: ChatCancelScheduledMessageResultData;
   chat_cancel: ChatCancelResultData;
+  chat_compact: JsonResultData;
   chat_read_extension: ChatReadExtensionResultData;
   chat_write_extension: ChatWriteExtensionResultData;
   chat_delete_extension: ChatDeleteExtensionResultData;

@@ -439,6 +439,8 @@ fn validatePreparedChatText(chatId: &str, text: &str) -> Result<(), String> {
 
 /// Starts the chat service and manages generic conversations and execution participants.
 pub trait ChatHost: Send + Sync {
+    /// Runs the native manual compaction pipeline for the target chat (or current chat when empty string).
+    fn compact(&self, chatId: String) -> JsFuture<JsonResultData>;
     /// Commits prepared assistant text once by chat ID and timestamp, without changing the selected chat.
     fn deliverPrepared(&self, request: ChatPreparedMessageRequest) -> JsFuture<ChatPreparedDeliveryResultData>;
     /// Durably schedules prepared assistant text for a chat. The host handles delivery and platform restrictions.

@@ -4,9 +4,22 @@ import 'dart:async';
 
 /// Distinguishes registration-only toggles from possible plugin code replacements.
 class ToolPkgCatalogChange {
-  const ToolPkgCatalogChange({required this.reloadPluginCode});
+  const ToolPkgCatalogChange({
+    required this.reloadPluginCode,
+    this.packageNames,
+  });
 
   final bool reloadPluginCode;
+
+  /// Package identifiers affected by the mutation. `null` means the producer
+  /// could not narrow the scope (treat as a global mutation).
+  final Set<String>? packageNames;
+
+  /// Returns whether this mutation can affect [packageName].
+  bool affectsPackage(String packageName) {
+    final names = packageNames;
+    return names == null || names.contains(packageName);
+  }
 }
 
 /// Broadcasts ToolPkg catalog mutations so navigation surfaces can reload
@@ -17,10 +30,23 @@ class ToolPkgCatalogChangeBus {
   static final StreamController<ToolPkgCatalogChange> _changes =
       StreamController<ToolPkgCatalogChange>.broadcast();
 
-  /// Unknown mutations may replace code even when registration metadata is equal.
-  /// Enable/disable operations can preserve sessions for unchanged registrations.
-  static void notifyCatalogChanged({bool reloadPluginCode = true}) {
-    _changes.add(ToolPkgCatalogChange(reloadPluginCode: reloadPluginCode));
+  /// Core `extensionCatalogRevisionFlow` increments on catalog mutations (imports, updates,
+  /// removals, and enable/disable toggles) without narrowing packageNames. OperitMainScreen
+  /// conservatively broadcasts `reloadPluginCode: true` with `packageNames: null` so open
+  /// ToolPkg surfaces never keep referencing a replaced/destroyed JS runtime. Local UI-only
+  /// callers may pass `reloadPluginCode: false` or scoped `packageNames` explicitly.
+  static void notifyCatalogChanged({
+    bool reloadPluginCode = true,
+    Set<String>? packageNames,
+  }) {
+    _changes.add(
+      ToolPkgCatalogChange(
+        reloadPluginCode: reloadPluginCode,
+        packageNames: packageNames == null
+            ? null
+            : Set<String>.unmodifiable(packageNames),
+      ),
+    );
   }
 
   /// Subscribes a listener to catalog change events.

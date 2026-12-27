@@ -79,6 +79,11 @@ impl Stream for ToolPkgComposeDslEventStream {
 
 impl ToolPkgComposeDslSession {
     /// Creates shared session state once for an explicitly owned page execution context.
+    /// Returns whether this session was created over the exact given engine instance.
+    pub(super) fn usesEngine(&self, engine: &Arc<dyn JsExecutionEngine>) -> bool {
+        Arc::ptr_eq(&self.state.engine, engine)
+    }
+
     pub(super) fn new(engine: Arc<dyn JsExecutionEngine>, resources: Arc<BTreeMap<String, String>>) -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
         let state = Arc::new(ComposeSessionState {

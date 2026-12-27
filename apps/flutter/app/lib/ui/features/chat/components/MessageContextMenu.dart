@@ -559,19 +559,83 @@ class _MessageContextMenuState extends State<MessageContextMenu> {
         'ToolPkg container not found: ${item.containerPackageName}',
       );
     }
+    final fullscreenDialog = dialogResult['fullscreen'] == true;
+    var dialogClosed = false;
+    var switchingChat = false;
+    final localDialogMessengerKey = GlobalKey<ScaffoldMessengerState>();
     await showDialog<void>(
       context: context,
-      barrierDismissible: false,
-      builder: (context) => ToolPkgUiLauncherScreen(
-        clients: widget.clients,
-        plugin: plugin,
-        initialRouteId: dialog.screen,
-        embeddedScreenPath: dialog.screen,
-        showLauncherChrome: false,
-        dialogTitle: dialogTitle,
-        initialState: state,
-        initialModuleSpec: moduleSpec,
-      ),
+      barrierDismissible: fullscreenDialog,
+      builder: (dialogContext) {
+        final screen = ToolPkgUiLauncherScreen(
+          clients: widget.clients,
+          plugin: plugin,
+          initialRouteId: dialog.screen,
+          embeddedScreenPath: dialog.screen,
+          showLauncherChrome: false,
+          dialogTitle: fullscreenDialog ? null : dialogTitle,
+          initialState: state,
+          initialModuleSpec: moduleSpec,
+          onActionResult: fullscreenDialog
+              ? (raw) {
+                  if (dialogClosed || switchingChat || !dialogContext.mounted || raw is! Map) return;
+                  final type = raw['type'];
+                  Object? payload = raw;
+                  if (type == 'toolpkg.presentation.complete' && raw['value'] is Map) {
+                    payload = raw['value'] as Map;
+                  }
+                  final isActivate = payload is Map &&
+                      payload['type'] == 'toolpkg.chat.activate' &&
+                      payload['chatId'] is String &&
+                      (payload['chatId'] as String).trim().isNotEmpty;
+                  final shouldClose = type == 'toolpkg.presentation.cancel' ||
+                      type == 'toolpkg.chat.activate' ||
+                      type == 'toolpkg.ui.close' ||
+                      isActivate ||
+                      (type == 'toolpkg.presentation.complete' && payload is Map);
+                  if (!shouldClose) return;
+                  // MessageContextMenu's ToolPkg dialog only reacts to chat activation and close signals;
+                  // its showDialog<void> result is intentionally unused (presentation results are for
+                  // EmbeddedContributionDialog callers, not the chat context menu).
+                  final targetChatId = isActivate ? payload['chatId'] as String : null;
+                  if (targetChatId == null || targetChatId == widget.chatId) {
+                    dialogClosed = true;
+                    Navigator.of(dialogContext).pop();
+                    return;
+                  }
+                  switchingChat = true;
+                  final messenger = ScaffoldMessenger.maybeOf(context);
+                  unawaited(() async {
+                    try {
+                      await widget.clients.chatRuntimeHolderMain
+                          .switchChat(chatId: targetChatId);
+                      dialogClosed = true;
+                      if (dialogContext.mounted) {
+                        Navigator.of(dialogContext).pop();
+                      }
+                    } catch (error) {
+                      switchingChat = false;
+                      final localMessenger = localDialogMessengerKey.currentState;
+                      if (localMessenger != null) {
+                        localMessenger.showSnackBar(SnackBar(content: Text('切换会话失败：$error')));
+                      } else if (mounted) {
+                        (messenger ?? ScaffoldMessenger.maybeOf(context))
+                            ?.showSnackBar(SnackBar(content: Text('切换会话失败：$error')));
+                      }
+                    }
+                  }());
+                }
+              : null,
+        );
+        if (!fullscreenDialog) return screen;
+        return Dialog(
+          insetPadding: EdgeInsets.zero,
+          child: ScaffoldMessenger(
+            key: localDialogMessengerKey,
+            child: Scaffold(body: SizedBox.expand(child: screen)),
+          ),
+        );
+      },
     );
   }
 
