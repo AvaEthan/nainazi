@@ -130,6 +130,7 @@ class NovaReleaseTests(unittest.TestCase):
                   patch.object(verify, "ensure_android_signing", return_value=fingerprint),
                   patch.object(verify, "verify_android_release_signatures") as signatures,
                   patch.object(verify, "prepare_nova_flutter_sdk", return_value="c" * 64),
+                  patch("release_notes._run_git_checked", side_effect=lambda args, cwd=None: "false" if "--is-shallow-repository" in args else "") as _rn_git,\
                   patch.object(Path, "write_text", new=write_with_legacy_default)):
                 self.assertEqual(verify.main(), 0)
                 signatures.assert_called_once_with(apk, fingerprint)
@@ -140,7 +141,7 @@ class NovaReleaseTests(unittest.TestCase):
                 self.assertEqual(record["sha256"], hashlib.sha256(apk.read_bytes()).hexdigest())
                 notes_text = (dist / "nova-release-notes.md").read_text(encoding="utf-8")
                 self.assertIn("AvaEthan/nainazi", notes_text)
-                self.assertIn("内部稳定性优化", notes_text)  # 纯英文未配中文 Changelog 的条目不进用户主列表
+                self.assertIn("Fixture change summary.", notes_text)  # Changelog 原文如实展示，不按语言隐藏或套模板改写
                 self.assertNotIn("Co-authored-by:", notes_text)
                 self.assertIn("本次更新（", notes_text)
                 self.assertIn("<summary>版本与构建信息", notes_text)
@@ -314,6 +315,7 @@ class ReleaseNotesStructuredTests(unittest.TestCase):
         head = "d8534925d7f602a50c0b7b2f016b2565fbc0433d"
         raw = head + "\x1ffix(terminal): fix PTY nonce\x1f\n## Changelog\n\n修复终端哨兵\x1e\n"
         with patch.object(rn, "resolve_previous_base", return_value=("a" * 40, "2.0.0-rc.3.b2087.58")), \
+             patch.object(rn, "_run_git_checked", side_effect=lambda args, cwd=None: "false" if "--is-shallow-repository" in args else ""), \
              patch.object(rn, "run_git", side_effect=lambda args, cwd=None: head if "rev-parse" in args else raw):
             text = rn.build_incremental_release_notes(["51959687906"], "2.0.0-rc.3")
         self.assertIn("修复终端哨兵", text)
@@ -418,8 +420,9 @@ class ReleaseNotesStructuredTests(unittest.TestCase):
         # BF1: refactor(test) with Chinese Changelog must be excluded
         _, ok1 = rn.summarize_for_user("refactor(test): 调整 mock", "调整测试桩 Mock Window 行为")
         self.assertFalse(ok1)
+        # fix(terminal) is a user-facing fix type: mentioning mock window in Changelog text must NOT hide the whole item
         _, ok2 = rn.summarize_for_user("fix(terminal): 修复亮屏锁", "修复亮屏锁（含 mock window 测试桩）")
-        self.assertFalse(ok2)
+        self.assertTrue(ok2)
         # BF2: 'empty' contains 'pty' as substring but must NOT match pty or terminal
         self.assertEqual(rn.classify("fix: avoid crash on empty response", ""), "fix")
         summary, ok3 = rn.summarize_for_user("fix: avoid crash on empty response", "")
@@ -435,6 +438,120 @@ class ReleaseNotesStructuredTests(unittest.TestCase):
         # full identifier present OR clean word boundary, never partial 'SomeVeryLongEnglishIdentifierSuffix'
         self.assertFalse(out.endswith("Suffix1"))
 
+
+    def test_shallow_clone_without_tags_or_base_arg_still_fetches_and_resolves_base(self):
+        import release_notes as rn
+        with tempfile.TemporaryDirectory() as tmp:
+            origin = Path(tmp) / "origin"
+            shallow = Path(tmp) / "shallow"
+            origin.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=origin, check=True)
+            subprocess.run(["git", "config", "user.email", "t@t"], cwd=origin, check=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=origin, check=True)
+            def commit(msg):
+                subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", msg], cwd=origin, check=True)
+                return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=origin, text=True).strip()
+            commit("chore: base")
+            subprocess.run(["git", "tag", "v2.0.0-rc.3.b2087.77"], cwd=origin, check=True)
+            feat_sha = commit("feat: big feature\n\n## Changelog\n\n- 支持完整自更新")
+            branch = subprocess.check_output(["git", "branch", "--show-current"], cwd=origin, text=True).strip()
+            head = commit("fix: last\n\n## Changelog\n\n- 修复编译问题")
+            subprocess.run(["git", "clone", "-q", "--depth", "1", "--no-tags", "--branch", branch, f"file://{origin}", str(shallow)], check=True)
+            # Call without base_sha and without pre-fetching tags: must unshallow+tags first, then resolve base
+            commits, bsha, prev = rn.collect_commits(head, shallow)
+            self.assertEqual(bsha, subprocess.check_output(["git", "rev-parse", "v2.0.0-rc.3.b2087.77"], cwd=origin, text=True).strip())
+            self.assertIn(feat_sha, {c["sha"] for c in commits})
+            self.assertIn("支持完整自更新", rn.format_changelog_markdown(commits, prev))
+
+    def test_feat_changelog_with_internal_words_not_dropped(self):
+        import release_notes as rn
+        cl = "修复自更新兼容\n- 兼容 GitHub Actions 构建出的旧包签名"
+        summary, ok = rn.summarize_for_user("feat(update): improve self-update", cl, cl)
+        self.assertTrue(ok)
+        commits = [{"subject": "feat(update): improve self-update", "cleanSubject": "improve self-update",
+                    "summary": summary, "userFacing": ok, "category": "feature"}]
+        # Also verify multi-line Changelog with a github-actions mention keeps every line
+        items = rn._changelog_display_lines("- 新增分片下载\n- 兼容 GitHub Actions 产出的历史安装包")
+        self.assertEqual(items, ["新增分片下载", "兼容 GitHub Actions 产出的历史安装包"])
+
+    def test_collect_commits_end_to_end_changelog_no_dropped_intro_or_single_bullet(self):
+        import release_notes as rn
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@t"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+            def commit(msg):
+                subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", msg], cwd=repo, check=True)
+                return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            base = commit("chore: base")
+            commit("feat(a): one\n\n## Changelog\n\n本次更新：\n- 支持 Shizuku 静默自更新")
+            commit("feat(b): two\n\n## Changelog\n\n新增自更新能力\n- 支持分片并发下载\n- 支持插件热重载")
+            head = commit("feat(c): three\n\n## Changelog\n\n- 唯一一条修复内容")
+            commits, _, _ = rn.collect_commits(head, repo, base_sha=base)
+            md = rn.format_changelog_markdown(commits)
+            self.assertIn("支持 Shizuku 静默自更新", md)
+            self.assertNotIn("\n- 本次更新\n", md)
+            self.assertNotIn("\n- 本次更新：\n", md)
+            self.assertIn("新增自更新能力", md)
+            self.assertIn("支持分片并发下载", md)
+            self.assertIn("支持插件热重载", md)
+            self.assertIn("唯一一条修复内容", md)
+
+    def test_collect_commits_survives_shallow_clone_missing_ancestor_commits(self):
+        import release_notes as rn
+        with tempfile.TemporaryDirectory() as tmp:
+            origin = Path(tmp) / "origin"
+            shallow = Path(tmp) / "shallow"
+            origin.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=origin, check=True)
+            subprocess.run(["git", "config", "user.email", "t@t"], cwd=origin, check=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=origin, check=True)
+            def commit(msg):
+                subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", msg], cwd=origin, check=True)
+                return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=origin, text=True).strip()
+            base = commit("chore: base")
+            subprocess.run(["git", "tag", "v2.0.0-rc.3.b2087.77"], cwd=origin, check=True)
+            feat_sha = commit("feat: port features\n\n## Changelog\n\n移植新功能：\n- 支持分片并发下载\n- 支持 Shizuku 静默自更新")
+            head = commit("fix(android): fix compile\n\n## Changelog\n\n修复打包编译失败")
+            # Simulate CI shallow checkout: only depth=1 reachable, tag fetched but its commit objects missing
+            branch = subprocess.check_output(["git", "branch", "--show-current"], cwd=origin, text=True).strip()
+            subprocess.run(["git", "clone", "-q", "--depth", "1", "--branch", branch, f"file://{origin}", str(shallow)], check=True)
+            subprocess.run(["git", "-C", str(shallow), "fetch", "-q", "--depth", "1", "origin", f"refs/tags/v2.0.0-rc.3.b2087.77:refs/tags/v2.0.0-rc.3.b2087.77"], check=True)
+            # Ensure shallow clone truly lacks the intermediate commit before calling collect_commits
+            chk = subprocess.run(["git", "-C", str(shallow), "cat-file", "-e", feat_sha], capture_output=True)
+            self.assertNotEqual(chk.returncode, 0, "precondition: shallow clone must not have feature commit locally")
+            commits, bsha, _ = rn.collect_commits(head, shallow, base_sha=base)
+            shas = {c["sha"] for c in commits}
+            self.assertIn(feat_sha, shas, "Shallow CI checkout must not drop feature commits between base and head")
+            md = rn.format_changelog_markdown(commits)
+            self.assertIn("支持分片并发下载", md)
+            self.assertIn("支持 Shizuku 静默自更新", md)
+            self.assertIn("修复打包编译失败", md)
+
+    def test_release_notes_show_real_commits_and_english_features_verbatim(self):
+        import release_notes as rn
+        # English feature commit without Chinese Changelog must appear verbatim in main list (no hiding, no fake phrase template)
+        s1, ok1 = rn.summarize_for_user("feat(update): support 8-segment parallel download and mirror speed ranking", "")
+        self.assertTrue(ok1, "English feature commit must be shown, not hidden")
+        self.assertIn("parallel download", s1)
+        self.assertNotIn("响应速度相关问题", s1)
+        # Multi-line Changelog through real collect_commits -> format_changelog_markdown keeps all real items
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@t"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "chore: base"], cwd=repo, check=True)
+            base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "feat: port release features\n\n## Changelog\n\n新增 Shizuku 静默自更新\n- 支持分片并发下载与断点续传\n- 修复终端超时误杀其他会话"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "fix(android): replace nonexistent AppLogger.w with AppLogger.e"], cwd=repo, check=True)
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            commits, _, _ = rn.collect_commits(head, repo, base_sha=base)
+        md = rn.format_changelog_markdown(commits, "2.0.0-rc.3.b2087.77")
+        self.assertIn("功能与体验", md)
+        self.assertIn("支持分片并发下载与断点续传", md)
+        self.assertIn("replace nonexistent AppLogger.w with AppLogger.e", md)
 
     def test_fix_mock_scope_and_early_space_truncation(self):
         import release_notes as rn

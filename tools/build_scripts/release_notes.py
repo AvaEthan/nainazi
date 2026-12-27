@@ -83,8 +83,9 @@ def extract_changelog(message: str) -> str:
             break
         collected.append(line)
     text = "\n".join(collected).strip()
-    # Collapse whitespace/newlines into one concise sentence/paragraph for list display.
-    return re.sub(r"\s+", " ", text).strip(" -")
+    # Preserve line breaks so multi-line Changelog bullets can each be displayed.
+    lines_out = [re.sub(r"[ \t]+", " ", ln).strip() for ln in text.split("\n") if ln.strip()]
+    return "\n".join(lines_out).strip()
 
 
 def clean_subject(subject: str) -> tuple[str, str]:
@@ -148,43 +149,54 @@ def _truncate_clean(text: str, limit: int = 90) -> str:
     return cut.strip("。；，、 ")
 
 
+def _clean_changelog_line(line: str) -> str:
+    """Strip list marker / markdown emphasis and return the original text verbatim (no truncation)."""
+    t = re.sub(r"^\s*(?:[-*\u2022]|\d+[.)])\s+", "", (line or "").strip())
+    return t.replace(chr(96), "").replace("**", "").strip()
+
+
+def _is_intro_header_line(raw_line: str) -> bool:
+    """Non-bullet intro lines ending with a colon (e.g. '本次更新：') are labels, not changelog items."""
+    st = (raw_line or "").strip()
+    if re.match(r"^\s*(?:[-*\u2022]|\d+[.)])\s+", st):
+        return False
+    return st.endswith(("：", ":"))
+
+
+def _changelog_display_lines(changelog: str) -> list[str]:
+    """Expand a Changelog block into ordered, verbatim user-facing items without dropping real lines."""
+    out: list[str] = []
+    for ln in (changelog or "").splitlines():
+        if not ln.strip() or _is_intro_header_line(ln):
+            continue
+        cleaned = _clean_changelog_line(ln)
+        if cleaned:
+            out.append(cleaned)
+    return out
+
+
 def summarize_for_user(subject: str, changelog: str, body_text: str = "") -> tuple[str, bool]:
-    """Return (user_text, is_user_facing). Internal CI/test/mock changes always return False."""
+    """Return (user_text, is_user_facing).
+
+    Show real Changelog items / commit subjects verbatim (no colon chopping, no phrase-dictionary
+    rewriting, no arbitrary char truncation). Only CI/test/mock/docs/build noise is hidden.
+    """
     ctype_m = re.match(r"^(feat|fix|perf|refactor|ci|test|chore|docs|style|build)(?:\(([^)]+)\))?!?:", subject.strip(), re.IGNORECASE)
     ctype = ctype_m.group(1).lower() if ctype_m else ""
     scope = (ctype_m.group(2) or "").strip().lower() if ctype_m else ""
     clean_subj = clean_subject(subject)[0].strip()
 
-    # Internal engineering exclusions run BEFORE any Chinese Changelog / Chinese subject fast-path
     non_user_scope = scope in _NON_USER_SCOPES or ctype in ("ci", "test", "docs") or scope.startswith("test") or scope == "mock" or scope.startswith("mock-")
     if non_user_scope or classify(subject, body_text) == "build":
         return clean_subj, False
-    if _contains_non_user_hint(subject) or _contains_non_user_hint(changelog):
-        return clean_subj, False
 
-    if changelog.strip() and _has_cjk(changelog):
-        text = changelog.replace(chr(96), "").replace("**", "").strip()
-        colon_pos = text.find("：")
-        if 12 <= colon_pos <= 48:
-            lead = text[:colon_pos].strip()
-            if not lead.endswith(("与", "和", "及", "以及")):
-                text = lead
-        text = _truncate_clean(text, 90)
-        if _contains_non_user_hint(text):
-            return clean_subj, False
-        return text, True
+    if changelog.strip():
+        items = _changelog_display_lines(changelog)
+        if items:
+            return items[0], True
 
-    if _has_cjk(clean_subj):
-        text = re.sub(r"\s*\(#\d+\)\s*$", "", clean_subj)
-        text = text.replace(chr(96), "").replace("**", "").strip(" 。")
-        return _truncate_clean(text, 90), True
-
-    low = clean_subj.lower()
-    matched = [zh for key, zh in _USER_PHRASES if (re.search(r"\b" + re.escape(key) + r"\b", low) if key.isascii() else (key in low))]
-    if matched and ctype in ("feat", "fix", "perf"):
-        verb = "优化" if ctype in ("perf", "feat") else "修复"
-        return verb + matched[0] + "相关问题", True
-    return clean_subj, False
+    text = re.sub(r"\s*\(#\d+\)\s*$", "", clean_subj).strip(" 。")
+    return (text if text else clean_subj), True
 
 
 _RELEASE_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\.b\d+\.\d+$")
@@ -302,6 +314,9 @@ def collect_commits(head_sha: str, cwd: Path | None = None, base_sha: str | None
     with prev_label intact so the caller renders a truthful empty section.
     """
     cwd = cwd or REPO_ROOT
+    # Ensure full history and release tags exist BEFORE resolving base so shallow CI checkouts never miss commits.
+    if _run_git_checked(["rev-parse", "--is-shallow-repository"], cwd) == "true":
+        _run_git_checked(["fetch", "--unshallow", "--tags", "origin"], cwd)
     prev_label = ""
     if base_sha is None:
         base_sha, prev_label = resolve_previous_base(head_sha, cwd)
@@ -311,6 +326,13 @@ def collect_commits(head_sha: str, cwd: Path | None = None, base_sha: str | None
             if _is_release_tag(t):
                 prev_label = t.strip().lstrip("v")
                 break
+    _run_git_checked(["cat-file", "-e", head_sha], cwd)
+    if base_sha:
+        try:
+            _run_git_checked(["cat-file", "-e", base_sha], cwd)
+        except RuntimeError:
+            _run_git_checked(["fetch", "--no-tags", "origin", base_sha, head_sha], cwd)
+            _run_git_checked(["cat-file", "-e", base_sha], cwd)
     range_spec = f"{base_sha}..{head_sha}" if base_sha else head_sha
     args = ["log", "--no-merges", "--format=%H%x1f%s%x1f%b%x1e"]
     if max_items and max_items > 0:
@@ -330,18 +352,30 @@ def collect_commits(head_sha: str, cwd: Path | None = None, base_sha: str | None
         cl = extract_changelog(body)
         clean_subj, _ = clean_subject(subject)
         summary, user_facing = summarize_for_user(subject, cl, body)
-        commits.append({
+        multi_lines = _changelog_display_lines(cl) if user_facing else []
+        if multi_lines:
+            summary = multi_lines[0]
+        entry = {
             "sha": sha, "short": short, "subject": subject, "cleanSubject": clean_subj,
             "summary": summary, "userFacing": user_facing, "category": classify(subject, summary),
             "url": f"https://github.com/{REPO_SLUG}/commit/{sha}",
-        })
+        }
+        if multi_lines:
+            entry["multiLines"] = multi_lines
+        commits.append(entry)
     return commits, base_sha, prev_label
 
 
 def format_changelog_markdown(commits: list[dict], prev_label: str = "") -> str:
     """Render plain-text friendly categorized notes (no # headings or backticks in main list)."""
     user_items = [it for it in commits if it.get("userFacing", it.get("category") != "build") and it.get("category") != "build"]
-    header = f"本次更新（共 {len(user_items)} 项改进）"
+    def _lines_of(it: dict) -> list[str]:
+        ml = it.get("multiLines")
+        if isinstance(ml, list) and ml:
+            return [str(x).replace("`", "").strip() for x in ml if str(x).strip()]
+        return [it["summary"].replace("`", "").strip()]
+    total_items = sum(len(_lines_of(it)) for it in user_items)
+    header = f"本次更新（共 {total_items} 项改进）"
     out = [header]
     if prev_label:
         out.append(f"对比上一版本 {prev_label}")
@@ -360,8 +394,8 @@ def format_changelog_markdown(commits: list[dict], prev_label: str = "") -> str:
             continue
         out.append(CATEGORY_TITLES[key])
         for it in items:
-            clean_txt = it["summary"].replace("`", "").strip()
-            out.append(f"- {clean_txt}")
+            for clean_txt in _lines_of(it):
+                out.append(f"- {clean_txt}")
         out.append("")
     return "\n".join(out).rstrip()
 
