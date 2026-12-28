@@ -7518,5 +7518,6 @@
   "toolPkgRuntimeIssueLoadTitle": "Plugin failed to load",
   "toolPkgRuntimeIssueCompatTitle": "Plugin compatibility issue",
   "toolPkgRuntimeIssueClear": "Clear record",
-  "toolPkgCodeReloadViewDetails": "View details"
+  "toolPkgCodeReloadViewDetails": "View details",
+  "toolPkgRuntimeIssueOpenToRetryHint": "Open the plugin page to retry loading"
 }

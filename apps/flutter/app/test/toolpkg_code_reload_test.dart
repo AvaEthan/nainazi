@@ -410,6 +410,64 @@ void main() {
     );
 
     testWidgets(
+      'detail retry without mounted reload handler keeps issue and never clears prematurely',
+      (tester) async {
+        final issues = ToolPkgRuntimeIssueRegistry.instance;
+        issues.clearAll();
+        issues.record(
+          'pkg.a',
+          kind: ToolPkgRuntimeIssueKind.load,
+          message: 'Broken script still failing',
+        );
+        addTearDown(issues.clearAll);
+
+        final bridge = _ExtensionBridge([
+          _catalogEntry('pkg.a', 'Alpha 插件', '1.1.0'),
+        ]);
+        final clients = GeneratedCoreProxyClients(bridge);
+        await tester.pumpWidget(
+          OperitTheme(
+            initialThemePreferenceSnapshot:
+                UserPreferencesManager.defaultThemePreferenceSnapshot,
+            initialThemeIsReady: false,
+            unconfiguredChildEnabled: true,
+            hostInteractionHostsEnabled: false,
+            child: TopBarScope(
+              controller: TopBarController(),
+              child: MaterialApp(
+                localizationsDelegates: AppLocalizations.localizationsDelegates,
+                supportedLocales: AppLocalizations.supportedLocales,
+                locale: const Locale('zh'),
+                home: ExtensionDetailScreen(
+                  kind: 'toolpkg',
+                  id: 'pkg.a',
+                  clients: clients,
+                ),
+              ),
+            ),
+          ),
+        );
+        await pumpFrames(tester);
+
+        final card = find.byKey(
+          const ValueKey<String>('toolpkg-runtime-issue-card'),
+        );
+        expect(card, findsOneWidget);
+        // Find the retry button inside the runtime issue card.
+        final retryBtn = find.descendant(of: card, matching: find.text('重试'));
+        expect(retryBtn, findsOneWidget);
+        await tester.tap(retryBtn);
+        await pumpFrames(tester);
+
+        expect(issues.issueFor('pkg.a'), isNotNull);
+        expect(
+          issues.issueFor('pkg.a')!.message,
+          'Broken script still failing',
+        );
+      },
+    );
+
+    testWidgets(
       'ExtensionsPane shows load/compat label and counts runtime issues in attention block',
       (tester) async {
         ToolPkgRuntimeIssueRegistry.instance.record(

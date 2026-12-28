@@ -5198,5 +5198,6 @@
   "toolPkgRuntimeIssueLoadTitle": "插件加载异常",
   "toolPkgRuntimeIssueCompatTitle": "插件兼容异常",
   "toolPkgRuntimeIssueClear": "清除记录",
-  "toolPkgCodeReloadViewDetails": "查看详情"
+  "toolPkgCodeReloadViewDetails": "查看详情",
+  "toolPkgRuntimeIssueOpenToRetryHint": "打开插件页面即可重试加载并自动清除异常"
 }

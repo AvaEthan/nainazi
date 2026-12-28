@@ -134,6 +134,7 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
   bool _useEnglish = false;
   bool _active = false;
   bool _mcpBusy = false;
+  String? _toolPkgRetryNeedsOpenHint;
   String? _mcpLifecycleError;
   bool _describing = false;
   final Set<String> _togglingSubpackages = <String>{};
@@ -195,32 +196,34 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
         if (!registry.isPending(packageName)) {
           issues.clear(packageName);
         }
-      } else {
-        // No mounted page session to reload; verify the installed container
-        // still loads cleanly from Core before clearing the recorded error.
-        final runtime = await _clients.application
-            .packageManager()
-            .getToolPkgContainerRuntime(
-              containerPackageName: packageName,
-            );
-        if (runtime == null) {
-          throw StateError('Plugin container $packageName is not loaded');
-        }
-        issues.clear(packageName);
+      } else if (mounted) {
+        // No mounted page session exists to reload. Never clear or overwrite
+        // the original issue; reveal the inline hint that opening the plugin
+        // page will run its real reload pipeline and clear on success.
+        setState(() => _toolPkgRetryNeedsOpenHint = packageName);
       }
     } catch (error) {
+      // Record the original failure BEFORE attempting any UI feedback.
       issues.record(
         packageName,
         kind: ToolPkgRuntimeIssueRegistry.classify(error),
         message: error.toString(),
       );
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('$error'),
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
+        final messenger = ScaffoldMessenger.maybeOf(context);
+        if (messenger != null) {
+          try {
+            messenger.showSnackBar(
+              SnackBar(
+                content: Text('$error'),
+                behavior: SnackBarBehavior.floating,
+              ),
+            );
+          } catch (_) {
+            // No Scaffold below this context (e.g. embedded surface): the
+            // StoreNoticeCard already shows the recorded error inline.
+          }
+        }
       }
     }
   }
@@ -476,29 +479,45 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
         if (entry.kind == 'toolpkg' && runtimeIssue != null)
           Padding(
             padding: const EdgeInsets.only(top: 20),
-            child: StoreNoticeCard(
-              key: const ValueKey<String>('toolpkg-runtime-issue-card'),
-              icon: Icons.error_outline_rounded,
-              tone: StoreNoticeTone.warning,
-              title: runtimeIssue.kind == ToolPkgRuntimeIssueKind.compat
-                  ? context.l10n.toolPkgRuntimeIssueCompatTitle
-                  : context.l10n.toolPkgRuntimeIssueLoadTitle,
-              message: runtimeIssue.message,
-              action: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: <Widget>[
-                  TextButton(
-                    onPressed: () => unawaited(_retryToolPkgReload(entry.id)),
-                    child: Text(context.l10n.retry),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                StoreNoticeCard(
+                  key: const ValueKey<String>('toolpkg-runtime-issue-card'),
+                  icon: Icons.error_outline_rounded,
+                  tone: StoreNoticeTone.warning,
+                  title: runtimeIssue.kind == ToolPkgRuntimeIssueKind.compat
+                      ? context.l10n.toolPkgRuntimeIssueCompatTitle
+                      : context.l10n.toolPkgRuntimeIssueLoadTitle,
+                  message: runtimeIssue.message,
+                  action: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: <Widget>[
+                      TextButton(
+                        onPressed: () =>
+                            unawaited(_retryToolPkgReload(entry.id)),
+                        child: Text(context.l10n.retry),
+                      ),
+                      TextButton(
+                        onPressed: () => ToolPkgRuntimeIssueRegistry.instance
+                            .clear(entry.id),
+                        child: Text(context.l10n.toolPkgRuntimeIssueClear),
+                      ),
+                    ],
                   ),
-                  TextButton(
-                    onPressed: () =>
-                        ToolPkgRuntimeIssueRegistry.instance.clear(entry.id),
-                    child: Text(context.l10n.toolPkgRuntimeIssueClear),
+                ),
+                if (_toolPkgRetryNeedsOpenHint == entry.id)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8, left: 4),
+                    child: Text(
+                      context.l10n.toolPkgRuntimeIssueOpenToRetryHint,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
                   ),
-                ],
-              ),
+              ],
             ),
           ),
         if (entry.description.trim().isNotEmpty || entry.kind == 'mcp')

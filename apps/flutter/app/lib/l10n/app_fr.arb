@@ -5304,5 +5304,6 @@
   "toolPkgRuntimeIssueLoadTitle": "Échec du chargement de l’extension",
   "toolPkgRuntimeIssueCompatTitle": "Problème de compatibilité de l’extension",
   "toolPkgRuntimeIssueClear": "Effacer",
-  "toolPkgCodeReloadViewDetails": "Voir les détails"
+  "toolPkgCodeReloadViewDetails": "Voir les détails",
+  "toolPkgRuntimeIssueOpenToRetryHint": "Ouvrez la page de l’extension pour réessayer le chargement"
 }

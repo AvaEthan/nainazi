@@ -6037,5 +6037,6 @@
   "toolPkgRuntimeIssueLoadTitle": "Не удалось загрузить расширение",
   "toolPkgRuntimeIssueCompatTitle": "Проблема совместимости расширения",
   "toolPkgRuntimeIssueClear": "Очистить запись",
-  "toolPkgCodeReloadViewDetails": "Подробнее"
+  "toolPkgCodeReloadViewDetails": "Подробнее",
+  "toolPkgRuntimeIssueOpenToRetryHint": "Откройте страницу расширения, чтобы повторить загрузку"
 }
