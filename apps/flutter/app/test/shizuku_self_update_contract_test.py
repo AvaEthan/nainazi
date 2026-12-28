@@ -45,6 +45,11 @@ def run(ref: str | None = None) -> None:
     assert 'check(targetVersionCode >= currentVersionCode)' in pm_block
     assert 'pm install -r -d' in pm_block
     assert 'setsid' in pm_block
+    # 2b. Relaunch after install must use deterministic am start, never monkey random event pool
+    #     (monkey triggers MonkeyRotationEven#injectEvent which enables accelerometer_rotation).
+    assert 'monkey' not in pm_block, 'relaunch must never invoke monkey (injects random rotation events)'
+    assert '/system/bin/am start' in pm_block, 'relaunch must use deterministic /system/bin/am start'
+    assert 'android.intent.category.LAUNCHER' in pm_block
 
     # 3. Honest restart_required state (never claims completed before pm install runs) and failure surfaces verbatim.
     assert '.put("installState", "restart_required")' in pm_block

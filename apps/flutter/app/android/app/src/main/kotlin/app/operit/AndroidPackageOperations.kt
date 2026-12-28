@@ -156,7 +156,7 @@ internal class AndroidPackageOperations(
             "/system/bin/pm install -r -d '$stagedApk' > '$logFile' 2>&1; " +
             "__rc=$?; echo PM_EXIT:\$__rc >> '$logFile'; " +
             "if [ \$__rc -eq 0 ]; then echo 'OK:$targetVersionCode' >> '$statusFile'; else echo 'FAIL:\$__rc' >> '$statusFile'; fi; " +
-            "/system/bin/monkey -p '$pkg' -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; " +
+            "/system/bin/am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p '$pkg' >/dev/null 2>&1; " +
             "rm -f '$stagedApk' '$logFile'; " +
             "( sleep 900; rm -f '$statusFile' ) >/dev/null 2>&1 &"
         val launchCommand = "setsid /system/bin/sh -c ${shellQuote(installScript)} </dev/null >/dev/null 2>&1 &"
