@@ -1195,10 +1195,42 @@ fn file_sink_filters_noisy_verbose_by_default_but_keeps_timings_and_errors() {
 
 /// File filter check must happen before allocating log line strings and must validate level bounds.
 #[test]
-fn file_min_level_validation_and_non_allocating_gate() {
+fn file_min_level_validation_bounds() {
+    let _global = global_log_guard();
+    let prev = AppLogger::file_min_level();
     assert!(AppLogger::set_file_min_level(1).is_err());
     assert!(AppLogger::set_file_min_level(99).is_err());
     assert_eq!(AppLogger::set_file_min_level(VERBOSE), Ok(()));
     assert_eq!(AppLogger::file_min_level(), VERBOSE);
     assert_eq!(AppLogger::set_file_min_level(INFO), Ok(()));
+    AppLogger::set_file_min_level(prev).unwrap();
+}
+
+/// ToolPkg package_log must still receive ToolPkg verbose lines even when runtime file filters them,
+/// and even when memory retention and console output are disabled.
+#[test]
+fn toolpkg_package_log_survives_runtime_file_filter_and_memory_opt_out() {
+    let _global = global_log_guard();
+    const LOG: &str = "/runtime/logs/operit.log";
+    const PACKAGE_LOG: &str = "/runtime/logs/toolpkg.log";
+    let host = Arc::new(TestFileSystemHost::default());
+    AppLogger::configure_log_files(visual_files(&host), vfs(LOG), vfs(PACKAGE_LOG)).unwrap();
+    AppLogger::set_enable_file_logging(true);
+    AppLogger::set_file_min_level(INFO).unwrap();
+    AppLogger::set_retain_entries(false);
+    AppLogger::set_enable_console_logging(false);
+
+    // Not in allowlist, below INFO, and package tag: runtime log filtered, package_log must keep it.
+    assert_eq!(AppLogger::v_with_level("ToolPkg", "package custom verbose script line", VERBOSE_LEVEL_6), 0);
+    assert_eq!(AppLogger::i("ToolPkg", "package info line"), 0);
+
+    let files = host.storage.lock().unwrap().files.clone();
+    assert!(!files[LOG].contains("package custom verbose script line"), "runtime log should filter ToolPkg V6 by default");
+    assert!(files[PACKAGE_LOG].contains("package custom verbose script line"), "package_log must retain ToolPkg V6 line: {}", files[PACKAGE_LOG]);
+    assert!(files[PACKAGE_LOG].contains("package info line"));
+
+    // restore global defaults for other tests
+    AppLogger::set_retain_entries(true);
+    AppLogger::set_enable_console_logging(true);
+    AppLogger::set_enable_file_logging(true);
 }

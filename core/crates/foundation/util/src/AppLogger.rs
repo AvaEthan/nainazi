@@ -558,7 +558,7 @@ fn write_entry(
             && should_write_to_file(priority, tag, guard.file_min_level);
         let wants_package = guard.enable_file_logging
             && tag.eq_ignore_ascii_case(TOOLPKG_LOG_TAG);
-        if !(guard.retain_entries || wants_file || wants_console) {
+        if !(guard.retain_entries || wants_file || wants_package || wants_console) {
             return Ok(());
         }
         let entry = LogEntry {
