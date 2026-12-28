@@ -873,7 +873,9 @@ class _AttentionBlock extends StatelessWidget {
     };
     final standaloneRuntimeIssues = [
       for (final item in runtimeIssues)
-        if (item.$1 == null ||
+        // Skip orphan issues for packages no longer installed in the catalog
+        // (or still loading): jumping to a non-existent detail page is a dead end.
+        if (item.$1 != null &&
             !problemKeys.contains(
               ExtensionCatalogController.entryKey(item.$1!),
             ))

@@ -468,6 +468,72 @@ void main() {
     );
 
     testWidgets(
+      'detail retry with pending watermark but zero mounted handlers keeps issue and shows open hint',
+      (tester) async {
+        final issues = ToolPkgRuntimeIssueRegistry.instance;
+        issues.clearAll();
+        issues.record(
+          'pkg.a',
+          kind: ToolPkgRuntimeIssueKind.load,
+          message: 'Pending script compile error',
+        );
+        final registry = ToolPkgCodeUpdateRegistry();
+        registry.markPendingForTest('pkg.a');
+        addTearDown(() {
+          issues.clearAll();
+          registry.dispose();
+        });
+
+        final bridge = _ExtensionBridge([
+          _catalogEntry('pkg.a', 'Alpha 插件', '1.1.0'),
+        ]);
+        final clients = GeneratedCoreProxyClients(bridge);
+        await tester.pumpWidget(
+          OperitTheme(
+            initialThemePreferenceSnapshot:
+                UserPreferencesManager.defaultThemePreferenceSnapshot,
+            initialThemeIsReady: false,
+            unconfiguredChildEnabled: true,
+            hostInteractionHostsEnabled: false,
+            child: TopBarScope(
+              controller: TopBarController(),
+              child: ToolPkgCodeUpdateScope(
+                registry: registry,
+                child: MaterialApp(
+                  localizationsDelegates:
+                      AppLocalizations.localizationsDelegates,
+                  supportedLocales: AppLocalizations.supportedLocales,
+                  locale: const Locale('zh'),
+                  home: ExtensionDetailScreen(
+                    kind: 'toolpkg',
+                    id: 'pkg.a',
+                    clients: clients,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await pumpFrames(tester);
+
+        final card = find.byKey(
+          const ValueKey<String>('toolpkg-runtime-issue-card'),
+        );
+        expect(card, findsOneWidget);
+        final retryBtn = find.descendant(of: card, matching: find.text('重试'));
+        expect(retryBtn, findsOneWidget);
+        await tester.tap(retryBtn);
+        await pumpFrames(tester);
+
+        expect(issues.issueFor('pkg.a'), isNotNull);
+        expect(
+          issues.issueFor('pkg.a')!.message,
+          'Pending script compile error',
+        );
+      },
+    );
+
+    testWidgets(
       'ExtensionsPane shows load/compat label and counts runtime issues in attention block',
       (tester) async {
         ToolPkgRuntimeIssueRegistry.instance.record(

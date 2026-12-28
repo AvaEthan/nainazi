@@ -130,6 +130,13 @@ class ExtensionEntrySummary extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: ToolPkgRuntimeIssueRegistry.instance,
+      builder: (context, _) => _buildSummary(context),
+    );
+  }
+
+  Widget _buildSummary(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final key = ExtensionCatalogController.entryKey(entry);

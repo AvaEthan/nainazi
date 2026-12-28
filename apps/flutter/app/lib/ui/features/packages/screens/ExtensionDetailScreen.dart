@@ -188,9 +188,13 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
   Future<void> _retryToolPkgReload(String packageName) async {
     final issues = ToolPkgRuntimeIssueRegistry.instance;
     try {
-      final registry = ToolPkgCodeUpdateScope.debugDefaultRegistry;
-      if (registry.isPending(packageName) ||
-          registry.hasReloadHandlers(packageName)) {
+      final scope = context
+          .findAncestorWidgetOfExactType<ToolPkgCodeUpdateScope>();
+      final registry =
+          scope?.registry ?? ToolPkgCodeUpdateScope.debugDefaultRegistry;
+      // Only mounted reload handlers can actually run the load pipeline;
+      // a pending code-update watermark alone is NOT a reload capability.
+      if (registry.hasReloadHandlers(packageName)) {
         setState(() => _toolPkgRetryNeedsOpenHint = null);
         // registry.reload only completes normally when all mounted page
         // handlers completed without throwing; on failure it throws and the
