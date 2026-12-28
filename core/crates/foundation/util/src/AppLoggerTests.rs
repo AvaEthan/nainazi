@@ -639,7 +639,7 @@ fn oversize_log_file_evicts_oldest_records() {
     let files = visual_files(&host);
     let path = "/runtime/logs/operit.log";
     ensure_log_file(&files, &vfs(path)).unwrap();
-    let body = oversize_log_body(640, 8 * 1024);
+    let body = oversize_log_body(4200, 8 * 1024);
     host.writeFile(path, &body, true).unwrap();
     assert!(host.storage.lock().unwrap().files[path].len() as i64 > LOG_FILE_MAX_BYTES);
 
@@ -647,7 +647,7 @@ fn oversize_log_file_evicts_oldest_records() {
     let trimmed = host.storage.lock().unwrap().files[path].clone();
     assert!(trimmed.contains("oldest records evicted"));
     assert!(
-        trimmed.contains("record 639 "),
+        trimmed.contains("record 4199 "),
         "newest records must survive"
     );
     assert!(
@@ -679,7 +679,7 @@ fn binding_trims_oversized_legacy_log_file() {
         storage.directories.insert("/runtime/logs".into());
         storage
             .files
-            .insert(path.into(), oversize_log_body(640, 8 * 1024));
+            .insert(path.into(), oversize_log_body(4200, 8 * 1024));
     }
     let files = visual_files(&host);
     ensure_log_file(&files, &vfs(path)).unwrap();
@@ -1017,14 +1017,14 @@ fn diagnostic_reads_are_serialized_with_rotation() {
     assert!(!text.contains("xxxx"), "export returned pre-rotation contents: {text}");
 }
 
-/// Deletes the previous archive generation during the next rotation.
+/// Rolls previous archive generations through `.1`..`.3` and drops `.4`.
 #[test]
 fn repeated_rotation_keeps_only_the_latest_archive_generation() {
     const LOG: &str = "/runtime/logs/operit.log";
     let host = Arc::new(TestFileSystemHost::default());
     let files = visual_files(&host);
     ensure_log_file(&files, &vfs(LOG)).unwrap();
-    for content in ["first generation\n", "second generation\n"] {
+    for content in ["first generation\n", "second generation\n", "third generation\n", "fourth generation\n"] {
         host.storage
             .lock()
             .unwrap()
@@ -1034,9 +1034,12 @@ fn repeated_rotation_keeps_only_the_latest_archive_generation() {
             .unwrap();
     }
     let storage = host.storage.lock().unwrap();
-    assert_eq!(storage.files[&format!("{LOG}.1")], "second generation\n");
+    assert_eq!(storage.files[&format!("{LOG}.1")], "fourth generation\n");
+    assert_eq!(storage.files[&format!("{LOG}.2")], "third generation\n");
+    assert_eq!(storage.files[&format!("{LOG}.3")], "second generation\n");
+    assert!(!storage.files.contains_key(&format!("{LOG}.4")));
     assert_eq!(storage.files[LOG], "new current record\n");
-    assert_eq!(storage.files.len(), 2);
+    assert_eq!(storage.files.len(), 4);
 }
 
 /// Surfaces errors while preparing an oversized legacy log for diagnostic export.
@@ -1051,7 +1054,7 @@ fn binding_reports_legacy_log_trim_write_failures() {
         .lock()
         .unwrap()
         .files
-        .insert(LOG.into(), oversize_log_body(640, 8 * 1024));
+        .insert(LOG.into(), oversize_log_body(4200, 8 * 1024));
     let files = visual_files(&host);
     assert_eq!(
         ensure_log_file(&files, &vfs(LOG)).unwrap_err(),
@@ -1233,4 +1236,57 @@ fn toolpkg_package_log_survives_runtime_file_filter_and_memory_opt_out() {
     AppLogger::set_retain_entries(true);
     AppLogger::set_enable_console_logging(true);
     AppLogger::set_enable_file_logging(true);
+}
+
+/// Spec: single-file cap is 32 MiB and rotation keeps 3 rolling archives (.1, .2, .3).
+#[test]
+fn log_cap_is_32mib_and_rotation_keeps_three_archives() {
+    assert_eq!(LOG_FILE_MAX_BYTES, 32 * 1024 * 1024, "default file cap must be 32 MiB");
+    assert!(LOG_FILE_KEEP_BYTES as i64 >= 8 * 1024 * 1024);
+
+    const LOG: &str = "/runtime/logs/operit.log";
+    const CAP: i64 = 16;
+    let host = Arc::new(TestFileSystemHost::default());
+    let files = visual_files(&host);
+    ensure_log_file(&files, &vfs(LOG)).unwrap();
+    for round in 0..5 {
+        host.storage
+            .lock()
+            .unwrap()
+            .files
+            .insert(LOG.into(), format!("generation {round} padded\n"));
+        append_line_with_rotation_cap(&LogFile::new(files.clone(), &vfs(LOG)), "fresh\n", CAP)
+            .unwrap();
+    }
+    let storage = host.storage.lock().unwrap();
+    assert_eq!(storage.files[LOG], "fresh\n");
+    assert!(storage.files[&format!("{LOG}.1")].contains("generation 4"), ".1 holds newest archive");
+    assert!(storage.files[&format!("{LOG}.2")].contains("generation 3"), ".2 holds second newest");
+    assert!(storage.files[&format!("{LOG}.3")].contains("generation 2"), ".3 holds third newest");
+    assert!(!storage.files.contains_key(&format!("{LOG}.4")), ".4 must be evicted");
+}
+
+/// Spec: ProviderTransport response.chunk per-chunk flood stays off file in default mode, restored at VERBOSE.
+#[test]
+fn provider_chunk_flood_filtered_in_default_mode_kept_in_verbose() {
+    let _global = global_log_guard();
+    const LOG: &str = "/runtime/logs/operit.log";
+    const PACKAGE_LOG: &str = "/runtime/logs/toolpkg.log";
+    let host = Arc::new(TestFileSystemHost::default());
+    AppLogger::configure_log_files(visual_files(&host), vfs(LOG), vfs(PACKAGE_LOG)).unwrap();
+    AppLogger::set_enable_file_logging(true);
+    AppLogger::set_file_min_level(INFO).unwrap();
+
+    assert_eq!(AppLogger::v_with_level("ProviderTransport", "provider.http.response.chunk providerModel=m n=1 bytes=626", VERBOSE_LEVEL_3), 0);
+    assert_eq!(AppLogger::v_with_level("ProviderTransport", "provider.http.response.headers providerModel=m elapsedMs=123", VERBOSE_LEVEL_3), 0);
+
+    let text = host.storage.lock().unwrap().files[LOG].clone();
+    assert!(!text.contains("provider.http.response.chunk"), "chunk flood must not hit file in default mode:\n{text}");
+    assert!(text.contains("provider.http.response.headers"), "TTFB headers must still hit file:\n{text}");
+
+    AppLogger::set_file_min_level(VERBOSE).unwrap();
+    AppLogger::v_with_level("ProviderTransport", "provider.http.response.chunk debug restore", VERBOSE_LEVEL_3);
+    AppLogger::set_file_min_level(INFO).unwrap();
+    let text2 = host.storage.lock().unwrap().files[LOG].clone();
+    assert!(text2.contains("debug restore"), "VERBOSE opt-in restores chunk capture:\n{text2}");
 }

@@ -55,10 +55,12 @@ const FILE_VERBOSE_TAG_ALLOWLIST: &[&str] = &[
     "HostOperationANR",
 ];
 
-/// Size cap for one log file; crossing it evicts the oldest records.
-const LOG_FILE_MAX_BYTES: i64 = 4 * 1024 * 1024;
-/// Newest bytes kept after one log file eviction pass.
-const LOG_FILE_KEEP_BYTES: i64 = 2 * 1024 * 1024;
+/// Size cap for one log file before rotation; at most LOG_ARCHIVE_GENERATIONS archives are kept.
+const LOG_FILE_MAX_BYTES: i64 = 32 * 1024 * 1024;
+/// Newest bytes kept after one startup legacy-log eviction pass.
+const LOG_FILE_KEEP_BYTES: i64 = 16 * 1024 * 1024;
+/// Number of rolling archive generations (`.1` .. `.N`) retained after rotation.
+const LOG_ARCHIVE_GENERATIONS: usize = 3;
 /// Cap for the in-memory entry history.
 const MAX_MEMORY_ENTRIES: usize = 4096;
 /// Entries kept after one in-memory eviction pass.
@@ -555,7 +557,7 @@ fn write_entry(
         let wants_console = guard.enable_console_logging
             && is_console_loggable(priority, verbose_level, guard.console_min_level, guard.console_max_verbose_level);
         let wants_file = guard.enable_file_logging
-            && should_write_to_file(priority, tag, guard.file_min_level);
+            && should_write_to_file(priority, tag, msg, guard.file_min_level);
         let wants_package = guard.enable_file_logging
             && tag.eq_ignore_ascii_case(TOOLPKG_LOG_TAG);
         if !(guard.retain_entries || wants_file || wants_package || wants_console) {
@@ -617,9 +619,15 @@ fn write_entry(
 }
 
 /// Returns whether a record belongs in the file sink under the given minimum level.
-fn should_write_to_file(priority: i32, tag: &str, file_min_level: i32) -> bool {
+fn should_write_to_file(priority: i32, tag: &str, msg: &str, file_min_level: i32) -> bool {
     if priority >= file_min_level {
         return true;
+    }
+    // Per-chunk streaming frames dominate log volume (thousands of lines per reply) and
+    // add no signal once headers/firstByte/stream.done timings are captured. Keep them
+    // available via set_file_min_level(VERBOSE) for targeted network debugging.
+    if tag == "ProviderTransport" && msg.starts_with("provider.http.response.chunk") {
+        return false;
     }
     FILE_VERBOSE_TAG_ALLOWLIST.contains(&tag)
 }
@@ -690,29 +698,45 @@ fn append_line_with_rotation_cap(
 /// Size cap before a log file rotates (bytes).
 const LOG_ROTATE_BYTES: i64 = LOG_FILE_MAX_BYTES;
 
-/// Rotates one log file once it exceeds the size cap, keeping a single `.1` archive.
+/// Rotates one log file once it exceeds the size cap, rolling `.1`..`.N` archives
+/// by rename only (never rewrites file contents). Oldest generation `.N` is dropped.
 /// Returns an error before appending when any rotation operation fails.
 fn rotate_log_file(file_system_host: &Arc<VisualFileSystem>, path: &str) -> Result<(), ()> {
-    let archive = format!("{path}.1");
-    // Only touch a stale archive that actually exists — a missing archive is
-    // the normal first rotation, not a failure worth reporting.
-    match file_system_host.fileExists(&archive) {
-        Ok(existence) if !existence.exists => {}
-        Ok(_) => {
-            file_system_host
-                .deleteFile(&archive, false)
-                .map_err(|error| report_log_io_error("delete-archive", &archive, &error.to_string()))?;
-        }
-        Err(error) => {
-            return Err(report_log_io_error(
+    let archive = |gen: usize| format!("{path}.{gen}");
+    let ensure_absent = |target: &str| -> Result<(), ()> {
+        match file_system_host.fileExists(target) {
+            Ok(existence) if !existence.exists => Ok(()),
+            Ok(_) => file_system_host
+                .deleteFile(target, false)
+                .map_err(|error| report_log_io_error("delete-archive", target, &error.to_string())),
+            Err(error) => Err(report_log_io_error(
                 "inspect-archive",
-                &archive,
+                target,
                 &error.to_string(),
-            ));
+            )),
         }
+    };
+    let move_existing = |src: &str, dst: &str| -> Result<(), ()> {
+        match file_system_host.fileExists(src) {
+            Ok(existence) if !existence.exists => Ok(()),
+            Ok(_) => file_system_host
+                .moveFile(src, dst)
+                .map_err(|error| report_log_io_error("rotate-archive", src, &error.to_string())),
+            Err(error) => Err(report_log_io_error(
+                "inspect-archive",
+                src,
+                &error.to_string(),
+            )),
+        }
+    };
+
+    ensure_absent(&archive(LOG_ARCHIVE_GENERATIONS))?;
+    for gen in (1..LOG_ARCHIVE_GENERATIONS).rev() {
+        move_existing(&archive(gen), &archive(gen + 1))?;
     }
+    // Current log becomes .1 via rename; any failure here must propagate before appending.
     file_system_host
-        .moveFile(path, &archive)
+        .moveFile(path, &archive(1))
         .map_err(|error| report_log_io_error("rotate-move", path, &error.to_string()))?;
     file_system_host
         .writeFile(path, "", false)
