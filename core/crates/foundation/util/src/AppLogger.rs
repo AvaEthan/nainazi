@@ -41,6 +41,20 @@ pub const VERBOSE_LEVEL_6: i32 = 6;
 
 const TOOLPKG_LOG_TAG: &str = "ToolPkg";
 
+/// Tags whose Verbose diagnostics carry high-value timing, routing, or ANR evidence.
+/// They are persisted to the file sink even when generic verbose spam is filtered out.
+const FILE_VERBOSE_TAG_ALLOWLIST: &[&str] = &[
+    "ToolPkgTiming",
+    "ToolChain",
+    "ProviderTransport",
+    "ToolExecutionManager",
+    "ChatSwitchTrace",
+    "ChatRenderTrace",
+    "CoreRouteTrace",
+    "HostRuntimeANR",
+    "HostOperationANR",
+];
+
 /// Size cap for one log file; crossing it evicts the oldest records.
 const LOG_FILE_MAX_BYTES: i64 = 4 * 1024 * 1024;
 /// Newest bytes kept after one log file eviction pass.
@@ -66,6 +80,7 @@ struct LoggerState {
     enable_console_logging: bool,
     console_min_level: i32,
     console_max_verbose_level: i32,
+    file_min_level: i32,
     log_file: Option<Arc<LogFile>>,
     package_log_file: Option<Arc<LogFile>>,
     entries: Vec<LogEntry>,
@@ -134,7 +149,6 @@ impl Drop for LogFileWriteBatch {
         if writes.is_empty() {
             return;
         }
-        let _state_guard = state().lock().expect("AppLogger mutex poisoned");
         for write in writes {
             let _ = append_line_with_rotation_cap(&write.file, &write.content, LOG_ROTATE_BYTES);
         }
@@ -155,6 +169,7 @@ fn state() -> &'static Mutex<LoggerState> {
             enable_console_logging: true,
             console_min_level: INFO,
             console_max_verbose_level: VERBOSE_LEVEL_6,
+            file_min_level: INFO,
             log_file: None,
             package_log_file: None,
             entries: Vec::new(),
@@ -492,6 +507,24 @@ impl AppLogger {
         }
     }
 
+    /// Sets the minimum priority persisted to the log file (independent of console and memory).
+    ///
+    /// Defaults to `INFO`; diagnostic timing/ANR allowlist tags keep their Verbose lines on file.
+    /// Set to `VERBOSE` to restore unfiltered V1–V6 file capture for deep debugging sessions.
+    pub fn set_file_min_level(level: i32) -> Result<(), String> {
+        if !(VERBOSE..=ASSERT).contains(&level) {
+            return Err(format!("file log level must be between {VERBOSE} and {ASSERT}"));
+        }
+        let mut guard = state().lock().expect("AppLogger mutex poisoned");
+        guard.file_min_level = level;
+        Ok(())
+    }
+
+    /// Returns the minimum priority persisted to the log file.
+    pub fn file_min_level() -> i32 {
+        state().lock().expect("AppLogger mutex poisoned").file_min_level
+    }
+
     /// Returns whether a severity is enabled by the console threshold.
     pub fn is_loggable(_tag: &str, level: i32) -> bool {
         level >= Self::console_min_level()
@@ -516,62 +549,58 @@ fn write_entry(
     throwable: Option<String>,
 ) -> Result<(), ()> {
     if !COMPILED { return Ok(()); }
-    let timestamp_ms = operit_host_api::TimeUtils::currentTimeMillisU128();
-    let entry = LogEntry {
-        priority,
-        verbose_level,
-        tag: tag.to_string(),
-        message: msg.to_string(),
-        throwable,
-        timestamp_ms,
-    };
 
-    let line = format_log_line(&entry, tag);
-    let package_line = tag
-        .eq_ignore_ascii_case(TOOLPKG_LOG_TAG)
-        .then(|| format_package_log_line(&entry));
-
-    let (enable_console_logging, console_min_level, console_max_verbose_level, write_result) = {
+    let (runtime_file, package_file, enable_console_logging, console_min_level, console_max_verbose_level, entry) = {
         let mut guard = state().lock().expect("AppLogger mutex poisoned");
+        let wants_console = guard.enable_console_logging
+            && is_console_loggable(priority, verbose_level, guard.console_min_level, guard.console_max_verbose_level);
+        let wants_file = guard.enable_file_logging
+            && should_write_to_file(priority, tag, guard.file_min_level);
+        let wants_package = guard.enable_file_logging
+            && tag.eq_ignore_ascii_case(TOOLPKG_LOG_TAG);
+        if !(guard.retain_entries || wants_file || wants_console) {
+            return Ok(());
+        }
+        let entry = LogEntry {
+            priority,
+            verbose_level,
+            tag: tag.to_string(),
+            message: msg.to_string(),
+            throwable,
+            timestamp_ms: operit_host_api::TimeUtils::currentTimeMillisU128(),
+        };
         if guard.retain_entries {
             push_entry_capped(&mut guard.entries, entry.clone());
         }
-
-        // File operations run while the state lock is held: the config check,
-        // the rotation check, and the append are one critical section, so a
-        // concurrent reset/reconfigure cannot slip in between them.
-        let mut write_result = Ok(());
-        if guard.enable_file_logging {
-            if let Some(file) = &guard.log_file {
-                write_result = append_line(file, &line);
-            }
-            if let Some(file) = &guard.package_log_file {
-                if let Some(package_line) = &package_line {
-                    // Keep the first failure: the runtime log line that could
-                    // not be written is the one worth reporting.
-                    if write_result.is_ok() {
-                        write_result = append_line(file, package_line);
-                    }
-                }
-            }
-        }
-
         (
+            if wants_file { guard.log_file.clone() } else { None },
+            if wants_package { guard.package_log_file.clone() } else { None },
             guard.enable_console_logging,
             guard.console_min_level,
             guard.console_max_verbose_level,
-            write_result,
+            entry,
         )
     };
 
+    // Build formatted lines and perform VFS appends OUTSIDE the state lock so slow disk
+    // I/O never blocks runtime config updates or log readers. FILE_WRITE_LOCK inside
+    // append_line still serializes concurrent appends against rotation and reset.
+    let mut write_result = Ok(());
+    if let Some(file) = &runtime_file {
+        let line = format_log_line(&entry, tag);
+        write_result = append_line(file, &line);
+    }
+    if let Some(file) = &package_file {
+        if write_result.is_ok() {
+            let package_line = format_package_log_line(&entry);
+            write_result = append_line(file, &package_line);
+        }
+    }
+
     if enable_console_logging
-        && is_console_loggable(
-            priority,
-            verbose_level,
-            console_min_level,
-            console_max_verbose_level,
-        )
+        && is_console_loggable(priority, verbose_level, console_min_level, console_max_verbose_level)
     {
+        let line = format_log_line(&entry, tag);
         if !operit_host_api::tryLogHostConsole(priority, tag, &line) {
             use std::io::Write as _;
             match priority {
@@ -587,12 +616,19 @@ fn write_entry(
     write_result
 }
 
+/// Returns whether a record belongs in the file sink under the given minimum level.
+fn should_write_to_file(priority: i32, tag: &str, file_min_level: i32) -> bool {
+    if priority >= file_min_level {
+        return true;
+    }
+    FILE_VERBOSE_TAG_ALLOWLIST.contains(&tag)
+}
+
 /// Appends one formatted log line through the configured file-system host.
 ///
-/// Callers must hold the state lock; inside, rotation and the append also run
-/// while holding [`FILE_WRITE_LOCK`] (lock order: state → file-write, never the
-/// reverse) so concurrent writers cannot interleave the rotate/append sequence
-/// and drop lines. Returns `Err` if the rotation or the append failed.
+/// Runs without holding the state lock. Rotation and append are serialized under
+/// [`FILE_WRITE_LOCK`] so concurrent writers cannot interleave the rotate/append
+/// sequence and drop lines. Returns `Err` if the rotation or append failed.
 fn append_line(file: &Arc<LogFile>, line: &str) -> Result<(), ()> {
     let batched =
         FILE_WRITE_BATCH.with(|batch| {

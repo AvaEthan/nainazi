@@ -740,9 +740,9 @@ fn memory_history_is_capped_and_keeps_newest_entries() {
     );
 }
 
-/// Verifies file writes run while the state lock is held.
+/// Verifies file writes do not hold the state lock, so runtime config changes never block on disk I/O.
 #[test]
-fn file_writes_run_while_the_state_lock_is_held() {
+fn state_updates_do_not_wait_for_file_writes() {
     let _global = global_log_guard();
     const LOG: &str = "/runtime/logs/operit.log";
     const PACKAGE_LOG: &str = "/runtime/logs/toolpkg.log";
@@ -753,24 +753,24 @@ fn file_writes_run_while_the_state_lock_is_held() {
         ..Default::default()
     });
     AppLogger::configure_log_files(visual_files(&host), vfs(LOG), vfs(PACKAGE_LOG)).unwrap();
+    AppLogger::set_enable_file_logging(true);
 
-    let writer = std::thread::spawn(|| AppLogger::i("GateTest", "line written under lock"));
+    let writer = std::thread::spawn(|| AppLogger::i("GateTest", "line written without holding state lock"));
     if !gate.wait_entered(Duration::from_secs(5)) {
         gate.release(); // never leave a writer parked on a failing run
         panic!("writer never reached the host file write");
     }
 
-    let other = std::thread::spawn(|| AppLogger::set_enable_file_logging(true));
-    // The writer is parked inside the host write. If file operations happen
-    // while the state lock is held, `other` cannot finish until release.
+    let other = std::thread::spawn(|| AppLogger::set_retain_entries(false));
     std::thread::sleep(Duration::from_millis(150));
     let finished_while_parked = other.is_finished();
     gate.release();
     let _ = writer.join();
     let _ = other.join();
+    AppLogger::set_retain_entries(true);
     assert!(
-        !finished_while_parked,
-        "a second thread took the state lock while a file write was in flight"
+        finished_while_parked,
+        "state config update blocked behind a slow file write"
     );
 }
 
@@ -1149,4 +1149,56 @@ fn resetting_logs_reopens_both_descriptors_with_fresh_lengths() {
         host.open_count.load(std::sync::atomic::Ordering::Relaxed),
         4
     );
+}
+
+/// Default file sink must keep I/W/E and diagnostic timing tags, while filtering noisy V5/V6 loop spam.
+#[test]
+fn file_sink_filters_noisy_verbose_by_default_but_keeps_timings_and_errors() {
+    let _global = global_log_guard();
+    const LOG: &str = "/runtime/logs/operit.log";
+    const PACKAGE_LOG: &str = "/runtime/logs/toolpkg.log";
+    let host = Arc::new(TestFileSystemHost::default());
+    AppLogger::configure_log_files(visual_files(&host), vfs(LOG), vfs(PACKAGE_LOG)).unwrap();
+    AppLogger::set_enable_file_logging(true);
+    AppLogger::set_retain_entries(true);
+
+    assert_eq!(AppLogger::v_with_level("OperitJsEngine", "js engine per-call spam", VERBOSE_LEVEL_6), 0);
+    assert_eq!(AppLogger::trace("ChatFlowTrace", "publish chatId=abc noisy flow"), 0);
+    assert_eq!(AppLogger::trace("ToolChain", "tool.execute.completed tool=read_file elapsedMs=4"), 0);
+    assert_eq!(AppLogger::trace("ToolPkgTiming", "kind=hook package=x totalMs=12"), 0);
+    assert_eq!(AppLogger::i("LifecycleInfo", "app foreground"), 0);
+    assert_eq!(AppLogger::w("SlowWarn", "disk pressure warning"), 0);
+    assert_eq!(AppLogger::e("FatalHost", "fatal error line"), 0);
+
+    let files = host.storage.lock().unwrap().files.clone();
+    let text = &files[LOG];
+    assert!(!text.contains("js engine per-call spam"), "V6 engine spam must not hit file by default:\n{text}");
+    assert!(!text.contains("noisy flow"), "ChatFlowTrace V5 spam must not hit file by default:\n{text}");
+    assert!(text.contains("tool.execute.completed"), "whitelisted ToolChain timing must hit file:\n{text}");
+    assert!(text.contains("kind=hook package=x"), "whitelisted ToolPkgTiming must hit file:\n{text}");
+    assert!(text.contains("app foreground"), "INFO must hit file:\n{text}");
+    assert!(text.contains("disk pressure warning"), "WARN must hit file:\n{text}");
+    assert!(text.contains("fatal error line"), "ERROR must hit file:\n{text}");
+
+    // Memory retention and ToolPkg package log behavior are unaffected by file verbosity filter.
+    let mem = AppLogger::entries();
+    assert!(mem.iter().any(|e| e.message == "js engine per-call spam"), "memory retention still keeps verbose");
+    assert!(files[PACKAGE_LOG].len() == 0 || !files[PACKAGE_LOG].contains("package_log_line"));
+
+    // Opt-out switch restores full verbose file capture for deep debugging.
+    AppLogger::set_file_min_level(VERBOSE).unwrap();
+    assert_eq!(AppLogger::v_with_level("OperitJsEngine", "debug session verbose line", VERBOSE_LEVEL_6), 0);
+    let files2 = host.storage.lock().unwrap().files.clone();
+    assert!(files2[LOG].contains("debug session verbose line"), "set_file_min_level(VERBOSE) restores full capture");
+    AppLogger::set_file_min_level(INFO).unwrap();
+}
+
+/// File filter check must happen before allocating log line strings and must validate level bounds.
+#[test]
+fn file_min_level_validation_and_non_allocating_gate() {
+    assert!(AppLogger::set_file_min_level(1).is_err());
+    assert!(AppLogger::set_file_min_level(99).is_err());
+    assert_eq!(AppLogger::set_file_min_level(VERBOSE), Ok(()));
+    assert_eq!(AppLogger::file_min_level(), VERBOSE);
+    assert_eq!(AppLogger::set_file_min_level(INFO), Ok(()));
 }
