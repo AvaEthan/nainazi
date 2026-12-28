@@ -345,6 +345,38 @@ void main() {
     expect(tester.takeException(), isNull);
     AppToastController.instance.clearSnackBars();
   });
+
+  testWidgets(
+    'verbose log switch toggles core log level and surfaces failure',
+    (tester) async {
+      tester.view.physicalSize = const Size(800, 1200);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final bridge = _LogBridge();
+      final l = await _pumpPanel(tester, bridge);
+      final switchFinder = find.byKey(
+        const ValueKey('settings.data.verboseFileLogs'),
+      );
+      await _reveal(tester, switchFinder);
+      expect(find.text(l.settingsDataVerboseLogsTitle), findsOneWidget);
+
+      await tester.tap(switchFinder);
+      await tester.pumpAndSettle();
+      expect(
+        bridge.coreCommandArgs.map((a) => a.join(' ')),
+        contains('log level verbose'),
+      );
+
+      bridge.logLevelResponse = <String, Object?>{
+        'stdout': '{"level":2,"verbose":true}',
+        'stderr': 'permission denied',
+      };
+      await tester.tap(switchFinder);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('permission denied'), findsWidgets);
+    },
+  );
 }
 
 /// Renders the data panel with an isolated diagnostic transport.
@@ -577,8 +609,29 @@ class _LogBridge extends OperitRuntimeBridge {
   final Future<Object?>? pending;
 
   @override
+  final List<List<String>> coreCommandArgs = <List<String>>[];
+  Object? logLevelResponse;
+
+  @override
   Future<Uint8List> callBytes(CoreCallRequest request) async {
+    if (request.methodName == 'coreVersion') {
+      return encodeCoreLink({'Ok': 'test'});
+    }
     expect(request.methodName, 'runCoreCommand');
+    final args = ((request.args as Map)['args'] as List).cast<String>();
+    coreCommandArgs.add(args);
+    if (args.length >= 2 && args[0] == 'log' && args[1] == 'level') {
+      if (logLevelResponse != null) {
+        return encodeCoreLink({'Ok': logLevelResponse});
+      }
+      final verbose = args.length >= 3 && args[2] == 'verbose';
+      return encodeCoreLink({
+        'Ok': {
+          'stdout': '{"level":${verbose ? 2 : 4},"verbose":$verbose}',
+          'stderr': '',
+        },
+      });
+    }
     final response = pending == null
         ? <String, Object?>{
             'stdout': '10:00:00.000 I/Core: core log\n',

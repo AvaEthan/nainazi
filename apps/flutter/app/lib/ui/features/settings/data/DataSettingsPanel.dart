@@ -17,6 +17,7 @@ import '../../../../core/bridge/ProxyCoreRuntimeBridge.dart';
 import '../../../../core/bridge/PlatformCoreProxy.dart';
 import '../../../../core/logging/ClientLogger.dart';
 import '../../../../core/logging/DiagnosticLogExporter.dart';
+import '../../../../core/logging/RuntimeLogLevelController.dart';
 import '../../../../core/host/FileSaveService.dart';
 import '../../../../core/host/SelectedFileInput.dart' show SelectedFileInput;
 import '../../../../core/proxy/generated/CoreProxyClients.g.dart';
@@ -68,6 +69,14 @@ class DataSettingsPanel extends StatefulWidget {
 class _DataSettingsPanelState extends State<DataSettingsPanel> {
   late Future<_DataSettingsData> _future;
   bool _exportingLogs = false;
+  late final RuntimeLogLevelController _logLevelController =
+      RuntimeLogLevelController(
+        runCommand: (args) =>
+            widget.clients.application.runCoreCommand(args: args),
+      );
+  bool _verboseLogsEnabled = false;
+  bool _verboseLogsBusy = false;
+  String? _verboseLogsError;
   bool _busy = false;
   String? _activeTransfer;
 
@@ -154,10 +163,39 @@ class _DataSettingsPanelState extends State<DataSettingsPanel> {
   Future<_DataSettingsData> _load() async {
     final storagePaths = await RuntimeBootstrapManager.instance
         .localRuntimeStorageBasePaths();
+    try {
+      final st = await _logLevelController.read();
+      _verboseLogsEnabled = st.verbose;
+      _verboseLogsError = null;
+    } catch (e) {
+      _verboseLogsError = e.toString();
+    }
     return _DataSettingsData(
       coreVersion: await widget.clients.application.coreVersion(),
       storagePaths: storagePaths,
     );
+  }
+
+  Future<void> _setVerboseLogs(bool value) async {
+    if (_verboseLogsBusy) return;
+    setState(() {
+      _verboseLogsBusy = true;
+      _verboseLogsError = null;
+    });
+    try {
+      final st = await _logLevelController.setVerbose(value);
+      if (!mounted) return;
+      setState(() {
+        _verboseLogsEnabled = st.verbose;
+        _verboseLogsBusy = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _verboseLogsBusy = false;
+        _verboseLogsError = e.toString();
+      });
+    }
   }
 
   void _reload() {
@@ -856,6 +894,19 @@ class _DataSettingsPanelState extends State<DataSettingsPanel> {
           ),
         ),
         const SizedBox(height: 8),
+        SatinSwitchTile(
+          tileKey: const ValueKey('settings.data.verboseFileLogs'),
+          icon: Icons.bug_report_outlined,
+          title: l10n.settingsDataVerboseLogsTitle,
+          subtitle: _verboseLogsError != null
+              ? '${l10n.settingsDataVerboseLogsSubtitle}\n${_verboseLogsError!}'
+              : l10n.settingsDataVerboseLogsSubtitle,
+          value: _verboseLogsEnabled,
+          onChanged: (v) {
+            if (!_verboseLogsBusy) unawaited(_setVerboseLogs(v));
+          },
+        ),
+        const SizedBox(height: 12),
         FilledButton.tonalIcon(
           onPressed: _busy ? null : _exportDiagnosticLogs,
           style: SettingsControlStyles.sectionFilledButton(),

@@ -39,3 +39,8 @@
   - 内置插件 `super_admin`（version 1.0.3）`track` 请求新增可选 `family` 字段：`sessionName` 传真实会话名前缀（用于 `closeIfIdle` 匹配），`family` 用于家族租约计数，修复此前 family 名不匹配导致空闲回收全部失败的问题。
   - `AndroidTerminalHost::listSessions` 回收已退出及连续 30 分钟无活动且未运行命令的原生 PTY 会话，防止 JS runtime 销毁后遗留孤儿 `bash -i`。
 - **快速门禁 CI**：新增 `.github/workflows/quick-gate.yml`，并行执行 Rust 核心 `cargo check`/单测、Android native Rust 交叉 `cargo check`、keep-alive Robolectric 单测与 `work_screen_awake_test.dart` + super_admin 会话单测。
+
+## 2026-12-29 运行时全量日志开关与 release 错误可见（构想 1 切口 A）
+- `core/crates/command/core/src/commands/log.rs`：`operit2 log level [verbose|info|<2-7>]` 通过 Core command（含 `runCoreCommand` 代理）读取/设置 `AppLogger.file_min_level`，即时生效、无需重启 Core；非法参数返回错误且不改变当前级别。
+- 数据与备份设置（`DataSettingsPanel`）诊断日志区块新增「全量详细日志（V1–V6）」开关（`RuntimeLogLevelController` 校验返回状态，失败显示 stderr/错误，不谎报成功）。
+- `FlutterErrorCard.dart` + `installFlutterErrorPresentationHooks()`：debug 保持默认红屏；release/profile 下 `FlutterError.onError` 同时上报 `UnhandledErrorReporter` 弹窗（保留原有 post-frame 延迟展示与 `scheduleFrame()` 机制，弹窗可一键复制完整堆栈），并安装自定义 `ErrorWidget.builder` 在出错组件原位渲染展示异常+堆栈且可复制完整详情的错误卡片（文案走 4 语言 l10n）。

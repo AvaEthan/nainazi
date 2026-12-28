@@ -210,10 +210,9 @@ class _LogBridge extends OperitRuntimeBridge {
     if (failCall) {
       throw StateError('Transport disconnected');
     }
-    return encodeCoreLink(<Object?>[
-      0,
-      <String, Object?>{'stdout': text, 'stderr': stderr},
-    ]);
+    return encodeCoreLink(<String, Object?>{
+      'Ok': <String, Object?>{'stdout': text, 'stderr': stderr},
+    });
   }
 
   @override

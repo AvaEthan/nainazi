@@ -16,6 +16,7 @@ import 'core/application/OperitBuildIdentity.dart';
 import 'core/bridge/PlatformCoreProxy.dart';
 import 'ui/rescue/DataRescueApp.dart';
 import 'core/errors/UnhandledErrorReporter.dart';
+import 'core/errors/FlutterErrorCard.dart';
 import 'core/logging/ClientLogger.dart';
 import 'core/notifications/NotificationActivationService.dart';
 import 'core/host/IncomingAttachmentService.dart';
@@ -271,15 +272,7 @@ void _installClientLogHooks() {
     }
   };
 
-  FlutterError.onError = (FlutterErrorDetails details) {
-    ClientLogger.e(
-      details.toString(),
-      tag: 'FlutterFramework',
-      error: details.exception,
-      stackTrace: details.stack,
-    );
-    FlutterError.presentError(details);
-  };
+  installFlutterErrorPresentationHooks();
 
   PlatformDispatcher.instance.onError = (error, stackTrace) {
     ClientLogger.e(
