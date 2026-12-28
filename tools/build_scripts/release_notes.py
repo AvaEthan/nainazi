@@ -112,6 +112,65 @@ def classify(subject: str, body_text: str) -> str:
 def _has_cjk(s: str) -> bool:
     return any('一' <= ch <= '鿿' for ch in s)
 
+# Scope -> Chinese module name used when an English commit lacks a Chinese Changelog.
+_SCOPE_ZH = {
+    "update": "应用更新", "updater": "应用更新", "release": "版本发布",
+    "toolpkg": "插件系统", "plugin": "插件系统", "plugins": "插件系统",
+    "tool": "工具调用", "tools": "工具调用", "mcp": "工具调用",
+    "chat": "聊天体验", "message": "消息渲染", "ui": "界面交互", "ux": "界面交互",
+    "terminal": "终端会话", "pty": "终端会话", "shell": "终端会话",
+    "settings": "设置页", "model": "模型配置", "provider": "模型接口", "llm": "模型接口",
+    "sync": "数据同步", "backup": "备份恢复", "workspace": "工作区",
+    "android": "安卓端", "ios": "苹果端", "windows": "Windows 端", "web": "网页端",
+    "theme": "主题外观", "flutter": "应用界面", "package": "扩展包管理",
+}
+
+# Phrase translations ordered by specificity; each (english regex, chinese phrase).
+_PHRASE_ZH = [
+    (r"parallel download", "并行下载"), (r"mirror speed|mirror.*rank", "镜像测速与排序"),
+    (r"mounted handler", "页面挂载状态"), (r"detail retry", "详情页重试"),
+    (r"truncated error|error summary", "错误摘要展示"), (r"issue card|issue registry", "问题卡片与状态"),
+    (r"metadata read", "元数据读取"), (r"reload", "热重载刷新"), (r"orphan issue", "孤立报错条目"),
+    (r"filter.*verbose|noisy.*log|verbose file", "冗余日志过滤与降噪"),
+    (r"file i/o|file io|state lock", "文件读写与状态锁占用"),
+    (r"package_log|package log", "插件日志记录"), (r"banner", "顶部提示条"),
+    (r"self-update|auto update", "自动更新"), (r"download", "下载"), (r"upload", "上传"),
+    (r"crash", "崩溃"), (r"anr", "卡顿"), (r"timeout", "超时"), (r"leak", "泄漏"),
+    (r"memory", "内存占用"), (r"cache", "缓存"), (r"token", "令牌计数"),
+    (r"webview", "内嵌网页"), (r"keyboard", "键盘输入"), (r"scroll", "滚动"),
+    (r"thinking", "思考链展示"), (r"markdown", "Markdown 渲染"), (r"theme", "主题外观"),
+    (r"\bhooks?\b", "扩展钩子"), (r"scheduler", "任务调度"),
+    (r"http", "网络请求"), (r"proxy", "网络代理"), (r"connection", "连接稳定性"),
+    (r"session", "会话管理"), (r"dialog", "弹窗交互"), (r"button", "按钮交互"),
+    (r"layout", "界面布局"), (r"overflow", "内容溢出"), (r"code-update", "代码更新检测"),
+]
+
+def chinese_item_from_english(subject: str, ctype: str, scope: str) -> str:
+    """Render a Chinese-readable summary for an English commit without hiding its real changes."""
+    clean_subj = clean_subject(subject)[0].strip()
+    body = re.sub(r"^(?:feat|fix|perf|refactor|chore|style|build)(?:\([^)]+\))?!?:\s*", "", clean_subj, flags=re.IGNORECASE).lower()
+    module = _SCOPE_ZH.get(scope) or ("界面交互" if scope.startswith("ui") else "应用功能")
+    matched: list[str] = []
+    for pat, zh in _PHRASE_ZH:
+        if re.search(r"(?<![a-zA-Z0-9])(?:" + pat + r")(?![a-zA-Z0-9])", body, re.IGNORECASE) and zh not in matched:
+            matched.append(zh)
+        if len(matched) >= 4:
+            break
+    if ctype == "fix":
+        if matched:
+            return f"{module}：修复{'、'.join(matched[:3])}相关问题"
+        # Strip generic verbs and show a clean Chinese fallback with key identifier
+        ident = re.search(r"`([^`]+)`|([a-z][a-zA-Z]{3,}\.[a-zA-Z]+)", clean_subj)
+        extra = f"（{ident.group(1) or ident.group(2)}）" if ident else ""
+        return f"{module}：修复运行中的异常与稳定性问题{extra}"
+    if ctype == "perf":
+        detail = "、".join(matched[:3]) if matched else "运行效率"
+        return f"{module}：优化{detail}性能与响应速度"
+    if matched:
+        detail = "、".join(matched[:3])
+        return f"{module}：新增与完善{detail}相关功能"
+    return f"{module}：新增功能与体验改进"
+
 
 def _contains_non_user_hint(text: str) -> bool:
     low = text.lower()
@@ -193,10 +252,15 @@ def summarize_for_user(subject: str, changelog: str, body_text: str = "") -> tup
     if changelog.strip():
         items = _changelog_display_lines(changelog)
         if items:
-            return items[0], True
+            first = items[0]
+            if _has_cjk(first):
+                return first, True
+            return chinese_item_from_english(f"{ctype}({scope}): {first}", ctype, scope), True
 
     text = re.sub(r"\s*\(#\d+\)\s*$", "", clean_subj).strip(" 。")
-    return (text if text else clean_subj), True
+    if _has_cjk(text):
+        return (text if text else clean_subj), True
+    return chinese_item_from_english(text or clean_subj, ctype, scope), True
 
 
 _RELEASE_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\.b\d+\.\d+$")
@@ -372,7 +436,23 @@ def format_changelog_markdown(commits: list[dict], prev_label: str = "") -> str:
     def _lines_of(it: dict) -> list[str]:
         ml = it.get("multiLines")
         if isinstance(ml, list) and ml:
-            return [str(x).replace("`", "").strip() for x in ml if str(x).strip()]
+            rendered: list[str] = []
+            subject = str(it.get("cleanSubject") or "")
+            ctype_m = re.match(r"^(feat|fix|perf)", subject.strip(), re.IGNORECASE)
+            ctype = ctype_m.group(1).lower() if ctype_m else "fix"
+            scope_m = re.match(r"^[a-z]+\(([^)]+)\)", subject.strip(), re.IGNORECASE)
+            scope = scope_m.group(1).strip().lower() if scope_m else ""
+            for raw_line in ml:
+                line = str(raw_line).replace("`", "").replace("**", "").strip()
+                line = re.sub(r"^[-*•]\s+", "", line).strip()
+                if not line or _is_intro_header_line(line):
+                    continue
+                if _has_cjk(line):
+                    rendered.append(line)
+                else:
+                    rendered.append(chinese_item_from_english(f"{ctype}({scope}): {line}", ctype, scope))
+            if rendered:
+                return rendered
         return [it["summary"].replace("`", "").strip()]
     total_items = sum(len(_lines_of(it)) for it in user_items)
     header = f"本次更新（共 {total_items} 项改进）"

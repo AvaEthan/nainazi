@@ -12,6 +12,68 @@ import 'package:operit2/ui/features/chat/components/part/ToolDisplayComponents.d
 import 'package:operit2/ui/features/chat/components/part/ToolCallResultMergeRender.dart';
 
 void main() {
+  testWidgets('initiallyExpanded opens group details and user can still collapse', (
+    tester,
+  ) async {
+    final nodes = [
+      _xml('<tool name="read_file"></tool>'),
+      _xml('<tool_result name="read_file">expanded details</tool_result>'),
+    ];
+    await tester.pumpWidget(
+      MaterialApp(
+        locale: const Locale('zh'),
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: Scaffold(
+          body: Builder(
+            builder: (context) =>
+                const ThinkToolsXmlNodeGrouper(
+                  showThinkingProcess: true,
+                  initiallyExpanded: true,
+                ).renderGroup(
+                  group: const MarkdownGroupItem(
+                    startIndex: 0,
+                    endIndexInclusive: 1,
+                    stableKey: 'init-expanded',
+                  ),
+                  nodes: nodes,
+                  rendererId: 'init-expanded-renderer',
+                  isVisible: true,
+                  isLastNode: true,
+                  textColor: Colors.black,
+                  xmlRenderer:
+                      ({
+                        required xmlContent,
+                        required isStreaming,
+                        required textColor,
+                        xmlStream,
+                        xmlMarkdownEventStream,
+                        renderInstanceKey,
+                      }) => const Text('expanded details'),
+                  mergeRender:
+                      ({
+                        required startIndex,
+                        required endIndexInclusive,
+                        required renderInstanceKeyPrefix,
+                        required shouldRenderNode,
+                      }) => const [Text('expanded details')],
+                  xmlStreamResolver: (_) => null,
+                  xmlMarkdownEventStreamResolver: (_) => null,
+                  onLinkClick: null,
+                  fillMaxWidth: true,
+                  textStyle: const TextStyle(),
+                ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('expanded details', skipOffstage: false), findsWidgets);
+    await tester.tap(find.textContaining('1 次调用'));
+    await tester.pumpAndSettle();
+    expect(find.text('expanded details', skipOffstage: false), findsNothing);
+  });
+
   testWidgets('collapsed tool groups never prepare their detail bodies', (
     tester,
   ) async {

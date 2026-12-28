@@ -157,6 +157,7 @@ class _BubbleAiMessageComposableState extends State<BubbleAiMessageComposable> {
       ),
     );
     final nodeGrouper = ThinkToolsXmlNodeGrouper(
+      initiallyExpanded: true,
       showThinkingProcess: showThinkingProcess,
       forceExpandGroups: widget.expandThinkToolsGroups,
     );

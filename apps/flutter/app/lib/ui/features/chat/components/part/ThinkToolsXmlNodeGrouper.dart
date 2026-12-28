@@ -26,22 +26,25 @@ class ThinkToolsXmlNodeGrouper extends MarkdownNodeGrouper {
   const ThinkToolsXmlNodeGrouper({
     required this.showThinkingProcess,
     this.forceExpandGroups = false,
+    this.initiallyExpanded = false,
   });
 
   final bool showThinkingProcess;
   final bool forceExpandGroups;
+  final bool initiallyExpanded;
 
   @override
   bool operator ==(Object other) {
     return identical(this, other) ||
         other is ThinkToolsXmlNodeGrouper &&
             other.showThinkingProcess == showThinkingProcess &&
-            other.forceExpandGroups == forceExpandGroups;
+            other.forceExpandGroups == forceExpandGroups &&
+            other.initiallyExpanded == initiallyExpanded;
   }
 
   @override
   int get hashCode {
-    return Object.hash(showThinkingProcess, forceExpandGroups);
+    return Object.hash(showThinkingProcess, forceExpandGroups, initiallyExpanded);
   }
 
   /// Groups consecutive thinking, tool and search activity in any order.
@@ -140,6 +143,7 @@ class ThinkToolsXmlNodeGrouper extends MarkdownNodeGrouper {
       mergeRender: mergeRender,
       xmlStreamResolver: xmlStreamResolver,
       forceExpandGroups: forceExpandGroups,
+      initiallyExpanded: initiallyExpanded,
     );
   }
 }
@@ -155,8 +159,10 @@ class _ThinkToolsXmlGroup extends StatefulWidget {
     required this.mergeRender,
     required this.xmlStreamResolver,
     required this.forceExpandGroups,
+    required this.initiallyExpanded,
   });
 
+  final bool initiallyExpanded;
   final MarkdownGroupItem group;
   final List<MarkdownNodeStable> nodes;
   final bool isVisible;
@@ -173,7 +179,7 @@ class _ThinkToolsXmlGroup extends StatefulWidget {
 class _ThinkToolsXmlGroupState extends State<_ThinkToolsXmlGroup> {
   static const double _maxBodyHeight = 420;
 
-  bool _expanded = false;
+  late bool _expanded = widget.initiallyExpanded;
   bool _foreground = false;
   bool _followLatest = true;
   int _bodyOrigin = 0;

@@ -394,6 +394,46 @@ jobs:
           TAG_NAME: v${{ steps.nova_assets.outputs.tag_version }}
         run: python tools/build_scripts/nova_incremental.py upload --tag "$TAG_NAME"
 
+      - name: Publish static update metadata pointer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.NOVA_RELEASE_TOKEN != '' && secrets.NOVA_RELEASE_TOKEN || github.token }}
+          TAG_NAME: v${{ steps.nova_assets.outputs.tag_version }}
+        run: |
+          set -euo pipefail
+          python - "$TAG_NAME" <<'PY'
+          import json, os, subprocess, sys
+          tag = sys.argv[1]
+          repo = os.environ.get("GITHUB_REPOSITORY", "AvaEthan/nainazi")
+          raw = subprocess.check_output(["gh", "api", f"repos/{repo}/releases/tags/{tag}"], text=True)
+          rel = json.loads(raw)
+          assets = [
+              {
+                  "name": a["name"],
+                  "browser_download_url": a["browser_download_url"],
+                  "digest": a.get("digest"),
+              }
+              for a in rel.get("assets", [])
+          ]
+          slim = {
+              "tag_name": rel["tag_name"],
+              "body": (rel.get("body") or "")[:20000],
+              "html_url": rel["html_url"],
+              "draft": bool(rel.get("draft", False)),
+              "prerelease": bool(rel.get("prerelease", False)),
+              "assets": assets,
+          }
+          doc = {"schema": 1, "releases": [slim]}
+          with open("operit2-update-meta.json", "w", encoding="utf-8") as f:
+              json.dump(doc, f, ensure_ascii=False, separators=(",", ":"))
+          PY
+          # Keep the pointer release marked prerelease and make_latest=false so it never
+          # replaces the actual app package as GitHub's latest release.
+          if ! gh release view update-meta >/dev/null 2>&1; then
+            gh release create update-meta               --target "$GITHUB_SHA"               --title "Operit Update Metadata (internal pointer)"               --notes "Internal update pointer asset consumed by Operit Nova's updater."               --prerelease               --latest=false
+          fi
+          gh release upload update-meta operit2-update-meta.json --clobber
+
       - name: Build and package Android module
         if: github.event_name == 'workflow_dispatch'
         shell: pwsh

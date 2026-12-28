@@ -141,7 +141,9 @@ class NovaReleaseTests(unittest.TestCase):
                 self.assertEqual(record["sha256"], hashlib.sha256(apk.read_bytes()).hexdigest())
                 notes_text = (dist / "nova-release-notes.md").read_text(encoding="utf-8")
                 self.assertIn("AvaEthan/nainazi", notes_text)
-                self.assertIn("Fixture change summary.", notes_text)  # Changelog 原文如实展示，不按语言隐藏或套模板改写
+                main_changelog = notes_text.split("<details>")[0]
+                self.assertNotIn("Fixture change summary.", main_changelog)
+                self.assertIn("修复", main_changelog)  # 用户主更新列表强制中文展示
                 self.assertNotIn("Co-authored-by:", notes_text)
                 self.assertIn("本次更新（", notes_text)
                 self.assertIn("<summary>版本与构建信息", notes_text)
@@ -529,13 +531,17 @@ class ReleaseNotesStructuredTests(unittest.TestCase):
             self.assertIn("支持 Shizuku 静默自更新", md)
             self.assertIn("修复打包编译失败", md)
 
-    def test_release_notes_show_real_commits_and_english_features_verbatim(self):
+    def test_release_notes_show_real_commits_and_english_features_in_chinese(self):
         import release_notes as rn
-        # English feature commit without Chinese Changelog must appear verbatim in main list (no hiding, no fake phrase template)
+        # English commit without Chinese Changelog must still appear (never hidden) as a Chinese-readable item.
         s1, ok1 = rn.summarize_for_user("feat(update): support 8-segment parallel download and mirror speed ranking", "")
         self.assertTrue(ok1, "English feature commit must be shown, not hidden")
-        self.assertIn("parallel download", s1)
-        self.assertNotIn("响应速度相关问题", s1)
+        self.assertTrue(rn._has_cjk(s1), f"user-facing update item must be in Chinese: {s1}")
+        self.assertNotIn("parallel download and mirror speed ranking", s1)
+        # Bugfix commits must also render in Chinese.
+        s2, ok2 = rn.summarize_for_user("fix(toolpkg): require mounted handlers for detail retry, react to issues in summary tiles", "")
+        self.assertTrue(ok2)
+        self.assertTrue(rn._has_cjk(s2), f"fix item must be in Chinese: {s2}")
         # Multi-line Changelog through real collect_commits -> format_changelog_markdown keeps all real items
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -551,7 +557,29 @@ class ReleaseNotesStructuredTests(unittest.TestCase):
         md = rn.format_changelog_markdown(commits, "2.0.0-rc.3.b2087.77")
         self.assertIn("功能与体验", md)
         self.assertIn("支持分片并发下载与断点续传", md)
-        self.assertIn("replace nonexistent AppLogger.w with AppLogger.e", md)
+        self.assertNotIn("replace nonexistent AppLogger.w with AppLogger.e", md)
+        self.assertTrue(rn._has_cjk(md.split("问题修复")[-1]), "问题修复 items must be Chinese")
+
+
+    def test_multiline_changelog_mixed_en_zh_keeps_all_items_in_chinese(self):
+        import release_notes as rn
+        s_ch, ok_ch = rn.summarize_for_user("feat(update): support parallel download", "修复更新失败" + chr(10) + "- support parallel download")
+        self.assertTrue(ok_ch)
+        md = rn.format_changelog_markdown([{
+            "summary": s_ch, "userFacing": True, "category": "feature",
+            "multiLines": ["修复更新失败", "support parallel download"],
+            "cleanSubject": "feat(update): support parallel download", "short": "abc1234",
+        }], "2.0.0")
+        main_part = md.split("版本与构建信息")[0]
+        bullets = [ln for ln in main_part.splitlines() if ln.startswith("- ")]
+        self.assertEqual(len(bullets), 2, f"mixed multiLines must keep 2 items, got: {bullets}")
+        for b in bullets:
+            self.assertTrue(rn._has_cjk(b), f"bullet must be Chinese: {b}")
+        self.assertNotIn("support parallel download", chr(10).join(bullets))
+        s_unknown, ok_u = rn.summarize_for_user("feat(widget): frobnicate the quux blorbly", "")
+        self.assertTrue(ok_u)
+        self.assertNotIn("frobnicate the quux blorbly", s_unknown)
+
 
     def test_fix_mock_scope_and_early_space_truncation(self):
         import release_notes as rn

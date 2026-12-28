@@ -197,8 +197,16 @@ impl ApplicationUpdateManager {
             "Checking current={} package={}", crate::CORE_VERSION,
             target.assetNameForVersion(crate::CORE_VERSION)?,
         ));
-        let result =
-            GithubReleaseUtil::checkForFullUpdate(crate::CORE_VERSION, target.clone()).await?;
+        let result = match GithubReleaseUtil::checkForFullUpdate(crate::CORE_VERSION, target.clone()).await {
+            Ok(result) => result,
+            Err(error) => {
+                operit_util::AppLogger::AppLogger::e(
+                    "ApplicationUpdate",
+                    &format!("Check failed: {error}"),
+                );
+                return Err(error);
+            }
+        };
         operit_util::AppLogger::AppLogger::i("ApplicationUpdate", &match &result {
             FullUpdateStatus::Available(info) => format!(
                 "Available version={} full={} manifest={}", info.version,

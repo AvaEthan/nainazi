@@ -75,10 +75,9 @@ async fn discovery_selects_patch_only_newer_release_and_authenticates_its_manife
              "digest": release.packageSha256}
         ]
     }]);
-    bodies.insert(
-        format!("https://api.github.com/repos/AvaEthan/nainazi/releases?page=1&per_page=30"),
-        serde_json::to_vec(&combined_metadata).unwrap(),
-    );
+    // Static pointer carries the release object (or {"releases": [...]}) without hitting the rate-limited API.
+    let direct_pointer = "https://github.com/AvaEthan/nainazi/releases/download/update-meta/operit2-update-meta.json";
+    bodies.insert(direct_pointer.to_string(), serde_json::to_vec(&combined_metadata[0]).unwrap());
     let http = Arc::new(HttpFixture {
         bodies,
         requests: std::sync::Mutex::new(Vec::new()),
@@ -132,10 +131,13 @@ async fn discovery_selects_patch_only_newer_release_and_authenticates_its_manife
         fixture.target
     );
     let requests = http.requests.lock().unwrap();
-    assert_eq!(requests.len(), 5);
-    assert!(requests[3..]
-        .iter()
-        .all(|url| url.contains("/AvaEthan/nainazi/")));
+    assert!(
+        !requests.iter().any(|url| url.contains("api.github.com")),
+        "pointer hit must never call rate-limited api.github.com, got {requests:?}"
+    );
+    assert!(requests.iter().all(|url| url.contains("/AvaEthan/nainazi/")));
+    // The second discovery (fetchLatestReleaseInfo above) was served by the short in-memory cache.
+    assert_eq!(requests.iter().filter(|url| url.contains("operit2-update-meta.json")).count(), 3, "second lookup must reuse cache: {requests:?}");
 }
 
 /// Authenticated metadata, full packages, and patches remain usable when only a mirror is reachable.
@@ -691,9 +693,11 @@ impl operit_host_api::HttpStreamHost for HttpFixture {
                 "Simulated network interruption",
             ));
         }
+        let path_only = request.url.split('?').next().unwrap_or(&request.url);
         let body = self
             .bodies
             .get(&request.url)
+            .or_else(|| self.bodies.get(path_only))
             .ok_or_else(|| operit_host_api::HostError::new("Unexpected update transfer"))?;
         head(operit_host_api::HttpResponseHead {
             statusCode: self

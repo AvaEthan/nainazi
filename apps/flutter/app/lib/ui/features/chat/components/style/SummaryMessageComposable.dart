@@ -264,6 +264,7 @@ class _SummaryMessageComposableState extends State<SummaryMessageComposable> {
                   backgroundColor: Colors.transparent,
                   showThinkingProcess: false,
                   nodeGrouper: ThinkToolsXmlNodeGrouper(
+                    initiallyExpanded: true,
                     showThinkingProcess: false,
                   ),
                   streamState: _streamState,

@@ -90,6 +90,7 @@ class _AiMessageComposableState extends State<AiMessageComposable> {
       context,
     ).themePreferenceSnapshot;
     final nodeGrouper = ThinkToolsXmlNodeGrouper(
+      initiallyExpanded: true,
       showThinkingProcess: themePreferenceSnapshot.showThinkingProcess,
     );
     final aiTextColor =

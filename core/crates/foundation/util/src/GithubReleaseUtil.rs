@@ -196,22 +196,21 @@ impl GithubReleaseUtil {
     ) -> Result<FullUpdateStatus, String> {
         let current = parseVersion(currentVersion)?;
         let channel = channelForCurrentVersion(&current);
-        let (release, patches) = tokio::try_join!(
-            Self::findLatestReleaseInfo(
-                GITHUB_RELEASE_OWNER,
-                GITHUB_RELEASE_REPO,
-                target.clone(),
-                channel,
-                authorizationHeader.clone(),
-            ),
-            Self::findLatestReleaseInfo(
-                GITHUB_RELEASE_OWNER,
-                GITHUB_PATCH_REPO,
-                target,
-                channel,
-                authorizationHeader,
-            ),
-        )?;
+        let (release, patches) = if GITHUB_RELEASE_REPO == GITHUB_PATCH_REPO {
+            let release = Self::findLatestReleaseInfo(
+                GITHUB_RELEASE_OWNER, GITHUB_RELEASE_REPO, target.clone(), channel, authorizationHeader,
+            ).await?;
+            (release, None)
+        } else {
+            tokio::try_join!(
+                Self::findLatestReleaseInfo(
+                    GITHUB_RELEASE_OWNER, GITHUB_RELEASE_REPO, target.clone(), channel, authorizationHeader.clone(),
+                ),
+                Self::findLatestReleaseInfo(
+                    GITHUB_RELEASE_OWNER, GITHUB_PATCH_REPO, target, channel, authorizationHeader,
+                ),
+            )?
+        };
         let Some(releaseInfo) = mergeReleaseInfo(release, patches)? else {
             return Ok(FullUpdateStatus::UpToDate);
         };
@@ -254,7 +253,7 @@ impl GithubReleaseUtil {
         }
     }
 
-    /// Reads release pages asynchronously through the configured HTTP Host.
+    /// Reads release pages asynchronously, trying static pointer and mirrors before direct API.
     async fn findLatestReleaseInfo(
         repoOwner: &str,
         repoName: &str,
@@ -262,36 +261,29 @@ impl GithubReleaseUtil {
         channel: FullUpdateChannel,
         authorizationHeader: Option<String>,
     ) -> Result<Option<ReleaseInfo>, String> {
-        let authorizationHeader = authorizationHeader.as_deref();
-        selectLatestReleaseInfoFromPages(&target, channel, |page| async move {
-            let url = format!(
-                "{GITHUB_API_BASE}/repos/{repoOwner}/{repoName}/releases?page={page}&per_page={GITHUB_RELEASE_PAGE_SIZE}"
-            );
-            let mut request = updateHttpRequest(&url, "GET");
-            request.headers = vec![
-                ("User-Agent".into(), "Operit-MCP-Client".into()),
-                ("Accept".into(), "application/vnd.github.v3+json".into()),
-            ];
-            if let Some(header) = authorizationHeader {
-                request.headers.push(("Authorization".into(), header.to_string()));
-            }
-            let bytes = Arc::new(Mutex::new(Vec::new()));
-            let body = bytes.clone();
-            requestUpdateHttp(defaultHttpHost(), request, HttpDownloadControl::new(), move |event| {
-                if let UpdateHttpEvent::Bytes(chunk) = event {
-                    let mut bytes = body.lock().map_err(|error| error.to_string())?;
-                    if bytes.len().saturating_add(chunk.len()) > 16 * 1024 * 1024 {
-                        return Err("Release metadata exceeds the response size limit".into());
+        let cache_key = format!("{repoOwner}/{repoName}:{channel}:{:?}", target);
+        if authorizationHeader.is_none() {
+            if let cache = DISCOVERY_CACHE.get_or_init(|| Mutex::new(std::collections::BTreeMap::new())) {
+                if let Some((at, info)) = cache.lock().ok().and_then(|m| m.get(&cache_key).cloned()) {
+                    if at.elapsed() < DISCOVERY_CACHE_TTL {
+                        return Ok(Some(info));
                     }
-                    bytes.extend_from_slice(&chunk);
                 }
-                Ok(())
-            }).await?;
-            let releases: Vec<GitHubRelease> = serde_json::from_slice(
-                &bytes.lock().map_err(|error| error.to_string())?
-            ).map_err(|error| error.to_string())?;
-            Ok(releases)
-        }).await.map_err(|error| format!("{repoOwner}/{repoName}: {error}"))
+            }
+        }
+        let result = findLatestReleaseInfoWithSources(
+            defaultHttpHost(), repoOwner, repoName, target, channel, authorizationHeader.as_deref(),
+        ).await?;
+        if let Some(info) = &result {
+            if authorizationHeader.is_none() {
+                if let cache = DISCOVERY_CACHE.get_or_init(|| Mutex::new(std::collections::BTreeMap::new())) {
+                    if let Ok(mut m) = cache.lock() {
+                        m.insert(cache_key, (std::time::Instant::now(), info.clone()));
+                    }
+                }
+            }
+        }
+        Ok(result)
     }
 
     /// Downloads into virtual runtime storage and returns its logical storage path.
@@ -835,6 +827,225 @@ fn validateReleaseChannelMarker(
         ));
     }
     Ok(())
+}
+
+const UPDATE_POINTER_TAG: &str = "update-meta";
+const UPDATE_POINTER_ASSET: &str = "operit2-update-meta.json";
+const METADATA_MAX_BYTES: usize = 4 * 1024 * 1024;
+const METADATA_MIRRORS: &[&str] = &["https://gh-proxy.org/", "https://gh-proxy.com/", "https://v4.gh-proxy.org/"];
+fn metadataPointerUrl() -> String {
+    format!(
+        "https://github.com/{GITHUB_RELEASE_OWNER}/{GITHUB_RELEASE_REPO}/releases/download/{UPDATE_POINTER_TAG}/{UPDATE_POINTER_ASSET}"
+    )
+}
+
+/// Ordered discovery URLs: mirror/direct static pointer first, then mirror API, direct API last.
+fn metadataDiscoverySources(channel: FullUpdateChannel, apiPageUrl: &str, officialRepo: bool) -> Vec<String> {
+    let _ = channel;
+    if !officialRepo {
+        return vec![apiPageUrl.to_owned()];
+    }
+    let pointer = metadataPointerUrl();
+    let mut result = Vec::new();
+    // Top 2 mirrors for the static pointer, then direct GitHub pointer, then one mirror API and direct API.
+    for prefix in METADATA_MIRRORS.iter().take(2) {
+        result.push(format!("{prefix}{pointer}"));
+    }
+    result.push(pointer);
+    for prefix in METADATA_MIRRORS.iter().take(1) {
+        result.push(format!("{prefix}{apiPageUrl}"));
+    }
+    if !result.iter().any(|url| url == apiPageUrl) {
+        result.push(apiPageUrl.to_owned());
+    }
+    result
+}
+
+/// Selects latest release from static pointer (one release object or {"releases":[...]}),
+/// rejecting any asset URL outside this project's official GitHub release assets.
+fn validateReleaseInfoUrls(info: &ReleaseInfo) -> Result<(), String> {
+    validateUpdatePackageSource(&info.downloadUrl, &info.assetName)
+        .map_err(|error| format!("Update package URL rejected: {error}"))?;
+    if let Some(manifest) = &info.updateManifest {
+        validateUpdatePackageSource(&manifest.url, &manifest.name)
+            .map_err(|error| format!("Update manifest URL rejected: {error}"))?;
+    }
+    Ok(())
+}
+
+fn selectFromPointerDocument(
+    bytes: &[u8],
+    target: &FullUpdateTarget,
+    channel: FullUpdateChannel,
+) -> Result<Option<ReleaseInfo>, String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|error| format!("Invalid update pointer JSON: {error}"))?;
+    let releases_value = if value.is_array() {
+        value
+    } else if let Some(arr) = value.get("releases").and_then(|r| r.as_array()) {
+        serde_json::Value::Array(arr.clone())
+    } else {
+        serde_json::Value::Array(vec![value])
+    };
+    let releases: Vec<GitHubRelease> = serde_json::from_value(releases_value)
+        .map_err(|error| format!("Invalid update pointer release entry: {error}"))?;
+    let selected = selectLatestReleaseInfo(releases, target, channel)?;
+    if let Some(info) = &selected {
+        validateReleaseInfoUrls(info)?;
+    }
+    Ok(selected)
+}
+
+async fn fetchMetadataBytes(
+    http: &Arc<dyn HttpHost>,
+    url: &str,
+    authorizationHeader: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let mut request = updateHttpRequest(url, "GET");
+    request.connectTimeoutSeconds = 5;
+    request.readTimeoutSeconds = 8;
+    request.headers = vec![
+        ("User-Agent".into(), "Operit-MCP-Client".into()),
+        ("Accept".into(), "application/vnd.github.v3+json".into()),
+    ];
+    if url.contains("releases/download/") {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        request.url = format!("{url}?ts={stamp}");
+    }
+    if let Some(header) = authorizationHeader {
+        if url.starts_with(GITHUB_API_BASE) {
+            request.headers.push(("Authorization".into(), header.to_string()));
+        }
+    }
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let body = bytes.clone();
+    requestUpdateHttp(http.clone(), request, HttpDownloadControl::new(), move |event| {
+        if let UpdateHttpEvent::Bytes(chunk) = event {
+            let mut bytes = body.lock().map_err(|error| error.to_string())?;
+            if bytes.len().saturating_add(chunk.len()) > METADATA_MAX_BYTES {
+                return Err("Release metadata exceeds the response size limit".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(())
+    }).await?;
+    let out = bytes.lock().map_err(|error| error.to_string())?.clone();
+    Ok(out)
+}
+
+static DISCOVERY_CACHE: std::sync::OnceLock<Mutex<std::collections::BTreeMap<String, (std::time::Instant, ReleaseInfo)>>> = std::sync::OnceLock::new();
+const DISCOVERY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn findLatestReleaseInfoWithSources(
+    http: Arc<dyn HttpHost>,
+    repoOwner: &str,
+    repoName: &str,
+    target: FullUpdateTarget,
+    channel: FullUpdateChannel,
+    authorizationHeader: Option<&str>,
+) -> Result<Option<ReleaseInfo>, String> {
+    let directApiUrl = format!(
+        "{GITHUB_API_BASE}/repos/{repoOwner}/{repoName}/releases?page=1&per_page={GITHUB_RELEASE_PAGE_SIZE}"
+    );
+    let sources = metadataDiscoverySources(channel, &directApiUrl, repoOwner == GITHUB_RELEASE_OWNER && repoName == GITHUB_RELEASE_REPO);
+    let mut errors: Vec<String> = Vec::new();
+    let mut completedWithoutMatch = false;
+    let usePointer = repoOwner == GITHUB_RELEASE_OWNER && repoName == GITHUB_RELEASE_REPO;
+
+    for url in &sources {
+        let isDirectApi = url.starts_with(GITHUB_API_BASE);
+        let isPointer = !isDirectApi && url.contains(UPDATE_POINTER_ASSET);
+        if isPointer && !usePointer {
+            continue;
+        }
+        if isPointer {
+            match fetchMetadataBytes(&http, url, authorizationHeader).await {
+                Ok(bytes) => match selectFromPointerDocument(&bytes, &target, channel) {
+                    Ok(Some(info)) => {
+                        crate::AppLogger::AppLogger::i(
+                            "ApplicationUpdate",
+                            &format!("Resolved {} from static pointer ({})", info.version, url),
+                        );
+                        return Ok(Some(info));
+                    }
+                    Ok(None) => errors.push(format!("{url}: no matching channel entry in pointer")),
+                    Err(error) => errors.push(format!("{url}: {error}")),
+                },
+                Err(error) => errors.push(format!("{url}: {error}")),
+            }
+        } else {
+            let mut page = 1;
+            loop {
+                let page_url = if isDirectApi {
+                    format!("{GITHUB_API_BASE}/repos/{repoOwner}/{repoName}/releases?page={page}&per_page={GITHUB_RELEASE_PAGE_SIZE}")
+                } else if let Some((prefix, _)) = url.split_once(GITHUB_API_BASE) {
+                    format!("{prefix}{GITHUB_API_BASE}/repos/{repoOwner}/{repoName}/releases?page={page}&per_page={GITHUB_RELEASE_PAGE_SIZE}")
+                } else {
+                    break;
+                };
+                let bytes = match fetchMetadataBytes(&http, &page_url, authorizationHeader).await {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        errors.push(format!("{page_url}: {error}"));
+                        break;
+                    }
+                };
+                let releases: Vec<GitHubRelease> = match serde_json::from_slice(&bytes) {
+                    Ok(releases) => releases,
+                    Err(error) => {
+                        errors.push(format!("{page_url}: invalid releases JSON: {error}"));
+                        break;
+                    }
+                };
+                if releases.is_empty() {
+                    if isDirectApi {
+                        return Ok(None);
+                    }
+                    errors.push(format!("{page_url}: mirror returned empty release list"));
+                    break;
+                }
+                let batch_len = releases.len();
+                match selectLatestReleaseInfo(releases, &target, channel) {
+                    Ok(Some(info)) => match validateReleaseInfoUrls(&info) {
+                        Ok(()) => return Ok(Some(info)),
+                        Err(error) => {
+                            errors.push(format!("{page_url}: rejected untrusted download URL: {error}"));
+                            break;
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(error) => {
+                        errors.push(format!("{page_url}: {error}"));
+                        break;
+                    }
+                }
+                if batch_len < GITHUB_RELEASE_PAGE_SIZE {
+                    if isDirectApi { completedWithoutMatch = true; }
+                    break;
+                }
+                if page >= 10 {
+                    break;
+                }
+                page += 1;
+            }
+        }
+    }
+    if completedWithoutMatch {
+        return Ok(None);
+    }
+    let summary = if errors.is_empty() {
+        "all configured sources returned errors or no result".to_string()
+    } else {
+        errors.join("; ")
+    };
+    crate::AppLogger::AppLogger::w(
+        "ApplicationUpdate",
+        &format!("All update metadata sources failed: {summary}"),
+    );
+    Err(format!("{repoOwner}/{repoName}: all update sources failed ({summary})"))
 }
 
 /// Loads older release pages only until a compatible target package is found.
@@ -2029,6 +2240,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+    use operit_host_api::{HttpRequestData, HttpDownloadControl};
     use super::{
         selectLatestReleaseInfo, selectLatestReleaseInfoFromPages, FullUpdateChannel,
         FullUpdateTarget, GitHubRelease, GitHubReleaseAsset, GithubReleaseUtil,
@@ -2581,5 +2794,233 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(selected.version, "2.0.0-rc.2.b2087.13");
+    }
+
+    // --- Metadata discovery without api.github.com rate-limit dependence ---
+
+    struct DiscoveryHttpFixture {
+        bodies: std::collections::BTreeMap<String, Vec<u8>>,
+        requests: Mutex<Vec<String>>,
+    }
+
+    impl operit_host_api::HttpStreamHost for DiscoveryHttpFixture {
+        fn openHttpByteStream(
+            &self,
+            _: String,
+            _: HttpRequestData,
+            _: operit_host_api::HttpStreamOpenedCallback,
+            _: operit_host_api::HttpStreamChunkCallback,
+            _: operit_host_api::HttpStreamClosedCallback,
+        ) -> operit_host_api::HostResult<()> {
+            panic!("response headers required")
+        }
+        fn openHttpResponseStream(
+            &self,
+            _: String,
+            request: HttpRequestData,
+            head: operit_host_api::HttpStreamResponseCallback,
+            bytes: operit_host_api::HttpStreamChunkCallback,
+            closed: operit_host_api::HttpStreamClosedCallback,
+        ) -> operit_host_api::HostResult<()> {
+            self.requests.lock().unwrap().push(request.url.clone());
+            let base_url = request.url.split('?').next().unwrap_or(&request.url);
+            let body = self.bodies.get(&request.url).or_else(|| self.bodies.get(base_url));
+            if body.is_none() {
+                head(operit_host_api::HttpResponseHead {
+                    finalUrl: request.url.clone(),
+                    statusCode: 403,
+                    statusMessage: "Forbidden".into(),
+                    headers: vec![],
+                });
+                closed(Ok(()));
+                return Ok(());
+            }
+            let body = body.unwrap();
+            head(operit_host_api::HttpResponseHead {
+                finalUrl: request.url,
+                statusCode: 200,
+                statusMessage: "OK".into(),
+                headers: vec![("Content-Length".into(), body.len().to_string())],
+            });
+            bytes(body.clone());
+            closed(Ok(()));
+            Ok(())
+        }
+        fn closeHttpByteStream(&self, _: &str) -> operit_host_api::HostResult<()> { Ok(()) }
+    }
+
+    #[operit_host_api::async_trait]
+    impl operit_host_api::HttpHost for DiscoveryHttpFixture {
+        fn imageDelivery(&self) -> operit_host_api::HttpImageDelivery {
+            operit_host_api::HttpImageDelivery::Bytes
+        }
+        async fn executeHttpRequest(
+            &self,
+            _: HttpRequestData,
+        ) -> operit_host_api::HostResult<operit_host_api::HttpResponseData> {
+            panic!("stream http required")
+        }
+        fn downloadFiles(
+            &self,
+            _: operit_host_api::HttpDownloadRequest,
+            _: HttpDownloadControl,
+            _: operit_host_api::HttpDownloadProgressCallback,
+        ) -> operit_host_api::HostResult<operit_host_api::HttpDownloadResult> {
+            panic!("stream http required")
+        }
+    }
+
+    fn pointerReleaseJson(tag: &str, prerelease: bool) -> serde_json::Value {
+        let ver = tag.trim_start_matches('v');
+        let asset = format!("operit2-app-android-arm64-v8a-{ver}.apk");
+        let manifest = format!("{asset}.update.json");
+        let base = format!("https://github.com/AvaEthan/nainazi/releases/download/{tag}");
+        serde_json::json!({
+            "tag_name": tag,
+            "body": "notes for pointer",
+            "html_url": format!("https://github.com/AvaEthan/nainazi/releases/tag/{tag}"),
+            "draft": false,
+            "prerelease": prerelease,
+            "assets": [
+                {"name": asset, "browser_download_url": format!("{base}/{asset}"), "digest": "sha256:abc"},
+                {"name": manifest, "browser_download_url": format!("{base}/{manifest}"), "digest": "sha256:def"}
+            ]
+        })
+    }
+
+    #[test]
+    fn discovery_sources_prefer_static_pointer_via_mirrors_and_never_start_with_direct_api() {
+        let sources = super::metadataDiscoverySources(
+            FullUpdateChannel::Preview,
+            "https://api.github.com/repos/AvaEthan/nainazi/releases?page=1&per_page=30",
+            true,
+        );
+        assert!(!sources.is_empty());
+        let expected_pointer = String::from("https://github.com/AvaEthan/nainazi/releases/download/") + super::UPDATE_POINTER_TAG + "/" + super::UPDATE_POINTER_ASSET;
+        assert!(!sources[0].contains("api.github.com"), "first source must not hit rate-limited API: {}", sources[0]);
+        assert!(sources.iter().any(|u| u.contains(&expected_pointer)), "static pointer missing: {sources:?}");
+        // Direct GitHub API must be the final fallback, never in the middle.
+        assert!(sources.last().unwrap().starts_with("https://api.github.com/"));
+        // No duplicate URLs.
+        let mut unique = sources.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), sources.len());
+    }
+
+    #[test]
+    fn pointer_document_respects_stable_and_preview_channels() {
+        let target = FullUpdateTarget::app("android", "arm64-v8a").unwrap();
+        let preview_tag = "v2.0.0-rc.3.b2087.90";
+        let doc = serde_json::json!({
+            "releases": [pointerReleaseJson(preview_tag, true)]
+        });
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        let preview = super::selectFromPointerDocument(&bytes, &target, FullUpdateChannel::Preview).unwrap().unwrap();
+        assert_eq!(preview.version, "2.0.0-rc.3.b2087.90");
+        assert!(preview.updateManifest.is_some());
+        let stable = super::selectFromPointerDocument(&bytes, &target, FullUpdateChannel::Stable).unwrap();
+        assert!(stable.is_none(), "stable channel must not accept prerelease pointer entry");
+    }
+
+    #[test]
+    fn pointer_document_rejects_foreign_or_mismatched_assets() {
+        let target = FullUpdateTarget::app("android", "arm64-v8a").unwrap();
+        let mut evil = pointerReleaseJson("v2.0.0-rc.3.b2087.91", true);
+        evil["assets"][0]["browser_download_url"] = serde_json::json!(
+            "https://evil.example.com/nainazi/releases/download/v2.0.0-rc.3.b2087.91/operit2-app-android-arm64-v8a-2.0.0-rc.3.b2087.91.apk"
+        );
+        let doc = serde_json::json!({ "releases": [evil] });
+        let result = super::selectFromPointerDocument(&serde_json::to_vec(&doc).unwrap(), &target, FullUpdateChannel::Preview);
+        assert!(result.is_err(), "pointer pointing to foreign host must be rejected, got {result:?}");
+
+        // Also reject HTML / non-JSON gateway responses instead of panicking.
+        assert!(super::selectFromPointerDocument(b"<html>rate limited</html>", &target, FullUpdateChannel::Preview).is_err());
+    }
+
+    #[tokio::test]
+    async fn first_mirror_failure_falls_back_to_next_source_without_repeating_urls() {
+        // Non-pointer repo walks its direct API list; official repo pointer failure -> mirror API -> direct API.
+        // Test official repo: no pointer staged (403 from fixture), mirror API staged valid release,
+        // verify mirror API succeeds and direct API is never called.
+        let mirror_api = "https://gh-proxy.org/https://api.github.com/repos/AvaEthan/nainazi/releases?page=1&per_page=30";
+        let direct_api = "https://api.github.com/repos/AvaEthan/nainazi/releases?page=1&per_page=30";
+        let mut bodies = std::collections::BTreeMap::new();
+        bodies.insert(mirror_api.to_string(), serde_json::to_vec(&serde_json::json!([
+            pointerReleaseJson("v2.0.0-rc.3.b2087.93", true)
+        ])).unwrap());
+        let fixture = Arc::new(DiscoveryHttpFixture { bodies, requests: Mutex::new(Vec::new()) });
+        let result = super::findLatestReleaseInfoWithSources(
+            fixture.clone(), "AvaEthan", "nainazi",
+            FullUpdateTarget::app("android", "arm64-v8a").unwrap(),
+            FullUpdateChannel::Preview, None,
+        ).await;
+        assert!(result.is_ok(), "expected mirror fallback to succeed after pointer 403: {result:?}");
+        assert_eq!(result.unwrap().unwrap().version, "2.0.0-rc.3.b2087.93");
+        let reqs = fixture.requests.lock().unwrap();
+        assert!(reqs.iter().all(|u| !u.starts_with(direct_api)), "direct API must not be called when mirror succeeds: {reqs:?}");
+        // Unique requests only (no URL retried within one discovery pass).
+        let mut sorted = reqs.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), reqs.len(), "must not retry same URL in one pass: {reqs:?}");
+        // And sources list for same-repo dedup check has unique URLs:
+        let srcs = super::metadataDiscoverySources(FullUpdateChannel::Preview, direct_api, true);
+        let mut srcs_dedup = srcs.clone();
+        srcs_dedup.sort(); srcs_dedup.dedup();
+        assert_eq!(srcs_dedup.len(), srcs.len());
+    }
+
+    #[tokio::test]
+    async fn pointer_hit_resolves_without_touching_github_api_and_dedupes_urls() {
+        let pointer_url = format!(
+            "https://github.com/AvaEthan/nainazi/releases/download/{}/{}",
+            super::UPDATE_POINTER_TAG, super::UPDATE_POINTER_ASSET
+        );
+        let mirror_url = format!("https://gh-proxy.org/{pointer_url}");
+        let doc = serde_json::json!({
+            "releases": [pointerReleaseJson("v2.0.0-rc.3.b2087.99", true)]
+        });
+        let mut bodies = std::collections::BTreeMap::new();
+        bodies.insert(mirror_url, serde_json::to_vec(&doc).unwrap());
+        let fixture = Arc::new(DiscoveryHttpFixture { bodies, requests: Mutex::new(Vec::new()) });
+        let info = super::findLatestReleaseInfoWithSources(
+            fixture.clone(),
+            "AvaEthan",
+            "nainazi",
+            FullUpdateTarget::app("android", "arm64-v8a").unwrap(),
+            FullUpdateChannel::Preview,
+            None,
+        ).await.unwrap().unwrap();
+        assert_eq!(info.version, "2.0.0-rc.3.b2087.99");
+        let reqs = fixture.requests.lock().unwrap();
+        assert!(reqs.iter().all(|u| !u.contains("api.github.com")), "pointer hit must not touch api.github.com, requests={reqs:?}");
+        assert_eq!(reqs.len(), 1, "must stop after first working pointer mirror, requests={reqs:?}");
+    }
+
+    #[tokio::test]
+    async fn mirror_api_tampered_download_url_is_rejected_and_falls_back_to_direct() {
+        let mirror_api = "https://gh-proxy.org/https://api.github.com/repos/AvaEthan/nainazi/releases?page=1&per_page=30";
+        let direct_api = "https://api.github.com/repos/AvaEthan/nainazi/releases?page=1&per_page=30";
+        // Evil mirror serves a valid-looking release whose asset points to attacker host.
+        let mut evil_rel = pointerReleaseJson("v2.0.0-rc.3.b2087.95", true);
+        evil_rel["assets"][0]["browser_download_url"] = serde_json::json!("https://evil-mirror-cdn.example.com/operit2.apk");
+        evil_rel["assets"][1]["browser_download_url"] = serde_json::json!("https://evil-mirror-cdn.example.com/operit2.apk.update.json");
+        let evil_bytes = serde_json::to_vec(&serde_json::json!([evil_rel])).unwrap();
+        let good_bytes = serde_json::to_vec(&serde_json::json!([
+            pointerReleaseJson("v2.0.0-rc.3.b2087.95", true)
+        ])).unwrap();
+        let mut bodies = std::collections::BTreeMap::new();
+        bodies.insert(mirror_api.to_string(), evil_bytes);
+        bodies.insert(direct_api.to_string(), good_bytes);
+        let fixture = Arc::new(DiscoveryHttpFixture { bodies, requests: Mutex::new(Vec::new()) });
+        let info = super::findLatestReleaseInfoWithSources(
+            fixture.clone(), "AvaEthan", "nainazi",
+            FullUpdateTarget::app("android", "arm64-v8a").unwrap(),
+            FullUpdateChannel::Preview, None,
+        ).await.unwrap().unwrap();
+        assert!(info.downloadUrl.starts_with("https://github.com/AvaEthan/nainazi/"), "must never accept tampered mirror URL: {}", info.downloadUrl);
+        let reqs = fixture.requests.lock().unwrap();
+        assert!(reqs.iter().any(|u| u.starts_with(direct_api)), "must fall back to direct API after rejecting mirror: {reqs:?}");
     }
 }
