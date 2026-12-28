@@ -9,6 +9,7 @@ import 'package:operit_ui/operit_ui.dart' show OperitFontWeight;
 
 import '../../../../core/proxy/generated/CoreProxyModels.g.dart' as core_proxy;
 import '../model/ExtensionCatalogController.dart';
+import '../../../main/navigation/ToolPkgRuntimeIssueRegistry.dart';
 import 'ExtensionActions.dart';
 import 'ExtensionAvatar.dart';
 import 'ExtensionMotion.dart';
@@ -28,6 +29,17 @@ import 'StoreVisuals.dart';
           : AppLocalizationContext.current.uiExtensionEntryTilesLabel2,
       restatesSwitch: true,
     );
+  }
+  if (entry.kind == 'toolpkg') {
+    final issue = ToolPkgRuntimeIssueRegistry.instance.issueFor(entry.id);
+    if (issue != null) {
+      return (
+        label: issue.kind == ToolPkgRuntimeIssueKind.compat
+            ? AppLocalizationContext.current.toolPkgRuntimeIssueCompatLabel
+            : AppLocalizationContext.current.toolPkgRuntimeIssueLoadLabel,
+        restatesSwitch: false,
+      );
+    }
   }
   if (entry.runtimeState.startsWith('error:')) {
     return (
@@ -124,7 +136,10 @@ class ExtensionEntrySummary extends StatelessWidget {
     final enabled =
         controller.pendingEnabled(key) ??
         ExtensionCatalogController.isEnabled(entry);
-    final problem = ExtensionCatalogController.hasProblem(entry);
+    final problem =
+        ExtensionCatalogController.hasProblem(entry) ||
+        (entry.kind == 'toolpkg' &&
+            ToolPkgRuntimeIssueRegistry.instance.hasIssue(entry.id));
     final update = controller.hasUpdate(entry);
     final status = extensionRuntimeStatus(entry);
     final running = entry.kind == 'mcp' && entry.runtimeState == 'running';
@@ -350,6 +365,20 @@ class ExtensionListRow extends StatelessWidget {
       ExtensionCatalogController.entryKey(entry),
     );
     final trailing = this.trailing;
+    return ListenableBuilder(
+      listenable: ToolPkgRuntimeIssueRegistry.instance,
+      builder: (context, _) =>
+          _buildRow(context, colorScheme, motion, recent, trailing),
+    );
+  }
+
+  Widget _buildRow(
+    BuildContext context,
+    ColorScheme colorScheme,
+    ExtensionMotion motion,
+    bool recent,
+    Widget? trailing,
+  ) {
     return TweenAnimationBuilder<double>(
       tween: Tween<double>(end: recent ? 1 : 0),
       duration: recent ? motion.standard : motion.emphasized * 3,

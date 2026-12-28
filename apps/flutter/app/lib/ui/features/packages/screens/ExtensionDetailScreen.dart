@@ -13,6 +13,9 @@ import '../../../../core/proxy/generated/CoreProxyModels.g.dart' as core_proxy;
 import 'package:operit2/l10n/AppLocalization.dart';
 import '../../../common/components/PageActivityMixin.dart';
 import '../../../main/navigation/AppNavigationModels.dart';
+import '../../../main/navigation/ToolPkgCodeUpdateRegistry.dart';
+import '../../../main/navigation/ToolPkgCatalogChangeBus.dart';
+import '../../../main/navigation/ToolPkgRuntimeIssueRegistry.dart';
 import '../../settings/components/SettingsControlStyles.dart';
 import '../components/DeviceSpaceVisuals.dart';
 import '../components/ExtensionAvatar.dart';
@@ -143,6 +146,7 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
     super.initState();
     _controller.addListener(_onCatalogChanged);
     _space.addListener(_onSpaceChanged);
+    ToolPkgRuntimeIssueRegistry.instance.addListener(_onCatalogChanged);
   }
 
   @override
@@ -177,7 +181,29 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
     }
     _controller.removeListener(_onCatalogChanged);
     _space.removeListener(_onSpaceChanged);
+    ToolPkgRuntimeIssueRegistry.instance.removeListener(_onCatalogChanged);
     super.dispose();
+  }
+
+  Future<void> _retryToolPkgReload(String packageName) async {
+    try {
+      final registry = ToolPkgCodeUpdateScope.debugDefaultRegistry;
+      if (registry.isPending(packageName)) {
+        await registry.reload(<String>[packageName]);
+      } else {
+        ToolPkgCatalogChangeBus.notifyCatalogChanged(
+          reloadPluginCode: true,
+          packageNames: <String>{packageName},
+        );
+      }
+      ToolPkgRuntimeIssueRegistry.instance.clear(packageName);
+    } catch (error) {
+      ToolPkgRuntimeIssueRegistry.instance.record(
+        packageName,
+        kind: ToolPkgRuntimeIssueRegistry.classify(error),
+        message: error.toString(),
+      );
+    }
   }
 
   void _onCatalogChanged() {
@@ -349,6 +375,7 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
       if (entry.authors.isNotEmpty) entry.authors.join('、'),
       storeSourceLabel(entry.source),
     ].join(' · ');
+    final runtimeIssue = _controller.runtimeIssueOf(entry);
     final mcpError =
         _mcpLifecycleError ??
         (entry.runtimeState.startsWith('error:')
@@ -363,7 +390,7 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
           size: wide ? 88 : 72,
           enabled: toggleValue,
           busy: busy,
-          badge: ExtensionCatalogController.hasProblem(entry)
+          badge: _controller.hasAttentionProblem(entry)
               ? ExtensionAvatarBadge.error
               : hasUpdate
               ? ExtensionAvatarBadge.update
@@ -425,6 +452,34 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
               tone: StoreNoticeTone.error,
               title: context.l10n.uiExtensionDetailScreenTitle,
               message: mcpError,
+            ),
+          ),
+        if (entry.kind == 'toolpkg' && runtimeIssue != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 20),
+            child: StoreNoticeCard(
+              key: const ValueKey<String>('toolpkg-runtime-issue-card'),
+              icon: Icons.error_outline_rounded,
+              tone: StoreNoticeTone.warning,
+              title: runtimeIssue.kind == ToolPkgRuntimeIssueKind.compat
+                  ? context.l10n.toolPkgRuntimeIssueCompatTitle
+                  : context.l10n.toolPkgRuntimeIssueLoadTitle,
+              message: runtimeIssue.message,
+              action: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: <Widget>[
+                  TextButton(
+                    onPressed: () => unawaited(_retryToolPkgReload(entry.id)),
+                    child: Text(context.l10n.retry),
+                  ),
+                  TextButton(
+                    onPressed: () =>
+                        ToolPkgRuntimeIssueRegistry.instance.clear(entry.id),
+                    child: Text(context.l10n.toolPkgRuntimeIssueClear),
+                  ),
+                ],
+              ),
             ),
           ),
         if (entry.description.trim().isNotEmpty || entry.kind == 'mcp')
@@ -532,6 +587,12 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
   }
 
   String _statusLabel(core_proxy.ExtensionCatalogEntry entry, bool enabled) {
+    final runtimeIssue = _controller.runtimeIssueOf(entry);
+    if (runtimeIssue != null) {
+      return runtimeIssue.kind == ToolPkgRuntimeIssueKind.compat
+          ? context.l10n.toolPkgRuntimeIssueCompatLabel
+          : context.l10n.toolPkgRuntimeIssueLoadLabel;
+    }
     if (entry.kind == 'skill') {
       return enabled
           ? context.l10n.uiExtensionEntryTilesLabel
@@ -834,7 +895,10 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
     return <Widget>[
       if (runtime.dependencyIssues.isNotEmpty)
         StoreDetailSection(
-          title: runtime.dependencyIssues.every((issue) => issue.code == 'suspended_by')
+          title:
+              runtime.dependencyIssues.every(
+                (issue) => issue.code == 'suspended_by',
+              )
               ? l10n.extensionPauseReason
               : l10n.extensionDependencyIssues,
           count: runtime.dependencyIssues.length,
@@ -1032,9 +1096,10 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
           );
       if (!success) {
         throw StateError(
-          AppLocalizationContext.current.uiExtensionDetailScreenSetSubpackageEnabled(
-            (subpackage.packageName).toString(),
-          ),
+          AppLocalizationContext.current
+              .uiExtensionDetailScreenSetSubpackageEnabled(
+                (subpackage.packageName).toString(),
+              ),
         );
       }
       await _loadDetails();

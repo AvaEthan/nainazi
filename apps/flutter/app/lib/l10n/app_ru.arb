@@ -6030,5 +6030,12 @@
   "toolPkgCodeChangedAttentionTitle": "Код изменён у {count} плагинов",
   "@toolPkgCodeChangedAttentionTitle": {"placeholders": {"count": {"type": "int"}}},
   "toolPkgCodeChangedSheetTitle": "Плагины с изменённым кодом",
-  "toolPkgCodeChangedSheetSubtitle": "Новый код установлен, но активные сеансы используют старый. Перезагрузите, чтобы применить его без перезапуска Operit."
+  "toolPkgCodeChangedSheetSubtitle": "Новый код установлен, но активные сеансы используют старый. Перезагрузите, чтобы применить его без перезапуска Operit.",
+  "toolPkgCodeReloadIgnoreOnce": "Скрыть в этот раз",
+  "toolPkgRuntimeIssueLoadLabel": "Ошибка загрузки",
+  "toolPkgRuntimeIssueCompatLabel": "Ошибка совместимости",
+  "toolPkgRuntimeIssueLoadTitle": "Не удалось загрузить расширение",
+  "toolPkgRuntimeIssueCompatTitle": "Проблема совместимости расширения",
+  "toolPkgRuntimeIssueClear": "Очистить запись",
+  "toolPkgCodeReloadViewDetails": "Подробнее"
 }

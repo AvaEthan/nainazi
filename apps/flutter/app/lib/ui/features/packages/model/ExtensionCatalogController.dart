@@ -10,6 +10,7 @@ import '../../../../core/proxy/generated/CoreProxyModels.g.dart' as core_proxy;
 import '../../../../data/preferences/UserPreferencesManager.dart';
 import '../../../common/contributions/ChatSidebarTabHost.dart';
 import '../../../main/navigation/ToolPkgCatalogChangeBus.dart';
+import '../../../main/navigation/ToolPkgRuntimeIssueRegistry.dart';
 import '../market/MarketInstallStateStore.dart';
 import '../utils/MCPCommandRunner.dart';
 
@@ -82,6 +83,18 @@ class ExtensionCatalogController extends ChangeNotifier {
       entry.runtimeState == 'error' ||
       entry.runtimeState.startsWith('error:') ||
       entry.dependencyIssueCount > 0;
+
+  /// ToolPkg load/compatibility issue recorded in-memory (e.g. failed hot
+  /// reload), surfaced as "加载异常" / "兼容异常" in Extensions.
+  ToolPkgRuntimeIssue? runtimeIssueOf(core_proxy.ExtensionCatalogEntry entry) =>
+      entry.kind == 'toolpkg'
+      ? ToolPkgRuntimeIssueRegistry.instance.issueFor(entry.id)
+      : null;
+
+  /// Whether this entry should surface in Needs attention or show an error
+  /// badge, including recorded ToolPkg runtime issues.
+  bool hasAttentionProblem(core_proxy.ExtensionCatalogEntry entry) =>
+      hasProblem(entry) || runtimeIssueOf(entry) != null;
 
   /// Maps a catalog kind to the ownership kind used by extension scopes.
   static String scopeKindOf(String kind) => switch (kind) {

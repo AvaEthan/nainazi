@@ -8,6 +8,8 @@ class _ComposeHost extends StatefulWidget {
     super.key,
     required this.loading,
     required this.error,
+    required this.packageName,
+    this.onRetry,
     required this.renderResult,
     required this.showLoadingIndicator,
     required this.contentBuilder,
@@ -20,6 +22,8 @@ class _ComposeHost extends StatefulWidget {
 
   final bool loading;
   final String? error;
+  final String packageName;
+  final VoidCallback? onRetry;
   final _ComposeDslRenderResult? renderResult;
   final bool showLoadingIndicator;
   final ToolPkgUiContentBuilder contentBuilder;
@@ -88,17 +92,10 @@ class _ComposeHostState extends State<_ComposeHost> {
     final error = widget.error;
     final errorView = error == null
         ? null
-        : Material(
-            color: Theme.of(context).colorScheme.errorContainer,
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Text(
-                error,
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.onErrorContainer,
-                ),
-              ),
-            ),
+        : _ToolPkgRuntimeIssueCard(
+            packageName: widget.packageName,
+            message: error,
+            onRetry: widget.onRetry,
           );
     if (tree == null) {
       return _presentBox(
@@ -199,12 +196,14 @@ Widget buildComposeDslHostForTest({
   required Map<String, Object?> node,
   required ComposeDslWebViewHostContext hostContext,
   String? error,
+  String packageName = '',
   ToolPkgUiContentBuilder contentBuilder = _buildToolPkgUiBody,
 }) {
   final tree = _composeProgramFixture(node);
   return _ComposeHost(
     loading: false,
     error: error,
+    packageName: packageName,
     renderResult: _ComposeDslRenderResult(tree: tree, actionResult: null),
     showLoadingIndicator: false,
     contentBuilder: contentBuilder,
@@ -213,4 +212,90 @@ Widget buildComposeDslHostForTest({
     webViewHostContext: hostContext,
     splitMarkdownContent: (_) async => [],
   );
+}
+
+/// Compact rounded card replacing the full-width red error block. Full error
+/// details live on the extension detail page via "查看详情".
+class _ToolPkgRuntimeIssueCard extends StatelessWidget {
+  const _ToolPkgRuntimeIssueCard({
+    required this.packageName,
+    required this.message,
+    this.onRetry,
+  });
+
+  final String packageName;
+  final String message;
+  final VoidCallback? onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.all(12),
+      child: Material(
+        color: scheme.surfaceContainerHigh,
+        borderRadius: const BorderRadius.all(Radius.circular(12)),
+        clipBehavior: Clip.antiAlias,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  Icon(
+                    Icons.info_outline_rounded,
+                    size: 18,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      context.l10n.toolPkgRuntimeIssueLoadTitle,
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        color: scheme.onSurface,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                message,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 8,
+                children: <Widget>[
+                  if (onRetry != null)
+                    TextButton(
+                      onPressed: onRetry,
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      child: Text(context.l10n.retry),
+                    ),
+                  TextButton(
+                    onPressed: () =>
+                        openExtensionDetail(kind: 'toolpkg', id: packageName),
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    child: Text(context.l10n.toolPkgCodeReloadViewDetails),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }

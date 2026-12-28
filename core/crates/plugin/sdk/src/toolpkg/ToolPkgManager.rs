@@ -118,6 +118,7 @@ pub struct PreparedToolPkgRuntimeMaps {
     containers: BTreeMap<String, ToolPkgContainerRuntime>,
     subpackages: BTreeMap<String, ToolPkgSubpackageRuntime>,
     revisions: BTreeMap<String, Option<u64>>,
+    codeRevisions: BTreeMap<String, Option<u64>>,
 }
 
 /// Manages loaded ToolPkg runtimes, resources, listeners, and execution engines.
@@ -126,6 +127,7 @@ pub struct ToolPkgManager {
     containers: Arc<RwLock<BTreeMap<String, ToolPkgContainerRuntime>>>,
     subpackageByPackageName: Arc<RwLock<BTreeMap<String, ToolPkgSubpackageRuntime>>>,
     runtimeRevisions: Arc<RwLock<BTreeMap<String, Option<u64>>>>,
+    codeRevisions: Arc<RwLock<BTreeMap<String, Option<u64>>>>,
     runtimeChangeListeners: Arc<Mutex<Vec<ToolPkgRuntimeChangeListener>>>,
     toolPkgExecutionEngines: Arc<Mutex<ToolPkgExecutionEngineRegistry>>,
     codeRevisionListeners: Arc<Mutex<BTreeMap<usize, ToolPkgCodeRevisionListener>>>,
@@ -147,6 +149,7 @@ impl ToolPkgManager {
             containers: Arc::new(RwLock::new(BTreeMap::new())),
             subpackageByPackageName: Arc::new(RwLock::new(BTreeMap::new())),
             runtimeRevisions: Arc::new(RwLock::new(BTreeMap::new())),
+            codeRevisions: Arc::new(RwLock::new(BTreeMap::new())),
             runtimeChangeListeners: Arc::new(Mutex::new(Vec::new())),
             toolPkgExecutionEngines: Arc::new(Mutex::new(ToolPkgExecutionEngineRegistry::default())),
             codeRevisionListeners: Arc::new(Mutex::new(BTreeMap::new())),
@@ -367,17 +370,20 @@ impl ToolPkgManager {
     pub fn registerToolPkg(&mut self, loadResult: ToolPkgLoadResult) -> Vec<ToolPackage> {
         let containerName = loadResult.containerPackage.name.clone();
         let revision = self.runtimeRevision(&loadResult.containerRuntime);
-        let previousRevision = self.runtimeRevisions
+        let codeRevision = self.codeSourceRevision(&loadResult.containerRuntime);
+        let previousCodeRevision = self.codeRevisions
             .read()
-            .expect("toolpkg revision lock poisoned")
+            .expect("code revision lock poisoned")
             .get(&containerName)
             .copied()
             .flatten();
-        let codeChanged = previousRevision.is_some()
-            && revision.is_some()
-            && previousRevision != revision;
+        let codeChanged = previousCodeRevision.is_some()
+            && codeRevision.is_some()
+            && previousCodeRevision != codeRevision;
         self.runtimeRevisions.write().expect("toolpkg revision lock poisoned")
             .insert(containerName.clone(), revision);
+        self.codeRevisions.write().expect("code revision lock poisoned")
+            .insert(containerName.clone(), codeRevision);
         self.containers
             .write()
             .expect("toolpkg container runtime lock poisoned")
@@ -419,6 +425,7 @@ impl ToolPkgManager {
         drop(subpackages);
         self.revokeContainerExecutionContexts(&runtime.packageName);
         self.runtimeRevisions.write().expect("toolpkg revision lock poisoned").remove(&runtime.packageName);
+        self.codeRevisions.write().expect("code revision lock poisoned").remove(&runtime.packageName);
         Some(runtime)
     }
 
@@ -445,13 +452,16 @@ impl ToolPkgManager {
         let revisions = containers.iter()
             .map(|(name, runtime)| (name.clone(), self.runtimeRevision(runtime)))
             .collect::<BTreeMap<_, _>>();
-        PreparedToolPkgRuntimeMaps { containers, subpackages, revisions }
+        let codeRevisions = containers.iter()
+            .map(|(name, runtime)| (name.clone(), self.codeSourceRevision(runtime)))
+            .collect::<BTreeMap<_, _>>();
+        PreparedToolPkgRuntimeMaps { containers, subpackages, revisions, codeRevisions }
     }
 
     /// Publishes declarations and detaches revoked engines for destruction after owner locks release.
     #[allow(non_snake_case)]
     pub fn publishRuntimeMaps(&mut self, prepared: PreparedToolPkgRuntimeMaps) -> Vec<Arc<dyn JsExecutionEngine>> {
-        let PreparedToolPkgRuntimeMaps { containers, subpackages, revisions } = prepared;
+        let PreparedToolPkgRuntimeMaps { containers, subpackages, revisions, codeRevisions } = prepared;
         let (revoked, codeChanged) = {
             let mut previous = self.runtimeRevisions.write().expect("toolpkg revision lock poisoned");
             let revoked = previous.iter().filter_map(|(name, revision)| {
@@ -459,14 +469,16 @@ impl ToolPkgManager {
                 (revision.is_none() || revisions.get(name) != Some(revision))
                     .then(|| name.clone())
             }).collect::<Vec<_>>();
-            let mut codeChanged = revisions.iter().filter_map(|(name, revision)| {
-                match (previous.get(name).copied().flatten(), *revision) {
+            let mut previous_code = self.codeRevisions.write().expect("code revision lock poisoned");
+            let mut codeChanged = codeRevisions.iter().filter_map(|(name, revision)| {
+                match (previous_code.get(name).copied().flatten(), *revision) {
                     (Some(prev), Some(curr)) if prev != curr => Some(name.clone()),
                     _ => None,
                 }
             }).collect::<Vec<_>>();
             codeChanged.sort();
             *previous = revisions;
+            *previous_code = codeRevisions;
             (revoked, codeChanged)
         };
         *self.containers.write().expect("toolpkg container runtime lock poisoned") = containers;
@@ -513,12 +525,37 @@ impl ToolPkgManager {
     /// replacing a child can leave both the manifest version and parent mtime unchanged.
     #[allow(non_snake_case)]
     fn runtimeRevision(&self, runtime: &ToolPkgContainerRuntime) -> Option<u64> {
+        // Full declaration fingerprint for execution-realm lifecycle. Only
+        // dependencyIssues is excluded here because dependency resolution mutates
+        // it from the enabled set on every scan (not a runtime declaration change).
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         let mut metadata = serde_json::to_value(runtime).ok()?;
-        // Localized text uses HashMap; fresh scans must hash identical content identically.
         metadata.sort_all_objects();
+        if let Some(obj) = metadata.as_object_mut() {
+            obj.remove("dependencyIssues");
+        }
         serde_json::to_vec(&metadata).ok()?.hash(&mut hash);
         if runtime.sourceType != ToolPkgSourceType::ASSET {
+            self.hashSource(&runtime.sourcePath, 0, &mut hash)?;
+        }
+        Some(hash.finish())
+    }
+
+    /// Fingerprint of installed code source bytes ONLY (never runtime metadata
+    /// derived from whether a plugin is enabled or which registration hooks ran).
+    fn codeSourceRevision(&self, runtime: &ToolPkgContainerRuntime) -> Option<u64> {
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        runtime.packageName.hash(&mut hash);
+        serde_json::to_string(&runtime.sourceType).ok()?.hash(&mut hash);
+        runtime.sourcePath.hash(&mut hash);
+        if runtime.sourceType == ToolPkgSourceType::ASSET {
+            if let Some(bytes) = self.assetSource.toolPkgAssetBytes(&runtime.sourcePath) {
+                bytes.hash(&mut hash);
+            } else {
+                runtime.version.hash(&mut hash);
+                runtime.mainEntry.hash(&mut hash);
+            }
+        } else {
             self.hashSource(&runtime.sourcePath, 0, &mut hash)?;
         }
         Some(hash.finish())
@@ -2827,4 +2864,54 @@ mod tests {
         assert_ne!(manager.identityKey(), 0);
     }
 
+
+    /// Toggling enable/disable changes scanned registration metadata (uiModules,
+    /// hooks, dependencyIssues, subpackage declarations) but never touches the
+    /// installed source archive bytes. Such activation-only rescans must NOT be
+    /// reported as code changes.
+    #[test]
+    fn activationRescanWithoutSourceByteChangeDoesNotEmitCodeRevision() {
+        let (mut manager, _) = recordingManager();
+        let fs = Arc::new(TestFileSystemHost::default());
+        let archive = mainScriptArchive("exports.v = 1;");
+        let path = "/operitapp/data/packages/pkg_a.toolpkg".to_string();
+        fs.files.lock().unwrap().insert("/packages/pkg_a.toolpkg".to_string(), archive);
+        manager.filesystem = Arc::new(operit_vfs::VisualFileSystem::VisualFileSystem::builtinOnly(fs.clone(), "/".into(), "/workspaces".into()));
+
+        let mut runtime = manager.getToolPkgContainerRuntime("package_a").unwrap();
+        runtime.sourceType = ToolPkgSourceType::EXTERNAL;
+        runtime.sourcePath = path;
+        runtime.uiModules.clear();
+        runtime.dependencyIssues.clear();
+        manager.registerToolPkg(ToolPkgLoadResult {
+            containerPackage: ToolPackage { name: "package_a".into(), ..ToolPackage::default() },
+            containerRuntime: runtime,
+            ..ToolPkgLoadResult::default()
+        });
+
+        let events = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let sink = events.clone();
+        let _subscription = manager.addCodeRevisionListener(Arc::new(move |names| {
+            sink.lock().unwrap().push(names);
+        }));
+
+        // Simulate disabled -> enabled rescan: catalog-only parse vs full JS
+        // registration yields different runtime metadata with identical bytes.
+        let mut containers = manager.getToolPkgContainerRuntimeMap();
+        let subpackages = manager.getToolPkgSubpackageRuntimeMap();
+        let enabled_rt = containers.get_mut("package_a").unwrap();
+        enabled_rt.uiModules.push(crate::toolpkg::ToolPkgParser::ToolPkgUiModuleRuntime {
+            id: "panel_main".into(),
+            ..Default::default()
+        });
+        enabled_rt.dependencyIssues.push(crate::toolpkg::ToolPkgParser::ToolPkgDependencyIssue {
+            id: "other_dep".into(),
+            code: "disabled".into(),
+            enabled: false,
+            ..Default::default()
+        });
+        let prepared = manager.prepareRuntimeMaps(containers, subpackages);
+        let _ = manager.publishRuntimeMaps(prepared);
+        assert!(events.lock().unwrap().is_empty(), "activation-only metadata diff with unchanged source bytes must not emit code updates, got: {:?}", events.lock().unwrap());
+    }
 }

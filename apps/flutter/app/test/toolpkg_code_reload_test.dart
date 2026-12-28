@@ -16,7 +16,11 @@ import 'package:operit2/ui/theme/OperitTheme.dart';
 import 'package:operit2/data/preferences/UserPreferencesManager.dart';
 import 'package:operit2/ui/features/packages/model/ExtensionCatalogController.dart';
 import 'package:operit2/ui/features/packages/screens/ExtensionsPane.dart';
+import 'package:operit2/ui/features/packages/components/StoreDetailKit.dart';
+import 'package:operit2/ui/features/packages/screens/ExtensionDetailScreen.dart';
+import 'package:operit2/ui/main/TopBarController.dart';
 import 'package:operit2/ui/main/navigation/ToolPkgCodeUpdateRegistry.dart';
+import 'package:operit2/ui/main/navigation/ToolPkgRuntimeIssueRegistry.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -267,6 +271,216 @@ void main() {
     );
   });
 
+  group('ToolPkg reload UX: ignore banner and runtime issues', () {
+    test(
+      'ignoreBannerForCurrentRevision hides banner until new code event',
+      () async {
+        final source = StreamController<String>.broadcast();
+        final registry = ToolPkgCodeUpdateRegistry(
+          updatesStream: () => source.stream,
+        )..start();
+        addTearDown(() async {
+          await source.close();
+          registry.dispose();
+        });
+
+        source.add('{"seq":1,"packages":["pkg.a"]}');
+        await Future<void>.delayed(Duration.zero);
+        expect(registry.isPending('pkg.a'), isTrue);
+        expect(registry.shouldShowBannerFor('pkg.a'), isTrue);
+
+        registry.ignoreBannerForCurrentRevision(<String>['pkg.a']);
+        expect(registry.shouldShowBannerFor('pkg.a'), isFalse);
+        // Attention card still keeps pending state so the update is not lost.
+        expect(registry.isPending('pkg.a'), isTrue);
+
+        source.add('{"seq":2,"packages":["pkg.a"]}');
+        await Future<void>.delayed(Duration.zero);
+        expect(registry.shouldShowBannerFor('pkg.a'), isTrue);
+      },
+    );
+
+    test('runtime issue registry records, classifies, and clears issues', () {
+      final issues = ToolPkgRuntimeIssueRegistry();
+      addTearDown(issues.dispose);
+      issues.record(
+        'pkg.a',
+        kind: ToolPkgRuntimeIssueKind.load,
+        message: 'SyntaxError: Unexpected token',
+      );
+      expect(issues.issueFor('pkg.a')?.kind, ToolPkgRuntimeIssueKind.load);
+      expect(issues.issueFor('pkg.a')?.message, contains('SyntaxError'));
+      expect(
+        ToolPkgRuntimeIssueRegistry.classify(
+          StateError('Plugin runtime was destroyed'),
+        ),
+        ToolPkgRuntimeIssueKind.compat,
+      );
+      expect(
+        ToolPkgRuntimeIssueRegistry.classify(StateError('JS syntax error')),
+        ToolPkgRuntimeIssueKind.load,
+      );
+      issues.clear('pkg.a');
+      expect(issues.issueFor('pkg.a'), isNull);
+    });
+
+    test(
+      'registry.reload records issue on failure and clears on success',
+      () async {
+        final issues = ToolPkgRuntimeIssueRegistry();
+        final registry = ToolPkgCodeUpdateRegistry(runtimeIssues: issues);
+        addTearDown(registry.dispose);
+        var fail = true;
+        registry.registerReloadHandler('pkg.a', () async {
+          if (fail) throw StateError('boom during reload');
+        });
+        registry.markPendingForTest('pkg.a');
+
+        await expectLater(
+          registry.reload(<String>['pkg.a']),
+          throwsA(isA<StateError>()),
+        );
+        expect(registry.isPending('pkg.a'), isTrue);
+        expect(issues.issueFor('pkg.a'), isNotNull);
+        expect(
+          issues.issueFor('pkg.a')!.message,
+          contains('boom during reload'),
+        );
+
+        fail = false;
+        await registry.reload(<String>['pkg.a']);
+        expect(registry.isPending('pkg.a'), isFalse);
+        expect(issues.issueFor('pkg.a'), isNull);
+      },
+    );
+
+    testWidgets(
+      'ExtensionDetailScreen shows runtime issue message and clear action',
+      (tester) async {
+        final issues = ToolPkgRuntimeIssueRegistry.instance;
+        issues.clearAll();
+        issues.record(
+          'pkg.a',
+          kind: ToolPkgRuntimeIssueKind.load,
+          message: 'Detailed stack: SyntaxError at line 42 col 7',
+        );
+        addTearDown(issues.clearAll);
+
+        final bridge = _ExtensionBridge([
+          _catalogEntry('pkg.a', 'Alpha 插件', '1.1.0'),
+        ]);
+        final clients = GeneratedCoreProxyClients(bridge);
+        await tester.pumpWidget(
+          OperitTheme(
+            initialThemePreferenceSnapshot:
+                UserPreferencesManager.defaultThemePreferenceSnapshot,
+            initialThemeIsReady: false,
+            unconfiguredChildEnabled: true,
+            hostInteractionHostsEnabled: false,
+            child: TopBarScope(
+              controller: TopBarController(),
+              child: MaterialApp(
+                localizationsDelegates: AppLocalizations.localizationsDelegates,
+                supportedLocales: AppLocalizations.supportedLocales,
+                locale: const Locale('zh'),
+                home: ExtensionDetailScreen(
+                  kind: 'toolpkg',
+                  id: 'pkg.a',
+                  clients: clients,
+                ),
+              ),
+            ),
+          ),
+        );
+        await pumpFrames(tester);
+
+        expect(
+          find.text('Detailed stack: SyntaxError at line 42 col 7'),
+          findsOneWidget,
+        );
+        expect(find.text('清除记录'), findsOneWidget);
+        await tester.tap(find.text('清除记录'));
+        await pumpFrames(tester);
+        expect(issues.issueFor('pkg.a'), isNull);
+        expect(
+          find.text('Detailed stack: SyntaxError at line 42 col 7'),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      'ExtensionsPane shows load/compat label and counts runtime issues in attention block',
+      (tester) async {
+        ToolPkgRuntimeIssueRegistry.instance.record(
+          'pkg.a',
+          kind: ToolPkgRuntimeIssueKind.load,
+          message: 'Compile failed: expected ;',
+        );
+        addTearDown(() => ToolPkgRuntimeIssueRegistry.instance.clearAll());
+
+        final source = StreamController<String>.broadcast();
+        final registry = ToolPkgCodeUpdateRegistry(
+          updatesStream: () => source.stream,
+        );
+        final entries = [
+          _catalogEntry('pkg.a', 'Alpha 插件', '1.1.0'),
+          _catalogEntry('pkg.b', 'Beta 插件', '0.3.15'),
+        ];
+        final bridge = _ExtensionBridge(entries);
+        final clients = GeneratedCoreProxyClients(bridge);
+        final controller = ExtensionCatalogController.of(clients);
+        addTearDown(controller.detach);
+        await tester.pumpWidget(
+          OperitTheme(
+            initialThemePreferenceSnapshot:
+                UserPreferencesManager.defaultThemePreferenceSnapshot,
+            initialThemeIsReady: false,
+            unconfiguredChildEnabled: true,
+            hostInteractionHostsEnabled: false,
+            child: MaterialApp(
+              localizationsDelegates: AppLocalizations.localizationsDelegates,
+              supportedLocales: AppLocalizations.supportedLocales,
+              locale: const Locale('zh'),
+              home: Scaffold(
+                body: ToolPkgCodeUpdateScope(
+                  registry: registry,
+                  child: ExtensionsPane(
+                    controller: controller,
+                    query: '',
+                    onAdd: () {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        controller.attach();
+        await pumpFrames(tester);
+
+        expect(find.text('加载异常'), findsOneWidget);
+        // Attention header count = 1 (pkg.a runtime issue), no other items.
+        expect(find.text('加载异常'), findsOneWidget);
+        expect(find.byType(StoreListRow), findsWidgets);
+
+        ToolPkgRuntimeIssueRegistry.instance.record(
+          'pkg.a',
+          kind: ToolPkgRuntimeIssueKind.compat,
+          message: 'runtime was destroyed',
+        );
+        await pumpFrames(tester);
+        expect(find.text('兼容异常'), findsOneWidget);
+        expect(find.text('加载异常'), findsNothing);
+
+        ToolPkgRuntimeIssueRegistry.instance.clearAll();
+        await pumpFrames(tester);
+        expect(find.text('兼容异常'), findsNothing);
+        await source.close();
+        registry.dispose();
+      },
+    );
+  });
+
   group('ExtensionsPane without scope uses injected singleton safely', () {
     test('ToolPkgCodeUpdateScope.of falls back to instance when absent', () {
       expect(ToolPkgCodeUpdateScope.debugDefaultRegistry, isNotNull);
@@ -287,7 +501,7 @@ core_proxy.ExtensionCatalogEntry _catalogEntry(
 ) => core_proxy.ExtensionCatalogEntry(
   id: id,
   kind: 'toolpkg',
-  source: 'external',
+  source: 'manual',
   displayName: name,
   description: '',
   version: version,
@@ -343,8 +557,76 @@ class _ExtensionBridge extends OperitRuntimeBridge {
       case 'checkExtensionCatalogUpdates':
         return const <Object?>[];
       case 'getToolPkgContainerRuntimes':
-        return const <Object?>[];
+        return [
+          for (final entry in entries)
+            if (entry.kind == 'toolpkg')
+              _testRuntime(entry.id, entry.displayName).toJson(),
+        ];
+      case 'getToolPkgContainerDetails':
+        return null;
     }
     return null;
   }
 }
+
+core_proxy.ToolPkgContainerRuntime _testRuntime(String id, String label) =>
+    core_proxy.ToolPkgContainerRuntime(
+      packageName: id,
+      displayName: core_proxy.LocalizedText(values: {'zh': label, 'en': label}),
+      description: core_proxy.LocalizedText(values: const {}),
+      version: '1.0.0',
+      apiVersion: '2.0.0',
+      publicApi: null,
+      publicApis: const [],
+      requires: const [],
+      suspends: const [],
+      optionalRequires: const [],
+      dependencyIssues: const [],
+      manifestExtensions: const {},
+      author: const [],
+      mainEntry: 'main.js',
+      themes: const [],
+      license: null,
+      sourceType: core_proxy.ToolPkgSourceType.externalValue,
+      sourcePath: '/tmp/$id.toolpkg',
+      subpackages: const [],
+      resources: const [],
+      wasmModules: const [],
+      workflowTemplates: const [],
+      workspaceTemplates: const [],
+      uiModules: const [],
+      uiRoutes: const [],
+      chatComposerSlots: const [],
+      navigationEntries: const [],
+      desktopWidgets: const [],
+      appLifecycleHooks: const [],
+      messageProcessingPlugins: const [],
+      messageTransformHooks: const [],
+      messageStreamTransforms: const [],
+      xmlRenderPlugins: const [],
+      inputMenuTogglePlugins: const [],
+      chatInputHooks: const [],
+      chatViewHooks: const [],
+      chatMessageHooks: const [],
+      chatLifecycleHooks: const [],
+      chatMessageMenuItems: const [],
+      chatRuntimeHooks: const [],
+      chatResponseHooks: const [],
+      hostEventHooks: const [],
+      toolLifecycleHooks: const [],
+      toolPermissionHooks: const [],
+      networkTlsProfiles: false,
+      promptInputHooks: const [],
+      promptHistoryHooks: const [],
+      promptEstimateHistoryHooks: const [],
+      systemPromptComposeHooks: const [],
+      toolPromptComposeHooks: const [],
+      promptFinalizeHooks: const [],
+      promptEstimateFinalizeHooks: const [],
+      summaryGenerateHooks: const [],
+      coreCommands: const [],
+      aiProviders: const [],
+      manifestExtensionHandlers: const [],
+      logoResource: null,
+      marketOrigin: null,
+    );

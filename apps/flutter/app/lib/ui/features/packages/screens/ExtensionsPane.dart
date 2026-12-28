@@ -11,6 +11,8 @@ import '../components/StoreDetailKit.dart';
 import '../components/StoreVisuals.dart';
 import '../model/ExtensionCatalogController.dart';
 import '../../../main/navigation/ToolPkgCodeUpdateRegistry.dart';
+import '../../../main/navigation/ToolPkgRuntimeIssueRegistry.dart';
+import '../components/ExtensionNavigation.dart';
 
 enum ExtensionGrouping { kind, location, status }
 
@@ -59,6 +61,7 @@ class _ExtensionsPaneState extends State<ExtensionsPane> {
   void initState() {
     super.initState();
     _controller.addListener(_onChanged);
+    ToolPkgRuntimeIssueRegistry.instance.addListener(_onChanged);
   }
 
   @override
@@ -75,6 +78,7 @@ class _ExtensionsPaneState extends State<ExtensionsPane> {
   @override
   void dispose() {
     _controller.removeListener(_onChanged);
+    ToolPkgRuntimeIssueRegistry.instance.removeListener(_onChanged);
     _codeRegistry?.removeListener(_onChanged);
     super.dispose();
   }
@@ -104,6 +108,23 @@ class _ExtensionsPaneState extends State<ExtensionsPane> {
         SnackBar(content: Text('$error'), behavior: SnackBarBehavior.floating),
       );
     }
+  }
+
+  /// Pairs active runtime issues with their installed catalog entry (if known).
+  List<(core_proxy.ExtensionCatalogEntry?, ToolPkgRuntimeIssue)>
+  _runtimeIssueItems(List<core_proxy.ExtensionCatalogEntry> installed) {
+    final result = <(core_proxy.ExtensionCatalogEntry?, ToolPkgRuntimeIssue)>[];
+    for (final issue in ToolPkgRuntimeIssueRegistry.instance.issues) {
+      core_proxy.ExtensionCatalogEntry? match;
+      for (final entry in installed) {
+        if (entry.kind == 'toolpkg' && entry.id == issue.packageName) {
+          match = entry;
+          break;
+        }
+      }
+      result.add((match, issue));
+    }
+    return result;
   }
 
   List<_Group> _groups(List<core_proxy.ExtensionCatalogEntry> entries) {
@@ -151,7 +172,7 @@ class _ExtensionsPaneState extends State<ExtensionsPane> {
           id: 'problem',
           title: context.l10n.uiExtensionsPaneTitle,
           icon: Icons.error_outline_rounded,
-          entries: where(ExtensionCatalogController.hasProblem),
+          entries: where(_controller.hasAttentionProblem),
         ),
         _Group(
           id: 'enabled',
@@ -159,7 +180,7 @@ class _ExtensionsPaneState extends State<ExtensionsPane> {
           icon: Icons.toggle_on_outlined,
           entries: where(
             (entry) =>
-                !ExtensionCatalogController.hasProblem(entry) &&
+                !_controller.hasAttentionProblem(entry) &&
                 ExtensionCatalogController.isEnabled(entry),
           ),
         ),
@@ -169,7 +190,7 @@ class _ExtensionsPaneState extends State<ExtensionsPane> {
           icon: Icons.toggle_off_outlined,
           entries: where(
             (entry) =>
-                !ExtensionCatalogController.hasProblem(entry) &&
+                !_controller.hasAttentionProblem(entry) &&
                 !ExtensionCatalogController.isEnabled(entry),
           ),
         ),
@@ -252,9 +273,11 @@ class _ExtensionsPaneState extends State<ExtensionsPane> {
     final groups = _groups(visible);
     final codeUpdates =
         _codeRegistry?.pending ?? const <ToolPkgPendingCodeUpdate>[];
+    final runtimeIssueItems = _runtimeIssueItems(snapshot.installed);
     final showAttention =
         query.isEmpty &&
         (problems.isNotEmpty ||
+            runtimeIssueItems.isNotEmpty ||
             updates.isNotEmpty ||
             snapshot.diagnostics.isNotEmpty ||
             codeUpdates.isNotEmpty);
@@ -294,6 +317,7 @@ class _ExtensionsPaneState extends State<ExtensionsPane> {
                     child: _AttentionBlock(
                       controller: _controller,
                       problems: problems,
+                      runtimeIssues: runtimeIssueItems,
                       updates: updates,
                       diagnostics: snapshot.diagnostics,
                       codeUpdateCount: codeUpdates.length,
@@ -819,6 +843,7 @@ class _AttentionBlock extends StatelessWidget {
   const _AttentionBlock({
     required this.controller,
     required this.problems,
+    required this.runtimeIssues,
     required this.updates,
     required this.diagnostics,
     required this.codeUpdateCount,
@@ -830,6 +855,8 @@ class _AttentionBlock extends StatelessWidget {
 
   final ExtensionCatalogController controller;
   final List<core_proxy.ExtensionCatalogEntry> problems;
+  final List<(core_proxy.ExtensionCatalogEntry?, ToolPkgRuntimeIssue)>
+  runtimeIssues;
   final List<core_proxy.ExtensionCatalogEntry> updates;
   final List<core_proxy.ExtensionCatalogDiagnostic> diagnostics;
   final int codeUpdateCount;
@@ -841,8 +868,20 @@ class _AttentionBlock extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final problemKeys = <String>{
+      for (final entry in problems) ExtensionCatalogController.entryKey(entry),
+    };
+    final standaloneRuntimeIssues = [
+      for (final item in runtimeIssues)
+        if (item.$1 == null ||
+            !problemKeys.contains(
+              ExtensionCatalogController.entryKey(item.$1!),
+            ))
+          item,
+    ];
     final count =
         problems.length +
+        standaloneRuntimeIssues.length +
         updates.length +
         diagnostics.length +
         (codeUpdateCount > 0 ? 1 : 0);
@@ -875,6 +914,23 @@ class _AttentionBlock extends StatelessWidget {
                   Icons.chevron_right_rounded,
                   color: theme.colorScheme.onSurfaceVariant,
                 ),
+              ),
+            for (final (entry, issue) in standaloneRuntimeIssues)
+              StoreListRow(
+                leading: StoreRowGlyph(
+                  icon: Icons.error_outline_rounded,
+                  color: theme.colorScheme.error,
+                ),
+                title: entry?.displayName ?? issue.packageName,
+                subtitle: issue.kind == ToolPkgRuntimeIssueKind.compat
+                    ? context.l10n.toolPkgRuntimeIssueCompatLabel
+                    : context.l10n.toolPkgRuntimeIssueLoadLabel,
+                trailing: Icon(
+                  Icons.chevron_right_rounded,
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+                onTap: () =>
+                    openExtensionDetail(kind: 'toolpkg', id: issue.packageName),
               ),
             for (final entry in updates)
               ExtensionListRow(

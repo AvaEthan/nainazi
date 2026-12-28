@@ -5297,5 +5297,12 @@
   "toolPkgCodeChangedAttentionTitle": "{count} extensions ont des changements de code",
   "@toolPkgCodeChangedAttentionTitle": {"placeholders": {"count": {"type": "int"}}},
   "toolPkgCodeChangedSheetTitle": "Extensions au code modifié",
-  "toolPkgCodeChangedSheetSubtitle": "Le nouveau code est installé, mais les sessions actives utilisent encore l’ancien. Rechargez pour l’appliquer sans redémarrer Operit."
+  "toolPkgCodeChangedSheetSubtitle": "Le nouveau code est installé, mais les sessions actives utilisent encore l’ancien. Rechargez pour l’appliquer sans redémarrer Operit.",
+  "toolPkgCodeReloadIgnoreOnce": "Ignorer pour cette fois",
+  "toolPkgRuntimeIssueLoadLabel": "Erreur de chargement",
+  "toolPkgRuntimeIssueCompatLabel": "Erreur de compatibilité",
+  "toolPkgRuntimeIssueLoadTitle": "Échec du chargement de l’extension",
+  "toolPkgRuntimeIssueCompatTitle": "Problème de compatibilité de l’extension",
+  "toolPkgRuntimeIssueClear": "Effacer",
+  "toolPkgCodeReloadViewDetails": "Voir les détails"
 }

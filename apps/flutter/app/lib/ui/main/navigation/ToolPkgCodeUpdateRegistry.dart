@@ -7,6 +7,7 @@ import 'package:flutter/widgets.dart';
 
 import '../../../core/proxy/generated/CoreProxyClients.g.dart';
 import 'ToolPkgCatalogChangeBus.dart';
+import 'ToolPkgRuntimeIssueRegistry.dart';
 
 /// Describes one installed ToolPkg container whose code changed on disk.
 class ToolPkgPendingCodeUpdate {
@@ -28,8 +29,10 @@ class ToolPkgCodeUpdateRegistry extends ChangeNotifier {
   ToolPkgCodeUpdateRegistry({
     Stream<String> Function()? updatesStream,
     String? Function(String packageName)? displayNameResolver,
+    ToolPkgRuntimeIssueRegistry? runtimeIssues,
   }) : _updatesStreamFactory = updatesStream,
-       _displayNameResolver = displayNameResolver;
+       _displayNameResolver = displayNameResolver,
+       _runtimeIssues = runtimeIssues ?? ToolPkgRuntimeIssueRegistry.instance;
 
   /// Process-wide registry fed by Core's code-revision flow.
   static final ToolPkgCodeUpdateRegistry instance = ToolPkgCodeUpdateRegistry();
@@ -48,6 +51,13 @@ class ToolPkgCodeUpdateRegistry extends ChangeNotifier {
   StreamSubscription<String>? _subscription;
   final Map<String, String> _pending = <String, String>{};
   final Map<String, int> _revisions = <String, int>{};
+  final Map<String, int> _ignoredBannerRevisions = <String, int>{};
+  final ToolPkgRuntimeIssueRegistry _runtimeIssues;
+
+  /// Runtime issue sink used to surface reload failures on the Extensions page.
+  ToolPkgRuntimeIssueRegistry get runtimeIssues => _runtimeIssues;
+
+  /// Runtime issue sink used to surface reload failures on the Extensions page.
   bool _disposed = false;
   String? _lastStreamError;
 
@@ -68,6 +78,43 @@ class ToolPkgCodeUpdateRegistry extends ChangeNotifier {
 
   bool isPending(String packageName) =>
       _pending.containsKey(packageName.trim());
+
+  /// Whether the floating reload banner should prompt for [packageName].
+  ///
+  /// Differs from [isPending] after [ignoreBannerForCurrentRevision]: the
+  /// banner stays hidden for this revision round while the Extensions page
+  /// aggregate card still reports the package as pending.
+  bool shouldShowBannerFor(String packageName) {
+    final name = packageName.trim();
+    if (!_pending.containsKey(name)) return false;
+    final ignored = _ignoredBannerRevisions[name];
+    if (ignored == null) return true;
+    return (_revisions[name] ?? 0) != ignored;
+  }
+
+  /// Ignores the current pending round for banner prompts only.
+  void ignoreBannerForCurrentRevision(Iterable<String> packageNames) {
+    var changed = false;
+    for (final raw in packageNames) {
+      final name = raw.trim();
+      if (!_pending.containsKey(name)) continue;
+      final rev = _revisions[name] ?? 0;
+      if (_ignoredBannerRevisions[name] != rev) {
+        _ignoredBannerRevisions[name] = rev;
+        changed = true;
+      }
+    }
+    if (changed && !_disposed) notifyListeners();
+  }
+
+  @visibleForTesting
+  void markPendingForTest(String packageName, {String? displayName}) {
+    final name = packageName.trim();
+    if (name.isEmpty) return;
+    _revisions[name] = (_revisions[name] ?? 0) + 1;
+    _pending[name] = displayName ?? name;
+    if (!_disposed) notifyListeners();
+  }
 
   /// Starts listening to Core's code-update stream (idempotent).
   void start() {
@@ -167,8 +214,10 @@ class ToolPkgCodeUpdateRegistry extends ChangeNotifier {
       final next = label.isEmpty ? name : label;
       if (_pending[name] != next) {
         _pending[name] = next;
-        changed = true;
       }
+      // Always notify on a code revision bump so ignored banner prompts for a
+      // previous watermark reappear even when display label is unchanged.
+      changed = true;
     }
     if (changed && !_disposed) notifyListeners();
   }
@@ -204,6 +253,8 @@ class ToolPkgCodeUpdateRegistry extends ChangeNotifier {
         continue;
       }
       changed = _pending.remove(name) != null || changed;
+      _ignoredBannerRevisions.remove(name);
+      _runtimeIssues.clear(name);
     }
     if (changed && !_disposed) notifyListeners();
   }
@@ -247,7 +298,21 @@ class ToolPkgCodeUpdateRegistry extends ChangeNotifier {
     if (names.isEmpty || _disposed) return;
     final custom = onReload;
     if (custom != null) {
-      await custom(names);
+      try {
+        await custom(names);
+        for (final name in names) {
+          _runtimeIssues.clear(name);
+        }
+      } catch (error) {
+        for (final name in names) {
+          _runtimeIssues.record(
+            name,
+            kind: ToolPkgRuntimeIssueRegistry.classify(error),
+            message: error.toString(),
+          );
+        }
+        rethrow;
+      }
       return;
     }
 
@@ -258,6 +323,14 @@ class ToolPkgCodeUpdateRegistry extends ChangeNotifier {
       for (final name in names)
         () async {
           Object? lastError;
+          void recordFailure(Object error) {
+            _runtimeIssues.record(
+              name,
+              kind: ToolPkgRuntimeIssueRegistry.classify(error),
+              message: error.toString(),
+            );
+          }
+
           for (var attempt = 0; attempt < 3; attempt++) {
             try {
               await _runHandlersFor(name);
@@ -274,13 +347,15 @@ class ToolPkgCodeUpdateRegistry extends ChangeNotifier {
                 continue; // superseded by newer reload: retry current handlers
               }
               errors.add(error);
+              recordFailure(error);
               return;
             }
           }
           // Exhausted retries while still superseded: report failure, keep pending.
-          errors.add(
-            lastError ?? StateError('Plugin reload superseded repeatedly'),
-          );
+          final exhausted =
+              lastError ?? StateError('Plugin reload superseded repeatedly');
+          errors.add(exhausted);
+          recordFailure(exhausted);
         }(),
     ]);
 

@@ -2,6 +2,7 @@ import '../support/compose_session_fixture.dart';
 import 'package:operit2/core/compose/compose_program_buffer.dart';
 import 'package:operit2/core/application/PluginHotReload.dart';
 import 'package:operit2/ui/main/navigation/ToolPkgCodeUpdateRegistry.dart';
+import 'package:operit2/ui/main/navigation/ToolPkgRuntimeIssueRegistry.dart';
 import 'package:operit2/l10n/AppLocalization.dart' as app_l10n;
 import 'dart:async';
 import 'dart:convert';
@@ -3144,6 +3145,129 @@ void main() {
       expect(caught, isNotNull);
       expect(registry.isPending('demo_toolpkg'), isTrue);
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'banner ignore button dismisses current round only and uses rounded card style',
+    (tester) async {
+      final bridge = _ToolPkgDslTestBridge();
+      final source = StreamController<String>.broadcast();
+      final registry = ToolPkgCodeUpdateRegistry(
+        updatesStream: () => source.stream,
+      )..start();
+      addTearDown(() async {
+        await source.close();
+        registry.dispose();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          locale: const Locale('zh'),
+          home: ToolPkgCodeUpdateScope(
+            registry: registry,
+            child: ToolPkgUiLauncherScreen(
+              clients: GeneratedCoreProxyClients(bridge),
+              plugin: _pluginRuntime(),
+              showLauncherChrome: false,
+            ),
+          ),
+        ),
+      );
+      await _pumpComposeReload(tester);
+
+      source.add('{"seq":1,"packages":["demo_toolpkg"]}');
+      await _pumpComposeReload(tester);
+      expect(find.text('插件已更新'), findsOneWidget);
+      expect(find.text('本次忽略'), findsOneWidget);
+
+      final materialFinder = find.ancestor(
+        of: find.text('插件已更新'),
+        matching: find.byWidgetPredicate(
+          (w) =>
+              w is Material &&
+              w.key == const ValueKey<String>('toolpkg-code-reload-banner'),
+        ),
+      );
+      expect(materialFinder, findsOneWidget);
+      final material = tester.widget<Material>(materialFinder);
+      expect(material.borderRadius, isNotNull);
+
+      await tester.tap(find.text('本次忽略'));
+      await _pumpComposeReload(tester);
+      expect(find.text('插件已更新'), findsNothing);
+      expect(registry.isPending('demo_toolpkg'), isTrue);
+
+      source.add('{"seq":2,"packages":["demo_toolpkg"]}');
+      await _pumpComposeReload(tester);
+      expect(find.text('插件已更新'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'banner reload failure records runtime issue without inline red error text',
+    (tester) async {
+      ToolPkgRuntimeIssueRegistry.instance.clearAll();
+      addTearDown(ToolPkgRuntimeIssueRegistry.instance.clearAll);
+      final bridge = _ToolPkgDslTestBridge();
+      final source = StreamController<String>.broadcast();
+      final registry = ToolPkgCodeUpdateRegistry(
+        updatesStream: () => source.stream,
+      )..start();
+      addTearDown(() async {
+        await source.close();
+        registry.dispose();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          locale: const Locale('zh'),
+          home: ToolPkgCodeUpdateScope(
+            registry: registry,
+            child: ToolPkgUiLauncherScreen(
+              clients: GeneratedCoreProxyClients(bridge),
+              plugin: _pluginRuntime(),
+              showLauncherChrome: false,
+            ),
+          ),
+        ),
+      );
+      await _pumpComposeReload(tester);
+      source.add('{"seq":1,"packages":["demo_toolpkg"]}');
+      await _pumpComposeReload(tester);
+
+      bridge.failNextAcquire = true;
+      await tester.tap(find.text('立即重载'));
+      await _pumpComposeReload(tester);
+
+      final issue = ToolPkgRuntimeIssueRegistry.instance.issueFor(
+        'demo_toolpkg',
+      );
+      expect(issue, isNotNull);
+      expect(issue!.message.trim(), isNotEmpty);
+      // Error message is not rendered inside the banner card.
+      final bannerFinder = find.byKey(
+        const ValueKey<String>('toolpkg-code-reload-banner'),
+      );
+      expect(
+        find.descendant(
+          of: bannerFinder,
+          matching: find.textContaining(issue.message),
+        ),
+        findsNothing,
+      );
+
+      await tester.tap(find.text('立即重载'));
+      await _pumpComposeReload(tester);
+      expect(registry.isPending('demo_toolpkg'), isFalse);
+      expect(
+        ToolPkgRuntimeIssueRegistry.instance.issueFor('demo_toolpkg'),
+        isNull,
+      );
     },
   );
 

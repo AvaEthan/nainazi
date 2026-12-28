@@ -10,6 +10,8 @@ import '../../../../core/application/PluginHotReload.dart';
 import '../../../../l10n/AppLocalization.dart';
 import '../../../main/navigation/ToolPkgCatalogChangeBus.dart';
 import '../../../main/navigation/ToolPkgCodeUpdateRegistry.dart';
+import '../../../main/navigation/ToolPkgRuntimeIssueRegistry.dart';
+import '../components/ExtensionNavigation.dart';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart'
@@ -617,6 +619,9 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
       setState(() {
         _loading = false;
       });
+      final activeIssues =
+          _codeUpdateRegistry ?? ToolPkgCodeUpdateScope.debugDefaultRegistry;
+      activeIssues.runtimeIssues.clear(widget.plugin.packageName);
       _reportFirstTreeFrame();
       if (_themeScheme != renderedTheme) {
         _scheduleThemeDispatchAfterRouteRender(routeLoadGeneration);
@@ -632,6 +637,13 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
         _error = error.toString();
         _loading = false;
       });
+      final activeRegistry =
+          _codeUpdateRegistry ?? ToolPkgCodeUpdateScope.debugDefaultRegistry;
+      activeRegistry.runtimeIssues.record(
+        widget.plugin.packageName,
+        kind: ToolPkgRuntimeIssueRegistry.classify(error),
+        message: error.toString(),
+      );
     }
   }
 
@@ -1424,25 +1436,49 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
       _bannerReloading = false;
       if (succeeded && _error == null) {
         _runtimeEngineInvalidated = false;
+        registry.runtimeIssues.clear(packageName);
       } else if (failure != null && failure is! _ReloadSupersededException) {
-        _bannerReloadError = failure.toString();
+        // Surface details in Extensions > Needs attention instead of inline
+        // red banner text or an in-panel red screen.
+        registry.runtimeIssues.record(
+          packageName,
+          kind: ToolPkgRuntimeIssueRegistry.classify(failure!),
+          message: failure.toString(),
+        );
+      } else if (_error != null) {
+        registry.runtimeIssues.record(
+          packageName,
+          kind: ToolPkgRuntimeIssueRegistry.classify(StateError(_error!)),
+          message: _error!,
+        );
       }
     });
+  }
+
+  void _ignoreCodeReloadBanner() {
+    final registry =
+        _codeUpdateRegistry ?? ToolPkgCodeUpdateScope.debugDefaultRegistry;
+    registry.ignoreBannerForCurrentRevision(<String>[
+      widget.plugin.packageName,
+    ]);
   }
 
   /// Builds the native plugin-code update banner above plugin content.
   Widget _wrapWithCodeReloadBanner(Widget content) {
     return ListenableBuilder(
-      listenable:
-          _codeUpdateRegistry ?? ToolPkgCodeUpdateScope.debugDefaultRegistry,
+      listenable: Listenable.merge(<Listenable>[
+        _codeUpdateRegistry ?? ToolPkgCodeUpdateScope.debugDefaultRegistry,
+        ToolPkgRuntimeIssueRegistry.instance,
+      ]),
       builder: (context, _) {
         final registry =
             _codeUpdateRegistry ?? ToolPkgCodeUpdateScope.debugDefaultRegistry;
         final show =
             _bannerReloading ||
-            registry.isPending(widget.plugin.packageName) ||
+            registry.shouldShowBannerFor(widget.plugin.packageName) ||
             _runtimeEngineInvalidated;
         final theme = Theme.of(context);
+        final scheme = theme.colorScheme;
         // Keep a stable root and keyed content slot so toggling the banner
         // never unmounts content (also works with unbounded bubble heights).
         return Column(
@@ -1450,60 +1486,94 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
             if (show)
-              Material(
-                key: const ValueKey<String>('toolpkg-code-reload-banner'),
-                color: theme.colorScheme.secondaryContainer,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 4,
+              Padding(
+                padding: const EdgeInsets.fromLTRB(10, 6, 10, 2),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerHigh,
+                    borderRadius: const BorderRadius.all(Radius.circular(12)),
+                    border: Border.all(
+                      color: scheme.outlineVariant.withValues(alpha: 0.6),
+                    ),
                   ),
-                  child: Row(
-                    children: <Widget>[
-                      Icon(
-                        Icons.extension_rounded,
-                        size: 18,
-                        color: theme.colorScheme.onSecondaryContainer,
+                  child: Material(
+                    key: const ValueKey<String>('toolpkg-code-reload-banner'),
+                    color: scheme.surfaceContainerHigh,
+                    borderRadius: const BorderRadius.all(Radius.circular(12)),
+                    clipBehavior: Clip.antiAlias,
+                    elevation: 0,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
                       ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            Text(
+                      child: Row(
+                        children: <Widget>[
+                          Icon(
+                            Icons.extension_rounded,
+                            size: 18,
+                            color: scheme.primary,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
                               context.l10n.toolPkgCodeReloadBannerTitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                               style: theme.textTheme.bodyMedium?.copyWith(
-                                color: theme.colorScheme.onSecondaryContainer,
+                                color: scheme.onSurface,
                               ),
                             ),
-                            if (_bannerReloadError != null)
-                              Text(
-                                _bannerReloadError!,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  color: theme.colorScheme.error,
-                                ),
+                          ),
+                          const SizedBox(width: 4),
+                          TextButton(
+                            onPressed: _bannerReloading
+                                ? null
+                                : _ignoreCodeReloadBanner,
+                            style: TextButton.styleFrom(
+                              foregroundColor: scheme.onSurfaceVariant,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
                               ),
-                          ],
-                        ),
+                              minimumSize: const Size(0, 32),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            child: Text(
+                              context.l10n.toolPkgCodeReloadIgnoreOnce,
+                              style: theme.textTheme.labelMedium,
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          TextButton(
+                            onPressed: _bannerReloading
+                                ? null
+                                : _reloadFromNativeBanner,
+                            style: TextButton.styleFrom(
+                              backgroundColor: scheme.primaryContainer,
+                              foregroundColor: scheme.onPrimaryContainer,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                              ),
+                              minimumSize: const Size(0, 32),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            child: _bannerReloading
+                                ? SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: scheme.onPrimaryContainer,
+                                    ),
+                                  )
+                                : Text(
+                                    context.l10n.toolPkgCodeReloadAction,
+                                    style: theme.textTheme.labelMedium,
+                                  ),
+                          ),
+                        ],
                       ),
-                      TextButton(
-                        onPressed: _bannerReloading
-                            ? null
-                            : _reloadFromNativeBanner,
-                        child: _bannerReloading
-                            ? const SizedBox(
-                                width: 16,
-                                height: 16,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
-                              )
-                            : Text(context.l10n.toolPkgCodeReloadAction),
-                      ),
-                    ],
+                    ),
                   ),
                 ),
               ),
@@ -1550,6 +1620,8 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
             key: ValueKey((_selectedRouteId, _reloadGeneration)),
             loading: _loading,
             error: _error,
+            packageName: widget.plugin.packageName,
+            onRetry: _bannerReloading ? null : _reloadFromNativeBanner,
             renderResult: _renderResult,
             showLoadingIndicator: widget.showLoadingIndicator,
             contentBuilder: widget.contentBuilder,

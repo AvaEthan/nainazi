@@ -7511,5 +7511,12 @@
   "toolPkgCodeChangedAttentionTitle": "{count} plugins have code changes",
   "@toolPkgCodeChangedAttentionTitle": {"placeholders": {"count": {"type": "int"}}},
   "toolPkgCodeChangedSheetTitle": "Plugins with updated code",
-  "toolPkgCodeChangedSheetSubtitle": "New code is installed, but running plugin sessions still use the previous code. Reload to apply it without restarting Operit."
+  "toolPkgCodeChangedSheetSubtitle": "New code is installed, but running plugin sessions still use the previous code. Reload to apply it without restarting Operit.",
+  "toolPkgCodeReloadIgnoreOnce": "Dismiss for now",
+  "toolPkgRuntimeIssueLoadLabel": "Load error",
+  "toolPkgRuntimeIssueCompatLabel": "Compatibility error",
+  "toolPkgRuntimeIssueLoadTitle": "Plugin failed to load",
+  "toolPkgRuntimeIssueCompatTitle": "Plugin compatibility issue",
+  "toolPkgRuntimeIssueClear": "Clear record",
+  "toolPkgCodeReloadViewDetails": "View details"
 }

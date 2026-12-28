@@ -557,7 +557,7 @@ class _TopBarTitle extends StatelessWidget {
           final attention = snapshot == null
               ? 0
               : snapshot.installed
-                        .where(ExtensionCatalogController.hasProblem)
+                        .where(controller.hasAttentionProblem)
                         .length +
                     controller.updatableEntries().length +
                     snapshot.diagnostics.length;
