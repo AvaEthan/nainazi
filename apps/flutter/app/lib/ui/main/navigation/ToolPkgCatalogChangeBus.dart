@@ -7,6 +7,7 @@ class ToolPkgCatalogChange {
   const ToolPkgCatalogChange({
     required this.reloadPluginCode,
     this.packageNames,
+    this.handledByRegistry = false,
   });
 
   final bool reloadPluginCode;
@@ -14,6 +15,10 @@ class ToolPkgCatalogChange {
   /// Package identifiers affected by the mutation. `null` means the producer
   /// could not narrow the scope (treat as a global mutation).
   final Set<String>? packageNames;
+
+  /// True when mounted pages are already being reloaded via
+  /// ToolPkgCodeUpdateRegistry handlers and must not reload a second time.
+  final bool handledByRegistry;
 
   /// Returns whether this mutation can affect [packageName].
   bool affectsPackage(String packageName) {
@@ -38,6 +43,7 @@ class ToolPkgCatalogChangeBus {
   static void notifyCatalogChanged({
     bool reloadPluginCode = true,
     Set<String>? packageNames,
+    bool handledByRegistry = false,
   }) {
     _changes.add(
       ToolPkgCatalogChange(
@@ -45,6 +51,7 @@ class ToolPkgCatalogChangeBus {
         packageNames: packageNames == null
             ? null
             : Set<String>.unmodifiable(packageNames),
+        handledByRegistry: handledByRegistry,
       ),
     );
   }

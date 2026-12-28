@@ -7,7 +7,9 @@ import 'ComposeDslImageSource.dart';
 import '../../../window/FloatingWindowScope.dart';
 import '../../../window/MediaStage.dart';
 import '../../../../core/application/PluginHotReload.dart';
+import '../../../../l10n/AppLocalization.dart';
 import '../../../main/navigation/ToolPkgCatalogChangeBus.dart';
+import '../../../main/navigation/ToolPkgCodeUpdateRegistry.dart';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart'
@@ -225,6 +227,11 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
   String _currentLanguageTag = 'en';
   ColorScheme? _themeScheme;
   String? _error;
+  bool _runtimeEngineInvalidated = false;
+  bool _bannerReloading = false;
+  ToolPkgCodeUpdateRegistry? _codeUpdateRegistry;
+  VoidCallback? _codeReloadHandlerDisposer;
+  String? _bannerReloadError;
   final _actionScheduler = ComposeDslActionScheduler();
   Future<void>? _renderTail;
   Future<void> _reloadTail = Future<void>.value();
@@ -259,9 +266,14 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
     ComposeDslWebViewHostRegistry.ensureHostInteractionRegistered();
     PluginHotReload.revision.addListener(_handleForcedCodeReload);
     _catalogSubscription = ToolPkgCatalogChangeBus.listenChanges((change) {
+      if (change.handledByRegistry) return;
       if (change.reloadPluginCode &&
           change.affectsPackage(widget.plugin.packageName)) {
-        _reloadDevelopmentPackage(forceCodeReload: true);
+        unawaited(
+          _reloadDevelopmentPackage(
+            forceCodeReload: true,
+          ).catchError((Object _) {}),
+        );
       }
     });
   }
@@ -289,99 +301,143 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
   @override
   void reassemble() {
     super.reassemble();
-    _reloadDevelopmentPackage(forceCodeReload: true);
+    unawaited(_reloadDevelopmentPackage().catchError((Object _) {}));
   }
 
   void _handleForcedCodeReload() {
-    _reloadDevelopmentPackage(forceCodeReload: true);
+    unawaited(
+      _reloadDevelopmentPackage(
+        forceCodeReload: true,
+      ).catchError((Object _) {}),
+    );
   }
 
   /// Retires old request ownership before either stream closes during a reload.
-  void _reloadDevelopmentPackage({bool forceCodeReload = false}) {
-    if (!mounted) return;
+  ///
+  /// Returns a Future that completes only after THIS reload finishes (and fails
+  /// if this reload is superseded, unmounted, or finishes with [_error]).
+  Future<void> _reloadDevelopmentPackage({bool forceCodeReload = false}) {
+    if (!mounted) return Future<void>.value();
     final generation = ++_reloadGeneration;
-    _reloadTail = _reloadTail.catchError((Object _) {}).then((_) async {
-      try {
-        if (!mounted || generation != _reloadGeneration) return;
+    _routeLoadGeneration++;
+    _actionOwnerGeneration++;
+    final completer = Completer<void>();
+    _reloadTail = _reloadTail
+        .catchError((Object _) {})
+        .then((_) async {
+          if (!mounted || generation != _reloadGeneration) {
+            throw const _ReloadSupersededException();
+          }
 
-        // Fetch fresh declarations first. Never fall back to stale metadata on failure.
-        core_proxy.ToolPkgContainerRuntime? fresh;
-        try {
-          fresh = await _packageManager.getToolPkgContainerRuntime(
-            containerPackageName: widget.plugin.packageName,
-          );
-        } catch (error, stackTrace) {
-          if (!mounted || generation != _reloadGeneration) return;
-          setState(() {
-            _error = 'Plugin reload metadata lookup failed: $error';
-            _loading = false;
-          });
-          _printComposeError('reload-metadata', error, stackTrace);
-          return;
-        }
-        if (!mounted || generation != _reloadGeneration) return;
-        if (fresh == null) {
-          setState(() {
-            _error = 'Plugin container no longer installed: '
-                '${widget.plugin.packageName}';
-            _loading = false;
-          });
-          return;
-        }
-
-        _routeLoadGeneration++;
-        _actionOwnerGeneration++;
-        _reloading = true;
-        _failComposeCommands(StateError('Compose session reloading'));
-        setState(() {
-          _renderResult = null;
-          _loading = true;
-          _error = null;
-        });
-        await _renderTail;
-        if (!mounted || generation != _reloadGeneration) return;
-        final executionContext = _activeExecutionContext;
-        _activeExecutionContext = null;
-        if (executionContext != null) {
-          await _releaseExecutionContext(executionContext);
-        }
-        if (!mounted || generation != _reloadGeneration) return;
-
-        _plugin = fresh;
-        _selectedRouteId = _initialRouteId();
-        _composeHasRendered = false;
-        _composeScript = null;
-        _scriptScreenPath = null;
-        await _loadRoute();
-      } catch (error, stackTrace) {
-        if (!mounted) return;
-        _printComposeError('reload', error, stackTrace);
-        if (generation == _reloadGeneration) {
-          setState(() {
-            _error = error.toString();
-          });
-        }
-      } finally {
-        // Only the latest queued reload owns the reloading/loading flags; an older
-        // slot must never clear flags belonging to a newer reload generation.
-        if (mounted && shouldClearReloadFlags(generation, _reloadGeneration)) {
-          if (_reloading || _loading) {
+          // Fetch fresh declarations first (matches nainazi behavior). Never
+          // fall back to stale metadata on failure.
+          core_proxy.ToolPkgContainerRuntime? fresh;
+          try {
+            fresh = await _packageManager.getToolPkgContainerRuntime(
+              containerPackageName: widget.plugin.packageName,
+            );
+          } catch (error, stackTrace) {
+            if (!mounted || generation != _reloadGeneration) {
+              throw const _ReloadSupersededException();
+            }
+            final message = 'Plugin reload metadata lookup failed: $error';
             setState(() {
-              _reloading = false;
+              _error = message;
               _loading = false;
             });
-          } else {
-            _reloading = false;
-            _loading = false;
+            _printComposeError('reload-metadata', error, stackTrace);
+            throw StateError(message);
           }
-        }
-      }
-    });
+          if (!mounted || generation != _reloadGeneration) {
+            throw const _ReloadSupersededException();
+          }
+          if (fresh == null) {
+            final message =
+                'Plugin container no longer installed: '
+                '${widget.plugin.packageName}';
+            setState(() {
+              _error = message;
+              _loading = false;
+            });
+            throw StateError(message);
+          }
+
+          _reloading = true;
+          _failComposeCommands(StateError('Compose session reloading'));
+          setState(() {
+            _renderResult = null;
+            _loading = true;
+            _error = null;
+          });
+          await _renderTail;
+          if (!mounted || generation != _reloadGeneration) {
+            throw const _ReloadSupersededException();
+          }
+          final executionContext = _activeExecutionContext;
+          _activeExecutionContext = null;
+          if (executionContext != null) {
+            await _releaseExecutionContext(executionContext);
+          }
+          if (!mounted || generation != _reloadGeneration) {
+            throw const _ReloadSupersededException();
+          }
+
+          _plugin = fresh;
+          _selectedRouteId = _initialRouteId();
+          _composeHasRendered = false;
+          _composeScript = null;
+          _scriptScreenPath = null;
+          _reloading = false;
+          await _loadRoute();
+          if (!mounted || generation != _reloadGeneration) {
+            throw const _ReloadSupersededException();
+          }
+          if (_error != null) {
+            throw StateError(_error!);
+          }
+        })
+        .then<void>(
+          (_) {
+            if (mounted && generation == _reloadGeneration) {
+              setState(() {
+                _reloading = false;
+                _loading = false;
+              });
+            }
+            if (!completer.isCompleted) completer.complete();
+          },
+          onError: (Object error, StackTrace stackTrace) {
+            if (error is! _ReloadSupersededException &&
+                mounted &&
+                generation == _reloadGeneration) {
+              _printComposeError('reload', error, stackTrace);
+              setState(() {
+                _noteRuntimeInvalidatedIfNeeded(error);
+                _error = error.toString();
+                _reloading = false;
+                _loading = false;
+              });
+            }
+            if (!completer.isCompleted) {
+              completer.completeError(error, stackTrace);
+            }
+          },
+        );
+    return completer.future;
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final registry = ToolPkgCodeUpdateScope.of(context);
+    if (!identical(registry, _codeUpdateRegistry)) {
+      _codeReloadHandlerDisposer?.call();
+      _codeUpdateRegistry = registry;
+      _codeReloadHandlerDisposer = registry.registerReloadHandler(
+        widget.plugin.packageName,
+        () => _reloadDevelopmentPackage(forceCodeReload: true),
+      );
+    }
     final scheme = Theme.of(context).colorScheme;
     final themeChanged = _themeScheme != scheme;
     _themeScheme = scheme;
@@ -445,7 +501,8 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
     final current = _selectedRouteIdSafe;
     if (current != null && current.isNotEmpty) {
       if (_embeddedScreenPath() != null) return current;
-      final stillRegistered = _activePlugin.uiRoutes.any(
+      final stillRegistered =
+          _activePlugin.uiRoutes.any(
             (route) => route.routeId == current || route.id == current,
           ) ||
           _activePlugin.uiModules.any((module) => module.id == current);
@@ -599,6 +656,7 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
       }
       _printComposeError('render', error, stackTrace);
       setState(() {
+        _noteRuntimeInvalidatedIfNeeded(error);
         _error = error.toString();
         _loading = false;
       });
@@ -634,7 +692,8 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
         final exportName = _screenExportFor(uiModuleId);
         if (exportName != null && exportName.trim().isNotEmpty) {
           final encoded = jsonEncode(exportName);
-          script = '$script\n;Object.defineProperty(module.exports, "__operit_compose_entry_export", {value: $encoded});\n';
+          script =
+              '$script\n;Object.defineProperty(module.exports, "__operit_compose_entry_export", {value: $encoded});\n';
         }
       }
       screenPath = embeddedScreenPath;
@@ -978,6 +1037,8 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
     widget.sessionController?._close = null;
     PluginHotReload.revision.removeListener(_handleForcedCodeReload);
     unawaited(_catalogSubscription?.cancel());
+    _codeReloadHandlerDisposer?.call();
+    _codeReloadHandlerDisposer = null;
     _programStore.dispose();
     _routeLoadGeneration += 1;
     final executionContext = _activeExecutionContext;
@@ -1096,6 +1157,7 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
       }
       _printComposeError('action:$actionId', error, stackTrace);
       setState(() {
+        _noteRuntimeInvalidatedIfNeeded(error);
         _error = error.toString();
       });
       if (!reportAndSuppressErrors) {
@@ -1342,6 +1404,146 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
     };
   }
 
+  /// Marks a dead engine error as recoverable from the native banner as well.
+  void _noteRuntimeInvalidatedIfNeeded(Object error) {
+    final text = error.toString();
+    if (text.contains('runtime was destroyed') ||
+        text.contains('Compose session update stream closed')) {
+      _runtimeEngineInvalidated = true;
+    }
+  }
+
+  /// Reloads this page's execution context without passing through plugin JS.
+  Future<void> _reloadFromNativeBanner() async {
+    if (!mounted || _bannerReloading) return;
+    final packageName = widget.plugin.packageName;
+    final registry =
+        _codeUpdateRegistry ?? ToolPkgCodeUpdateScope.debugDefaultRegistry;
+    setState(() {
+      _bannerReloading = true;
+      _bannerReloadError = null;
+    });
+    var succeeded = false;
+    Object? failure;
+    try {
+      if (registry.isPending(packageName)) {
+        // Reload via registry so every mounted page for this package reloads,
+        // and only this batch's revision watermark is cleared.
+        await registry
+            .reload(<String>[packageName])
+            .timeout(const Duration(seconds: 30));
+        succeeded = mounted && _error == null;
+      } else {
+        final watermark = registry.revisionWatermark(<String>[packageName]);
+        await _reloadDevelopmentPackage().timeout(const Duration(seconds: 30));
+        succeeded = mounted && _error == null;
+        if (succeeded) {
+          registry.markReloaded(<String>[packageName], watermark: watermark);
+        }
+      }
+    } catch (error) {
+      failure = error;
+      succeeded = false;
+    }
+    if (!mounted) return;
+    setState(() {
+      _bannerReloading = false;
+      if (succeeded && _error == null) {
+        _runtimeEngineInvalidated = false;
+      } else if (failure != null && failure is! _ReloadSupersededException) {
+        _bannerReloadError = failure.toString();
+      }
+    });
+  }
+
+  /// Builds the native plugin-code update banner above plugin content.
+  Widget _wrapWithCodeReloadBanner(Widget content) {
+    return ListenableBuilder(
+      listenable:
+          _codeUpdateRegistry ?? ToolPkgCodeUpdateScope.debugDefaultRegistry,
+      builder: (context, _) {
+        final registry =
+            _codeUpdateRegistry ?? ToolPkgCodeUpdateScope.debugDefaultRegistry;
+        final show =
+            _bannerReloading ||
+            registry.isPending(widget.plugin.packageName) ||
+            _runtimeEngineInvalidated;
+        final theme = Theme.of(context);
+        // Keep a stable root and keyed content slot so toggling the banner
+        // never unmounts content (also works with unbounded bubble heights).
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            if (show)
+              Material(
+                key: const ValueKey<String>('toolpkg-code-reload-banner'),
+                color: theme.colorScheme.secondaryContainer,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 4,
+                  ),
+                  child: Row(
+                    children: <Widget>[
+                      Icon(
+                        Icons.extension_rounded,
+                        size: 18,
+                        color: theme.colorScheme.onSecondaryContainer,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Text(
+                              context.l10n.toolPkgCodeReloadBannerTitle,
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                color: theme.colorScheme.onSecondaryContainer,
+                              ),
+                            ),
+                            if (_bannerReloadError != null)
+                              Text(
+                                _bannerReloadError!,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: theme.colorScheme.error,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: _bannerReloading
+                            ? null
+                            : _reloadFromNativeBanner,
+                        child: _bannerReloading
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : Text(context.l10n.toolPkgCodeReloadAction),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            Flexible(
+              key: const ValueKey<String>('toolpkg-code-content'),
+              fit: FlexFit.loose,
+              child: content,
+            ),
+          ],
+        );
+      },
+    );
+  }
+
   /// Builds the selected session through its configured content presentation.
   @override
   Widget build(BuildContext context) {
@@ -1392,12 +1594,13 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
             context,
             ToolPkgUiContent._box(const _NoUiView()),
           );
+    final bannerWrapped = _wrapWithCodeReloadBanner(content);
     if (!widget.showLauncherChrome) {
-      return content;
+      return bannerWrapped;
     }
     return Scaffold(
       appBar: AppBar(title: Text(toolPkgContainerDisplayName(_activePlugin))),
-      body: SafeArea(child: content),
+      body: SafeArea(child: bannerWrapped),
     );
   }
 
@@ -1417,4 +1620,12 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
     }
     return false;
   }
+}
+
+/// Thrown when a newer reload replaced this one before it could finish.
+class _ReloadSupersededException {
+  const _ReloadSupersededException();
+
+  @override
+  String toString() => 'Plugin reload superseded by a newer request';
 }
