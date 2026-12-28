@@ -292,13 +292,12 @@ class ToolPkgCodeUpdateRegistry extends ChangeNotifier {
   /// Core already revoked their old engines and the next open loads new code.
   /// For packages with mounted pages, only packages whose handlers all succeed
   /// are removed from [pending]; any failure keeps that package pending and is
-  /// rethrown to the caller after all handlers settle.
+  /// recorded in [ToolPkgRuntimeIssueRegistry] without being in the returned list.
   Future<void> reload(List<String> packageNames) async {
     final names = <String>{
       for (final raw in packageNames)
         if (raw.trim().isNotEmpty &&
-            (_pending.containsKey(raw.trim()) ||
-                hasReloadHandlers(raw.trim())))
+            (_pending.containsKey(raw.trim()) || hasReloadHandlers(raw.trim())))
           raw.trim(),
     }.toList(growable: false);
     if (names.isEmpty || _disposed) return;

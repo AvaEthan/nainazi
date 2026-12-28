@@ -231,8 +231,7 @@ class _ToolPkgRuntimeIssueCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final issue =
-        ToolPkgRuntimeIssueRegistry.instance.issueFor(packageName);
+    final issue = ToolPkgRuntimeIssueRegistry.instance.issueFor(packageName);
     final isCompat = issue?.kind == ToolPkgRuntimeIssueKind.compat;
     return Padding(
       padding: const EdgeInsets.all(12),
@@ -242,41 +241,48 @@ class _ToolPkgRuntimeIssueCard extends StatelessWidget {
         clipBehavior: Clip.antiAlias,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          child: Row(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              Icon(
-                Icons.extension_off_outlined,
-                size: 20,
-                color: scheme.onSurfaceVariant,
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  isCompat
-                      ? context.l10n.toolPkgRuntimeIssueCompatLabel
-                      : context.l10n.toolPkgRuntimeIssueLoadLabel,
-                  style: theme.textTheme.titleSmall?.copyWith(
-                    color: scheme.onSurface,
-                  ),
+              Text(
+                isCompat
+                    ? context.l10n.toolPkgRuntimeIssueCompatLabel
+                    : context.l10n.toolPkgRuntimeIssueLoadLabel,
+                style: theme.textTheme.titleSmall?.copyWith(
+                  color: scheme.onSurface,
                 ),
               ),
-              if (onRetry != null)
-                TextButton(
-                  onPressed: onRetry,
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
+              const SizedBox(height: 4),
+              Text(
+                message,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Wrap(
+                spacing: 8,
+                children: <Widget>[
+                  if (onRetry != null)
+                    TextButton(
+                      onPressed: onRetry,
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      child: Text(context.l10n.retry),
+                    ),
+                  TextButton(
+                    onPressed: () =>
+                        openExtensionDetail(kind: 'toolpkg', id: packageName),
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    child: Text(context.l10n.toolPkgCodeReloadViewDetails),
                   ),
-                  child: Text(context.l10n.retry),
-                ),
-              TextButton(
-                onPressed: () => openExtensionDetail(
-                  kind: 'toolpkg',
-                  id: packageName,
-                ),
-                style: TextButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                ),
-                child: Text(context.l10n.toolPkgCodeReloadViewDetails),
+                ],
               ),
             ],
           ),

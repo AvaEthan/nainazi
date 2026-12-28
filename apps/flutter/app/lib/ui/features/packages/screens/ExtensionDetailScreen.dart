@@ -191,11 +191,12 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
       final registry = ToolPkgCodeUpdateScope.debugDefaultRegistry;
       if (registry.isPending(packageName) ||
           registry.hasReloadHandlers(packageName)) {
-        // A mounted page owns a reload handler that throws on failure.
+        setState(() => _toolPkgRetryNeedsOpenHint = null);
+        // registry.reload only completes normally when all mounted page
+        // handlers completed without throwing; on failure it throws and the
+        // catch block below records the failure instead of clearing it.
         await registry.reload(<String>[packageName]);
-        if (!registry.isPending(packageName)) {
-          issues.clear(packageName);
-        }
+        issues.clear(packageName);
       } else if (mounted) {
         // No mounted page session exists to reload. Never clear or overwrite
         // the original issue; reveal the inline hint that opening the plugin
@@ -229,6 +230,12 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
   }
 
   void _onCatalogChanged() {
+    if (_toolPkgRetryNeedsOpenHint != null &&
+        !ToolPkgRuntimeIssueRegistry.instance.hasIssue(
+          _toolPkgRetryNeedsOpenHint!,
+        )) {
+      _toolPkgRetryNeedsOpenHint = null;
+    }
     if (!mounted) {
       return;
     }

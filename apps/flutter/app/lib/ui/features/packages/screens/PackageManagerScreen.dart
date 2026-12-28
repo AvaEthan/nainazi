@@ -32,6 +32,7 @@ import '../dialogs/SkillImportDialog.dart';
 import '../market/PluginCreationIntent.dart';
 import '../../../common/device/DeviceSpaceState.dart';
 import '../model/ExtensionCatalogController.dart';
+import '../../../main/navigation/ToolPkgRuntimeIssueRegistry.dart';
 import 'ExtensionsPane.dart';
 import 'MarketPane.dart';
 
@@ -539,7 +540,12 @@ class _TopBarTitle extends StatelessWidget {
     final l10n = context.l10n;
     final motion = ExtensionMotion.of(context);
     return ListenableBuilder(
-      listenable: Listenable.merge(<Listenable>[tab, searchOpen, controller]),
+      listenable: Listenable.merge(<Listenable>[
+        tab,
+        searchOpen,
+        controller,
+        ToolPkgRuntimeIssueRegistry.instance,
+      ]),
       builder: (context, child) {
         final Widget content;
         if (searchOpen.value) {
