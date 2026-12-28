@@ -556,6 +556,10 @@ class _ExtensionBridge extends OperitRuntimeBridge {
         ).toJson();
       case 'checkExtensionCatalogUpdates':
         return const <Object?>[];
+      case 'getToolPkgContainerRuntime':
+        final args = request.args as Map?;
+        final id = args?['containerPackageName']?.toString() ?? 'pkg.a';
+        return _testRuntime(id, id).toJson();
       case 'getToolPkgContainerRuntimes':
         return [
           for (final entry in entries)

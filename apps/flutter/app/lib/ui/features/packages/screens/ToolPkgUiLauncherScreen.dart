@@ -1473,10 +1473,14 @@ class _ToolPkgUiLauncherScreenState extends State<ToolPkgUiLauncherScreen> {
       builder: (context, _) {
         final registry =
             _codeUpdateRegistry ?? ToolPkgCodeUpdateScope.debugDefaultRegistry;
+        final ignoredNow =
+            registry.isPending(widget.plugin.packageName) &&
+            !registry.shouldShowBannerFor(widget.plugin.packageName);
         final show =
             _bannerReloading ||
-            registry.shouldShowBannerFor(widget.plugin.packageName) ||
-            _runtimeEngineInvalidated;
+            (!ignoredNow &&
+                (registry.shouldShowBannerFor(widget.plugin.packageName) ||
+                    _runtimeEngineInvalidated));
         final theme = Theme.of(context);
         final scheme = theme.colorScheme;
         // Keep a stable root and keyed content slot so toggling the banner

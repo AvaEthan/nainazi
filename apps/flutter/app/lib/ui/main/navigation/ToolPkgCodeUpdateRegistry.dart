@@ -282,6 +282,10 @@ class ToolPkgCodeUpdateRegistry extends ChangeNotifier {
     };
   }
 
+  /// Whether any mounted page registered a reload handler for [packageName].
+  bool hasReloadHandlers(String packageName) =>
+      (_reloadHandlers[packageName.trim()]?.isNotEmpty ?? false);
+
   /// Reloads one or more pending containers and awaits actual page reloads.
   ///
   /// Packages without a mounted page handler are cleared immediately because
@@ -292,7 +296,9 @@ class ToolPkgCodeUpdateRegistry extends ChangeNotifier {
   Future<void> reload(List<String> packageNames) async {
     final names = <String>{
       for (final raw in packageNames)
-        if (raw.trim().isNotEmpty && _pending.containsKey(raw.trim()))
+        if (raw.trim().isNotEmpty &&
+            (_pending.containsKey(raw.trim()) ||
+                hasReloadHandlers(raw.trim())))
           raw.trim(),
     }.toList(growable: false);
     if (names.isEmpty || _disposed) return;

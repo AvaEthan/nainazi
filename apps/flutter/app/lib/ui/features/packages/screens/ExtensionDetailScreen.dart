@@ -14,7 +14,6 @@ import 'package:operit2/l10n/AppLocalization.dart';
 import '../../../common/components/PageActivityMixin.dart';
 import '../../../main/navigation/AppNavigationModels.dart';
 import '../../../main/navigation/ToolPkgCodeUpdateRegistry.dart';
-import '../../../main/navigation/ToolPkgCatalogChangeBus.dart';
 import '../../../main/navigation/ToolPkgRuntimeIssueRegistry.dart';
 import '../../settings/components/SettingsControlStyles.dart';
 import '../components/DeviceSpaceVisuals.dart';
@@ -186,23 +185,43 @@ class _ExtensionDetailScreenState extends State<ExtensionDetailScreen>
   }
 
   Future<void> _retryToolPkgReload(String packageName) async {
+    final issues = ToolPkgRuntimeIssueRegistry.instance;
     try {
       final registry = ToolPkgCodeUpdateScope.debugDefaultRegistry;
-      if (registry.isPending(packageName)) {
+      if (registry.isPending(packageName) ||
+          registry.hasReloadHandlers(packageName)) {
+        // A mounted page owns a reload handler that throws on failure.
         await registry.reload(<String>[packageName]);
+        if (!registry.isPending(packageName)) {
+          issues.clear(packageName);
+        }
       } else {
-        ToolPkgCatalogChangeBus.notifyCatalogChanged(
-          reloadPluginCode: true,
-          packageNames: <String>{packageName},
-        );
+        // No mounted page session to reload; verify the installed container
+        // still loads cleanly from Core before clearing the recorded error.
+        final runtime = await _clients.application
+            .packageManager()
+            .getToolPkgContainerRuntime(
+              containerPackageName: packageName,
+            );
+        if (runtime == null) {
+          throw StateError('Plugin container $packageName is not loaded');
+        }
+        issues.clear(packageName);
       }
-      ToolPkgRuntimeIssueRegistry.instance.clear(packageName);
     } catch (error) {
-      ToolPkgRuntimeIssueRegistry.instance.record(
+      issues.record(
         packageName,
         kind: ToolPkgRuntimeIssueRegistry.classify(error),
         message: error.toString(),
       );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('$error'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
     }
   }
 
