@@ -251,6 +251,9 @@ pub enum ChatSendRequest {
         input: ChatTurnInput,
         turn: ChatInitialTurn,
         notifyReply: bool,
+        /// Cancels the conversation's current active turn and waits for release before sending.
+        #[serde(default)]
+        interrupt: Option<bool>,
     },
     #[serde(rename = "continue")]
     Continue {
@@ -269,7 +272,10 @@ impl ChatSendRequest {
         let chatId = match self { Self::Submit { chatId, .. } | Self::Continue { chatId, .. } => chatId };
         if chatId.trim().is_empty() { return Err("Chat send requires a nonempty chatId".to_string()); }
         match self {
-            Self::Submit { input, turn, .. } => {
+            Self::Submit { input, turn, interrupt, .. } => {
+                if interrupt == &Some(true) && matches!(turn, ChatInitialTurn::RecordOnly) {
+                    return Err("Interrupt cannot be combined with a record-only turn".to_string());
+                }
                 if input.text.trim().is_empty() && input.attachments.is_empty() {
                     return Err("Initial submission requires text or complete attachments".to_string());
                 }
@@ -667,6 +673,16 @@ mod chat_extension_contract_tests {
         let base = json!({"kind":"continue","chatId":"chat","runtime":"main",
             "userMessageTimestamp":10,"participantId":"speaker","notifyReply":false});
         assert!(serde_json::from_value::<ChatSendRequest>(base.clone()).is_err());
+        let mut interrupt_raw = json!({"kind":"submit","chatId":"chat","runtime":"main",
+            "input":{"text":"Hi","attachments":[],"replyToMessageTimestamp":null},"turn":{"kind":"execute"},"notifyReply":false});
+        assert!(serde_json::from_value::<ChatSendRequest>(interrupt_raw.clone()).is_ok());
+        interrupt_raw["interrupt"] = json!(true);
+        let parsed: ChatSendRequest = serde_json::from_value(interrupt_raw.clone()).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap()["interrupt"], json!(true));
+        interrupt_raw["turn"] = json!({"kind":"record_only"});
+        let invalid: ChatSendRequest = serde_json::from_value(interrupt_raw).unwrap();
+        assert!(invalid.validate().is_err());
         for (wire, expected) in [("defer", ChatSummaryPolicy::Defer), ("after_reply", ChatSummaryPolicy::AfterReply)] {
             let mut raw = base.clone();
             raw["summaryPolicy"] = json!(wire);

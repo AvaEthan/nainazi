@@ -1010,41 +1010,42 @@ impl ToolRuntimeSupport for RuntimeToolSupport {
     fn openPluginChatMessage(
         &self, owner: &str, request: operit_plugin_sdk::js_sdk::chat::ChatSendRequest, observeParts: bool,
     ) -> Result<operit_plugin_sdk::js_sdk::JsAsyncIterable<operit_plugin_sdk::js_sdk::chat::ChatSendEvent>, String> {
-        use operit_plugin_sdk::js_sdk::chat::ChatSendRequest;
+        use operit_plugin_sdk::js_sdk::chat::{ChatRuntime, ChatSendRequest};
         use crate::services::core::ChatSendStream::ChatSendObservation;
+        if owner.trim().is_empty() { return Err("Chat admission requires an authenticated owner".to_string()); }
+        request.validate()?;
         let chatId = match &request { ChatSendRequest::Submit { chatId, .. } | ChatSendRequest::Continue { chatId, .. } => chatId.clone() };
-        let (observation, iterator) = ChatSendObservation::create(chatId);
-        let admitted = self.chatTurnTransport.lock().map_err(|_| "Native chat transport mutex poisoned".to_string())?
-            .admit(owner, request, self.runtimeChatHistoryManager()?, if observeParts { Some(observation.clone()) } else { None })?;
-        let executionId = admitted.handle.executionId.clone();
+        let slot = match &request {
+            ChatSendRequest::Submit { runtime: ChatRuntime::Main, .. } | ChatSendRequest::Continue { runtime: ChatRuntime::Main, .. } => ChatRuntimeSlot::MAIN,
+            ChatSendRequest::Submit { runtime: ChatRuntime::Floating, .. } | ChatSendRequest::Continue { runtime: ChatRuntime::Floating, .. } => ChatRuntimeSlot::FLOATING,
+        };
+        let interrupt = matches!(&request, ChatSendRequest::Submit { interrupt: Some(true), .. });
+        let (observation, iterator) = ChatSendObservation::create(chatId.clone());
         let owner = owner.to_string();
-        let taskOwner = owner.clone();
+        if !interrupt {
+            let admitted = self.chatTurnTransport.lock().map_err(|_| "Native chat transport mutex poisoned".to_string())?
+                .admit(&owner, request, self.runtimeChatHistoryManager()?, if observeParts { Some(observation.clone()) } else { None })?;
+            scheduleOpenPluginChatTurn(&self.chatRuntimeHolder, &self.chatTurnTransport, &owner, admitted, &observation)?;
+            return Ok(iterator);
+        }
+
+        // Interrupt sends cancel any active turn in this conversation through the host's own
+        // cancellation path, then admit once the previous native sequence releases its lease.
+        let manager = self.runtimeChatHistoryManager()?.clone();
+        if !manager.chatExists(chatId.clone()).map_err(|error| error.to_string())? {
+            return Err(format!("Chat does not exist: {chatId}"));
+        }
         let holder = self.chatRuntimeHolder.clone();
         let transport = self.chatTurnTransport.clone();
+        let interruptObservation = observation.clone();
         let schedule = operit_host_api::HostManager::defaultHostRuntimeTaskSchedulerHost()
-            .scheduleHostRuntimeAsyncTask("native-chat-send", Box::new(move || Box::pin(async move {
-                // Keep native lease cleanup armed even when finalization returns an actual error.
-                let _executionGuard = admitted.lease.requestGuard();
-                let result = runAdmittedChatTurn(holder.clone(), &admitted).await;
-                let captured = {
-                    let mut runtime = operit_host_api::tracked_lock!("chatRuntimeHolder", holder);
-                    runtime.getCore(admitted.slot.clone()).messageProcessingDelegate
-                        .nativeCommittedTurnReceipt(&admitted.handle.chatId, &admitted.handle.executionId)
-                };
-                let (result, captured) = match captured {
-                    Ok(captured) => (result, captured),
-                    Err(capture) => (Err(match result { Ok(_) => capture,
-                        Err(error) => format!("{error}; native commit receipt capture failed: {capture}") }), None),
-                };
-                let finalized = finalizeAdmittedChatSend(&taskOwner, holder, transport, &admitted, result, captured).await;
-                if let Err(error) = &finalized { operit_util::AppLogger::AppLogger::e("NativeChatSend", error); }
-                observation.finish(finalized);
+            .scheduleHostRuntimeAsyncTask("native-chat-interrupt", Box::new(move || Box::pin(async move {
+                if let Err(error) = runInterruptChatSend(holder, transport, manager, owner, chatId, slot, request, observeParts, interruptObservation.clone()).await {
+                    interruptObservation.finish(Err(error));
+                }
             })));
         if let Err(error) = schedule {
-            let message = format!("Native chat send scheduling failed: {error}");
-            self.chatTurnTransport.lock().map_err(|_| format!("{message}; native transport mutex poisoned"))?
-                .rejectScheduling(&owner, &executionId, message.clone())?;
-            return Err(message);
+            return Err(format!("Native chat interrupt scheduling failed: {error}"));
         }
         Ok(iterator)
     }
@@ -1318,6 +1319,139 @@ impl RuntimeToolSupport {
 }
 
 /// Finalizes only the originating native records and always attempts the canonical lease release.
+fn scheduleOpenPluginChatTurn(
+    holder: &Arc<AsyncMutex<ChatRuntimeHolder>>,
+    transport: &SharedChatTurnTransport,
+    owner: &str,
+    admitted: AdmittedChatTurn,
+    observation: &Arc<crate::services::core::ChatSendStream::ChatSendObservation>,
+) -> Result<(), String> {
+    let taskOwner = owner.to_string();
+    let taskHolder = holder.clone();
+    let taskTransport = transport.clone();
+    let taskObservation = observation.clone();
+    let executionId = admitted.handle.executionId.clone();
+    let schedule = operit_host_api::HostManager::defaultHostRuntimeTaskSchedulerHost()
+        .scheduleHostRuntimeAsyncTask("native-chat-send", Box::new(move || Box::pin(async move {
+            // Keep native lease cleanup armed even when finalization returns an actual error.
+            let _executionGuard = admitted.lease.requestGuard();
+            let result = runAdmittedChatTurn(taskHolder.clone(), &admitted).await;
+            let captured = {
+                let mut runtime = operit_host_api::tracked_lock!("chatRuntimeHolder", taskHolder);
+                runtime.getCore(admitted.slot.clone()).messageProcessingDelegate
+                    .nativeCommittedTurnReceipt(&admitted.handle.chatId, &admitted.handle.executionId)
+            };
+            let (result, captured) = match captured {
+                Ok(captured) => (result, captured),
+                Err(capture) => (Err(match result { Ok(_) => capture,
+                    Err(error) => format!("{error}; native commit receipt capture failed: {capture}") }), None),
+            };
+            let finalized = finalizeAdmittedChatSend(&taskOwner, taskHolder, taskTransport, &admitted, result, captured).await;
+            if let Err(error) = &finalized { operit_util::AppLogger::AppLogger::e("NativeChatSend", error); }
+            taskObservation.finish(finalized);
+        })));
+    if let Err(error) = schedule {
+        let message = format!("Native chat send scheduling failed: {error}");
+        let rejected = transport.lock().map_err(|_| format!("{message}; native transport mutex poisoned"))?
+            .rejectScheduling(owner, &executionId, message.clone());
+        return Err(match rejected { Ok(()) => message, Err(cleanup) => format!("{message}; {cleanup}") });
+    }
+    Ok(())
+}
+
+/// Runs host-wide cancellation for any current turn, then admits and executes this plugin's turn.
+async fn runInterruptChatSend(
+    holder: Arc<AsyncMutex<ChatRuntimeHolder>>,
+    transport: SharedChatTurnTransport,
+    manager: operit_store::repository::ChatHistoryManager::ChatHistoryManager,
+    owner: String,
+    chatId: String,
+    slot: ChatRuntimeSlot,
+    request: operit_plugin_sdk::js_sdk::chat::ChatSendRequest,
+    observeParts: bool,
+    observation: Arc<crate::services::core::ChatSendStream::ChatSendObservation>,
+) -> Result<(), String> {
+    // Step 1: if this caller owns an admitted native sequence, flag it for cancellation first.
+    let owned_cancel = {
+        let mut transport_guard = transport.lock().map_err(|_| "Native chat transport mutex poisoned".to_string())?;
+        match transport_guard.ownedActiveExecution(&owner, &chatId)? {
+            Some(executionId) => transport_guard.requestCancellation(&owner, &executionId)?
+                .map(|(id, slot)| (id, slot)),
+            None => None,
+        }
+    };
+    if let Some((capturedChatId, capturedSlot)) = owned_cancel {
+        let pending = {
+            let mut runtime = operit_host_api::tracked_lock!("chatRuntimeHolder", holder);
+            runtime.getCore(capturedSlot).cancelMessage(capturedChatId)
+        };
+        let _ = pending.await;
+        operit_host_api::tracked_lock!("chatRuntimeHolder", holder).observeStats();
+    }
+
+    // Step 2: cancel whatever active turn the host runtime reports (UI, another plugin, etc.).
+    // This is the exact ChatServiceCore.cancelMessage path used by the UI stop button.
+    let pending = {
+        let mut runtime = operit_host_api::tracked_lock!("chatRuntimeHolder", holder);
+        let core = runtime.getCore(slot.clone());
+        if core.messageProcessingDelegate.isChatProcessing(&chatId) || core.messageProcessingDelegate.isChatLoading(chatId.clone()) {
+            Some(core.cancelMessage(chatId.clone()))
+        } else {
+            None
+        }
+    };
+    if let Some(pending) = pending {
+        pending.await?;
+        operit_host_api::tracked_lock!("chatRuntimeHolder", holder).observeStats();
+    }
+
+    // Step 3: admit once the previous native sequence finishes and releases its canonical lease.
+    let deadline = operit_host_api::TimeUtils::currentTimeMillis() + 20_000;
+    let mut lastForeignCancel = operit_host_api::TimeUtils::currentTimeMillis();
+    let admitted = loop {
+        let attempt = {
+            let mut transport_guard = transport.lock().map_err(|_| "Native chat transport mutex poisoned".to_string())?;
+            transport_guard.admit(&owner, request.clone(), &manager, if observeParts { Some(observation.clone()) } else { None })
+        };
+        match attempt {
+            Ok(admitted) => break admitted,
+            Err(error) => {
+                let now = operit_host_api::TimeUtils::currentTimeMillis();
+                if now >= deadline || !error.contains("Conversation is executing") {
+                    return Err(error);
+                }
+                if now - lastForeignCancel >= 3_000 {
+                    lastForeignCancel = now;
+                    let foreign_pending = {
+                        let mut runtime = operit_host_api::tracked_lock!("chatRuntimeHolder", holder);
+                        let core = runtime.getCore(slot.clone());
+                        if core.messageProcessingDelegate.isChatProcessing(&chatId) || core.messageProcessingDelegate.isChatLoading(chatId.clone()) {
+                            Some(core.cancelMessage(chatId.clone()))
+                        } else { None }
+                    };
+                    if let Some(pending) = foreign_pending { let _ = pending.await; }
+                }
+                delayHostTurns().await?;
+            }
+        }
+    };
+    scheduleOpenPluginChatTurn(&holder, &transport, &owner, admitted, &observation)
+}
+
+/// Yields for ~100ms via the host's delayed task scheduler without requiring tokio time.
+async fn delayHostTurns() -> Result<(), String> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let shared_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+    operit_host_api::HostManager::defaultHostRuntimeTaskSchedulerHost()
+        .scheduleDelayedHostRuntimeTask("native-chat-interrupt-poll", 100, Box::new(move || {
+            if let Ok(mut guard) = shared_tx.lock() {
+                if let Some(tx) = guard.take() { let _ = tx.send(()); }
+            }
+        })).map_err(|error| format!("Interrupt delay scheduling failed: {error}"))?;
+    let _ = rx.await;
+    Ok(())
+}
+
 async fn finalizeAdmittedChatSend(
     owner: &str, holder: Arc<AsyncMutex<ChatRuntimeHolder>>, transport: SharedChatTurnTransport,
     admitted: &AdmittedChatTurn, result: Result<operit_plugin_sdk::js_sdk::results::MessageSendResultData, String>,

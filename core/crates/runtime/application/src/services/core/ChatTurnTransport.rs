@@ -82,7 +82,7 @@ impl ChatTurnTransport {
         if owner.trim().is_empty() { return Err("Chat admission requires an authenticated owner".to_string()); }
         request.validate()?;
         let (chatId, runtime, notifyReply, userMessageTimestamp, work) = match request {
-            ChatSendRequest::Submit { chatId, runtime, input, turn, notifyReply } => {
+            ChatSendRequest::Submit { chatId, runtime, input, turn, notifyReply, .. } => {
                 if let Some(timestamp) = input.replyToMessageTimestamp.as_value().copied() {
                     manager.loadChatMessageVariant(&chatId, timestamp, 0).map_err(|error| error.to_string())?;
                 }
