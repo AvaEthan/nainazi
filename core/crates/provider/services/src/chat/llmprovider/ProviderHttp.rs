@@ -214,7 +214,9 @@ impl RequestBuilder {
                 formFields: Vec::new(),
                 fileParts: Vec::new(),
                 connectTimeoutSeconds: 60,
-                readTimeoutSeconds: 1000,
+                // 120s matches FirstOutputDeadline and bounds half-open sockets even
+                // if an upstream trickles bytes or stops sending without closing TCP.
+                readTimeoutSeconds: 120,
                 followRedirects: true,
                 ignoreSsl: false,
                 proxyHost: String::new(),
@@ -451,7 +453,8 @@ pub(super) struct ResponseBody {
 }
 
 impl ResponseBody {
-    /// Bounds each wait for nonempty bytes; callers opt in before and after first output.
+    /// Bounds each wait for nonempty bytes after model output; before first output the
+    /// caller's FirstOutputDeadline bounds the overall wait so slow models are not cut off.
     pub(super) async fn next_chunk(&mut self, has_output: bool) -> Option<Result<Vec<u8>, AiServiceError>> {
         let mut chunks = self.filter(|chunk| std::future::ready(!matches!(chunk, Ok(bytes) if bytes.is_empty())));
         if !has_output {

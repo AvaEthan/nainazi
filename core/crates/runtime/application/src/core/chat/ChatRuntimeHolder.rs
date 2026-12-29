@@ -97,6 +97,7 @@ impl ChatRuntimeCoreFactory {
 
     /// Creates a factory that wires chat cores to runtime dependencies.
     pub fn new(
+        holder: std::sync::Weak<tokio::sync::Mutex<ChatRuntimeHolder>>,
         filesystem: Arc<VisualFileSystem>,
         toolHandler: AIToolHandler,
         providerRuntimeContext: ProviderRuntimeContext,
@@ -106,11 +107,13 @@ impl ChatRuntimeCoreFactory {
             storageHost: context.runtimeStorageHost.clone().expect("Chat runtime requires storage"),
             sqliteHost: context.runtimeSqliteHost.clone().expect("Chat runtime requires SQLite"),
             filesystem,
+            pendingQueueStore: Arc::new(PendingChatQueueStore::withRuntime(
+                holder, context.hostRuntimeTaskSchedulerHost.clone(),
+            )),
             runtimeDependencies: Some(ChatRuntimeDependencies {
                 toolHandler,
                 providerRuntimeContext,
             }),
-            pendingQueueStore: Arc::new(PendingChatQueueStore::new()),
         }
     }
 
@@ -123,13 +126,7 @@ impl ChatRuntimeCoreFactory {
                     ChatSelectionMode::LOCAL_ONLY
                 }
             },
-            match slot {
-                ChatRuntimeSlot::MAIN => Some(operit_plugin_sdk::js_sdk::chat::ChatRuntime::Main),
-                ChatRuntimeSlot::FLOATING => {
-                    Some(operit_plugin_sdk::js_sdk::chat::ChatRuntime::Floating)
-                }
-                ChatRuntimeSlot::DETACHED(_) => None,
-            },
+            slot,
             self.filesystem.clone(),
             self.pendingQueueStore.clone(),
             self.storageHost.clone(),
@@ -206,11 +203,13 @@ impl ChatRuntimeHolder {
     /// Creates a holder that injects runtime dependencies into newly created cores.
     #[allow(non_snake_case)]
     pub fn newWithRuntimeDependencies(
+        holder: std::sync::Weak<tokio::sync::Mutex<ChatRuntimeHolder>>,
         filesystem: Arc<VisualFileSystem>,
         toolHandler: AIToolHandler,
         providerRuntimeContext: ProviderRuntimeContext,
     ) -> Self {
         Self::newWithFactory(ChatRuntimeCoreFactory::new(
+            holder,
             filesystem,
             toolHandler,
             providerRuntimeContext,

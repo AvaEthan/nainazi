@@ -37,15 +37,40 @@ fn runtimeTaskQueue(class: ExecutionClass) -> HostResult<RuntimeTaskQueue> {
 }
 
 /// Adds diagnostics and asynchronously admits one task to the common Host queue.
-#[track_caller]
 fn schedule(class: ExecutionClass, name: &str, task: HostRuntimeAsyncTask) -> HostResult<()> {
     runtimeTaskQueue(class)?
         .send(crate::task_poll_monitor::monitorTask(name, task)?)
-        .map_err(|_| HostError::new(format!("Host task admission capacity exhausted: {name}")))
+        .map_err(|reason| HostError::new(format!("{reason} (task={name})")))
+}
+
+/// Wraps a blocking closure so its synchronous body runs on dedicated OS blocking threads
+/// (never inside a LocalSet poll), while the LocalSet future merely awaits completion and
+/// retains its admission slot until the closure actually finishes.
+fn offloadSyncToBlockingPool(
+    queue: &RuntimeTaskQueue,
+    name: &str,
+    serviceOnly: bool,
+    task: HostRuntimeTask,
+) -> HostResult<HostRuntimeAsyncTask> {
+    let pool = queue.syncPoolFor(serviceOnly);
+    let monitored = crate::task_poll_monitor::monitorSync(name, task)?;
+    let taskName = name.to_owned();
+    Ok(Box::new(move || {
+        Box::pin(async move {
+            let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+            let work = Box::new(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(monitored));
+                let _ = sender.send(());
+            });
+            if pool.enqueue(&taskName, work).is_err() {
+                return;
+            }
+            let _ = receiver.await;
+        })
+    }))
 }
 
 /// Admits a Send continuation whose suspended waits retain no physical worker lease.
-#[track_caller]
 pub(crate) fn scheduleMovableTask(
     class: ExecutionClass,
     name: &str,
@@ -92,17 +117,11 @@ impl NativeHostRuntimeTaskSchedulerHost {
         }
     }
 
-    /// Admits owner callbacks with dependency capacity available to synchronous Host callers.
+    /// Admits owner callbacks on non-LocalSet blocking capacity; synchronous Java bodies never freeze an affine worker.
     pub fn scheduleOwnerTask(&self, name: &str, task: HostRuntimeTask) -> HostResult<()> {
-        schedule(
-            ExecutionClass::Dependency,
-            name,
-            Box::new(move || {
-                Box::pin(async move {
-                    task();
-                })
-            }),
-        )
+        let queue = runtimeTaskQueue(ExecutionClass::Dependency)?;
+        let wrapped = offloadSyncToBlockingPool(&queue, name, false, task)?;
+        schedule(ExecutionClass::Dependency, name, wrapped)
     }
 
     /// Preserves affine state ownership and compilation progress without owning feature threads.
@@ -127,27 +146,20 @@ impl NativeHostRuntimeTaskSchedulerHost {
     }
 
     /// Reserves the whole service pipeline before any component is visible to the supervisor.
+    /// Atomic Service (16) and global (4096) admission is preserved, but each synchronous
+    /// closure executes on a dedicated Service blocking pool (16 OS threads, no LocalSet).
     pub fn scheduleServiceTasks(&self, name: &str, tasks: Vec<HostRuntimeTask>) -> HostResult<()> {
         if tasks.is_empty() {
             return Err(HostError::new("Host service group is empty"));
         }
-        let tasks = tasks
-            .into_iter()
-            .map(|task| {
-                Box::new(
-                    move || -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
-                        Box::pin(async move {
-                            task();
-                        })
-                    },
-                ) as HostRuntimeAsyncTask
-            })
-            .collect();
-        runtimeTaskQueue(ExecutionClass::Service)?
-            .sendMany(tasks)
-            .map_err(|_| {
-                HostError::new(format!("Host service admission capacity exhausted: {name}"))
-            })
+        let queue = runtimeTaskQueue(ExecutionClass::Service)?;
+        let mut wrapped = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            wrapped.push(offloadSyncToBlockingPool(&queue, name, true, task)?);
+        }
+        queue
+            .sendMany(wrapped)
+            .map_err(|reason| HostError::new(format!("{reason} (task={name})")))
     }
 
     /// Keeps platform-affine APIs on one stable leased worker within the common thread budget.
@@ -711,6 +723,24 @@ mod admission_tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    /// Serializes tests that occupy the process-global Service admission slots.
+    static SERVICE_CAPACITY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Waits until previously released service closures have also released their
+    /// LocalSet admission wrappers (`active` drops only on the next wrapper poll).
+    fn waitForServiceSlotsReleased() {
+        let queue = runtimeTaskQueue(ExecutionClass::Service).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let admitted = queue.classAdmittedCount(ExecutionClass::Service);
+            if admitted == 0 {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "service slots not released: {admitted}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Network waits share the bounded cooperative workers instead of owning a feature pool.
     #[test]
     fn network_futures_share_cooperative_workers() {
@@ -755,9 +785,78 @@ mod admission_tests {
         }
     }
 
+    /// Exercises offloadSyncToBlockingPool on an isolated executor so global worker
+    /// ownership assertions in other tests are never perturbed.
+    fn assertOffloadKeepsLocalSetResponsive(serviceOnly: bool, class: ExecutionClass, expectedThreadName: &str) {
+        let queue = RuntimeTaskQueue::new(4, 2 * 1024 * 1024, 2 * 1024 * 1024, true, 30_000, Some(4)).unwrap();
+        let (parkedThread, parkedRx) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let blocked = offloadSyncToBlockingPool(
+            &queue,
+            "blocked-closure",
+            serviceOnly,
+            Box::new(move || {
+                parkedThread.send(std::thread::current().id()).unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+            }),
+        )
+        .unwrap();
+        queue.forClass(class).send(blocked).unwrap();
+        let parked = parkedRx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let (done, completed) = mpsc::channel();
+        let (names, namesRx) = mpsc::channel();
+        for _ in 0..3 {
+            let done = done.clone();
+            let names = names.clone();
+            let quick = offloadSyncToBlockingPool(
+                &queue,
+                "quick-closure",
+                serviceOnly,
+                Box::new(move || {
+                    let _ = names.send(std::thread::current().name().unwrap_or("").to_string());
+                    done.send(()).unwrap();
+                }),
+            )
+            .unwrap();
+            queue.forClass(class).send(quick).unwrap();
+        }
+        // Also verify LocalSet timers on the same executor still fire while the closure is blocked.
+        let (timerDone, timerRx) = mpsc::channel();
+        queue
+            .send(Box::new(move || {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    timerDone.send(()).unwrap();
+                })
+            }))
+            .unwrap();
+        for _ in 0..3 {
+            completed.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(namesRx.recv_timeout(Duration::from_secs(2)).unwrap(), expectedThreadName);
+        }
+        timerRx.recv_timeout(Duration::from_secs(2)).unwrap();
+        release.send(()).unwrap();
+        drop(queue);
+        assert_ne!(parked, std::thread::current().id());
+    }
+
+    /// A blocked synchronous service closure must never freeze other futures on its LocalSet owner.
+    #[test]
+    fn blocked_service_does_not_freeze_local_set_owner() {
+        assertOffloadKeepsLocalSetResponsive(true, ExecutionClass::Service, "operit-svc-sync");
+    }
+
+    /// Owner callbacks also execute their Java bodies off LocalSet on bounded OS blocking threads.
+    #[test]
+    fn owner_task_runs_off_local_set_and_keeps_owner_slots_bounded() {
+        assertOffloadKeepsLocalSetResponsive(false, ExecutionClass::Dependency, "operit-b-sync");
+    }
+
     /// An oversized service group must fail before any of its jobs can start.
     #[test]
     fn service_group_reservation_is_atomic() {
+        let _guard = SERVICE_CAPACITY_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let scheduler = NativeHostRuntimeTaskSchedulerHost::new();
         let (sender, receiver) = mpsc::channel();
         let too_many = (0..16 + 1)
@@ -794,10 +893,12 @@ mod admission_tests {
             "over-capacity",
             Box::new(|| panic!("rejected task started")),
         );
+        let message = rejected.unwrap_err().message;
+        assert!(message.contains("Service") && message.contains("admitted=16"), "{message}");
         for release in releases {
             release.send(()).unwrap();
         }
-        assert!(rejected.is_err());
+        waitForServiceSlotsReleased();
     }
 
     /// Releasing a non-global scheduler stops workers and drops their suspended futures.

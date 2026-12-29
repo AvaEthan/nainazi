@@ -5,7 +5,6 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.Display
-import app.operit.keep_alive.OperitKeepAlivePlugin
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import dev.floating_windows.FloatingWindowsPlugin
@@ -15,6 +14,8 @@ class MainActivity : FlutterActivity() {
     val isExternalRuntime: Boolean get() = BuildConfig.OPERIT_EXTERNAL_RUNTIME
     companion object {
         private const val TAG = "OperitMainActivity"
+        private const val REFRESH_MODE_RETRY_INTERVAL_MS = 15_000L
+        private const val REFRESH_RATE_DROP_THRESHOLD_HZ = 20f
         const val NOTIFICATION_ACTIVATION_EXTRA = "app.operit.notificationActivation"
         @Volatile private var activeActivity: MainActivity? = null
 
@@ -28,24 +29,25 @@ class MainActivity : FlutterActivity() {
     private lateinit var incomingFileChannel: IncomingFileChannel
     internal val documentPickerRequest = DocumentPickerRequest()
     private var pendingNotificationActivation: Map<String, String>? = null
+    @Volatile private var appliedRefreshModeId: Int = 0
+    @Volatile private var lastAppliedModeListMaxHz: Float = 0f
+    @Volatile private var lastRefreshModeWriteAtMs: Long = 0L
     private var notificationActivationReceiverReady = false
 
     /** Initializes the runtime host while Flutter owns the system bar layout. */
     override fun onCreate(savedInstanceState: Bundle?) {
-        // Flutter attaches the work notification listener during super.onCreate.
-        clearRestoredActivation(intent, savedInstanceState != null)
         super.onCreate(savedInstanceState)
         activeActivity = this
         recordNotificationActivation(intent)
         incomingFileChannel.receive(intent)
-        requestHighestRefreshRate()
+        requestHighestRefreshRate(fromResume = false)
     }
 
     /** Refreshes host activity state without overriding Flutter system bars. */
     override fun onResume() {
         super.onResume()
         activeActivity = this
-        requestHighestRefreshRate()
+        requestHighestRefreshRate(fromResume = true)
     }
 
     override fun onDestroy() {
@@ -113,7 +115,6 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onNewIntent(intent: Intent) {
-        clearRestoredActivation(intent, false)
         super.onNewIntent(intent)
         setIntent(intent)
         recordNotificationActivation(intent)
@@ -159,18 +160,9 @@ class MainActivity : FlutterActivity() {
         return ownerSystem
     }
 
-    /** Prevents Android task restoration from replaying a previous notification tap. */
-    private fun clearRestoredActivation(intent: Intent?, restoring: Boolean) {
-        if (intent == null) return
-        if (!restoring && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) return
-        intent.removeExtra(NOTIFICATION_ACTIVATION_EXTRA)
-        OperitKeepAlivePlugin.clearWorkActivation(intent)
-    }
-
-    /** Consumes the notification activation embedded in one launch intent. */
+    /** Parses and records the notification activation embedded in one launch intent. */
     private fun recordNotificationActivation(intent: Intent?) {
         val encodedActivation = intent?.getStringExtra(NOTIFICATION_ACTIVATION_EXTRA) ?: return
-        intent.removeExtra(NOTIFICATION_ACTIVATION_EXTRA)
         when (
             val decoded = NotificationActivationCodec.decode(encodedActivation) { message, error ->
                 Log.w(TAG, message, error)
@@ -190,7 +182,7 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun requestHighestRefreshRate() {
+    private fun requestHighestRefreshRate(fromResume: Boolean) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
             return
         }
@@ -205,14 +197,35 @@ class MainActivity : FlutterActivity() {
                 .maxByOrNull { it.refreshRate }
                 ?: return
 
+        val nowMs = android.os.SystemClock.elapsedRealtime()
         if (preferredMode.modeId == currentMode.modeId) {
+            appliedRefreshModeId = preferredMode.modeId
+            return
+        }
+
+        // Skip redundant window attribute writes on foreground switches: writing
+        // preferredDisplayModeId triggers a full display modeset on SurfaceView + Vulkan.
+        val appliedModeUnchanged = appliedRefreshModeId != 0 &&
+            lastAppliedModeListMaxHz > 0f &&
+            lastAppliedModeListMaxHz == preferredMode.refreshRate &&
+            preferredMode.modeId == appliedRefreshModeId
+        val throttled = lastRefreshModeWriteAtMs != 0L &&
+            nowMs - lastRefreshModeWriteAtMs < REFRESH_MODE_RETRY_INTERVAL_MS
+        val mildlyDowngraded = appliedRefreshModeId != 0 &&
+            (preferredMode.refreshRate - currentMode.refreshRate) < REFRESH_RATE_DROP_THRESHOLD_HZ
+        if (fromResume && (appliedModeUnchanged || mildlyDowngraded || throttled)) {
             return
         }
 
         val attributes = window.attributes
         if (attributes.preferredDisplayModeId == preferredMode.modeId) {
+            appliedRefreshModeId = preferredMode.modeId
+            lastAppliedModeListMaxHz = preferredMode.refreshRate
             return
         }
+        lastRefreshModeWriteAtMs = nowMs
+        appliedRefreshModeId = preferredMode.modeId
+        lastAppliedModeListMaxHz = preferredMode.refreshRate
         attributes.preferredDisplayModeId = preferredMode.modeId
         window.attributes = attributes
         Log.i(

@@ -1027,7 +1027,7 @@ impl OpenAIProvider {
             loop {
                 let item = tokio::select! {
                     biased;
-                    item = response_stream.next_chunk(true) => item,
+                    item = response_stream.next_chunk(first_output.has_output()) => item,
                     _ = &mut cancelled => return Err(AiServiceError::RequestCancelled),
                     error = std::future::poll_fn(|cx| {
                         if state.hasModelOutput {
@@ -1077,7 +1077,9 @@ impl OpenAIProvider {
                 for data in decoder.push(&bytes)? {
                     let emitted_before = state.chunks.len();
                     let processed = self.process_streaming_line(&format!("data: {data}"), &mut state, on_tool_invocation);
-                    if state.hasModelOutput {
+                    // state.hasModelOutput is sticky once true; only fresh output events
+                    // from this SSE frame may renew the no-output watchdog.
+                    if produced_model_output(&state.chunks[emitted_before..]) {
                         first_output.mark_output();
                         output_watchdog.mark_output();
                     }
@@ -2000,8 +2002,7 @@ impl OpenAIProvider {
         }
     }
 
-    /// Builds the HTTP headers for this request, including any Responses session ID.
-    pub(super) fn headers(&self) -> Result<HeaderMap, AiServiceError> {
+    fn headers(&self) -> Result<HeaderMap, AiServiceError> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         for (name, value) in &self.custom_headers {
@@ -2474,6 +2475,49 @@ fn responsesOutputItemKey(item: &Value, outputIndex: i32) -> String {
 /// Appends hidden Responses metadata with line boundaries preserved in the stream.
 fn emitResponsesMetadataTag(state: &mut StreamingState, event: &AiResponseEvent) {
     state.chunks.push(event.clone());
+}
+
+/// Reports whether newly decoded events carry real model text, reasoning or tool
+/// payload rather than protocol-only metadata parts (`provider_data` emits an empty
+/// markdown `Part` carrying only `providerData`, which must not renew the watchdog).
+fn produced_model_output(events: &[AiResponseEvent]) -> bool {
+    events.iter().any(|event| match event {
+        AiResponseEvent::Text { text, .. } | AiResponseEvent::TextDelta { text, .. } => !text.is_empty(),
+        AiResponseEvent::Part(part) => {
+            !part.content.is_empty() || part.toolCallId.is_some() || part.toolName.is_some()
+        }
+        _ => false,
+    })
+}
+
+#[cfg(test)]
+mod watchdog_output_tests {
+    use super::*;
+
+    #[test]
+    fn metadata_and_empty_events_do_not_count_as_fresh_model_output() {
+        let mut metadata_part = operit_model::MessagePart::MessagePart::markdown(
+            "metadata-1".to_string(),
+            0,
+            String::new(),
+        );
+        metadata_part.providerData.providerCallId = Some("call_meta_1".to_string());
+        assert!(!produced_model_output(&[
+            AiResponseEvent::Text { kind: operit_model::MessagePart::MessagePartKind::Markdown, text: String::new() },
+            AiResponseEvent::Part(metadata_part),
+        ]));
+    }
+
+    #[test]
+    fn reasoning_text_and_tool_deltas_count_as_fresh_model_output() {
+        assert!(produced_model_output(&[AiResponseEvent::thinking("step")]));
+        assert!(produced_model_output(&[AiResponseEvent::text("ok")]));
+        assert!(produced_model_output(&[AiResponseEvent::TextDelta {
+            partId: "native-tool-0".to_string(),
+            kind: operit_model::MessagePart::MessagePartKind::ToolCall,
+            text: "{\"a\":1}".to_string(),
+        }]));
+    }
 }
 
 fn extract_content_chunk(value: &Value) -> Option<String> {

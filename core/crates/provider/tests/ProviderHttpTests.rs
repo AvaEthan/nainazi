@@ -372,7 +372,7 @@ async fn model_and_oauth_requests_use_the_host_policy() {
         requests[0].connectTimeoutSeconds,
         requests[1].connectTimeoutSeconds
     );
-    assert_eq!(requests[0].readTimeoutSeconds, 1000);
+    assert_eq!(requests[0].readTimeoutSeconds, 120);
     assert_eq!(requests[0].ignoreSsl, requests[1].ignoreSsl);
     assert_eq!(
         String::from_utf8(requests[1].body.clone()).unwrap(),

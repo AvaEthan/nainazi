@@ -143,6 +143,7 @@ struct Executor {
     idleMs: u64,
     classLimit: Option<usize>,
     syncPool: SyncPool,
+    serviceSyncPool: SyncPool,
 }
 
 impl RuntimeTaskQueue {
@@ -183,6 +184,15 @@ impl RuntimeTaskQueue {
             idleMs,
             runtime.handle().clone(),
             stopping.clone(),
+            "operit-b-sync",
+        );
+        let serviceSyncPool = SyncPool::new(
+            ExecutionClass::Service.limit(),
+            stackSize,
+            idleMs,
+            runtime.handle().clone(),
+            stopping.clone(),
+            "operit-svc-sync",
         );
         let shared = Arc::new(Executor {
             state: Mutex::new(ExecutorState::default()),
@@ -195,6 +205,7 @@ impl RuntimeTaskQueue {
             idleMs,
             classLimit,
             syncPool,
+            serviceSyncPool,
         });
         let driver = shared.clone();
         std::thread::Builder::new()
@@ -236,16 +247,20 @@ impl RuntimeTaskQueue {
     }
 
     /// Admits one affine factory without waiting for a worker or its result.
-    pub(crate) fn send(&self, factory: HostRuntimeAsyncTask) -> Result<(), ()> {
+    pub(crate) fn send(&self, factory: HostRuntimeAsyncTask) -> Result<(), String> {
         self.sendMany(vec![factory])
     }
 
     /// Admits a complete pipeline atomically, including its service capacity reservation.
-    pub(crate) fn sendMany(&self, factories: Vec<HostRuntimeAsyncTask>) -> Result<(), ()> {
+    pub(crate) fn sendMany(&self, factories: Vec<HostRuntimeAsyncTask>) -> Result<(), String> {
         let shared = &self.owner.shared;
         let mut state = shared.state.lock().expect("Host executor state");
-        if factories.len() > TASK_CAPACITY.saturating_sub(state.occupied()) {
-            return Err(());
+        let occupied = state.occupied();
+        if factories.len() > TASK_CAPACITY.saturating_sub(occupied) {
+            return Err(format!(
+                "Host global admission capacity exhausted: limit={TASK_CAPACITY} occupied={occupied} requested={}",
+                factories.len()
+            ));
         }
         if self.class == ExecutionClass::Service {
             let admitted = state
@@ -260,7 +275,11 @@ impl RuntimeTaskQueue {
                     .map(|worker| worker.active)
                     .sum::<usize>();
             if factories.len() > shared.limit(self.class).saturating_sub(admitted) {
-                return Err(());
+                return Err(format!(
+                    "Host Service class admission capacity exhausted: limit={} admitted={admitted} requested={}",
+                    shared.limit(self.class),
+                    factories.len()
+                ));
             }
         }
         state
@@ -316,7 +335,6 @@ impl RuntimeTaskQueue {
     }
 
     /// Reserves both phases together; suspended movable futures retain their original reservation.
-    #[track_caller]
     pub(crate) fn schedulePooled(
         &self,
         name: &str,
@@ -369,6 +387,27 @@ impl RuntimeTaskQueue {
     pub(crate) fn sendSync(&self, name: &str, task: HostRuntimeTask) -> HostResult<()> {
         let monitored = crate::task_poll_monitor::monitorSync(name, task)?;
         self.owner.shared.syncPool.enqueue(name, monitored)
+    }
+
+    /// Returns a dedicated synchronous pool whose workers never host a LocalSet.
+    pub(crate) fn syncPoolFor(&self, serviceOnly: bool) -> SyncPool {
+        if serviceOnly {
+            self.owner.shared.serviceSyncPool.clone()
+        } else {
+            self.owner.shared.syncPool.clone()
+        }
+    }
+
+    /// Counts admitted tasks of one execution class without exposing executor state fields.
+    pub(crate) fn classAdmittedCount(&self, class: ExecutionClass) -> usize {
+        let state = self.owner.shared.state.lock().expect("Host executor state");
+        state.pending.iter().filter(|task| task.class == class).count()
+            + state
+                .workers
+                .iter()
+                .filter(|worker| worker.class == Some(class))
+                .map(|worker| worker.active)
+                .sum::<usize>()
     }
 
     /// Suspends on the shared timer driver, then runs the synchronous closure on OS blocking capacity.
@@ -744,11 +783,12 @@ struct SyncPoolShared {
     idleMs: u64,
     runtime: tokio::runtime::Handle,
     stopping: watch::Receiver<()>,
+    threadName: &'static str,
 }
 
 /// Runs synchronous closures on dedicated bounded OS threads that never host a LocalSet.
 #[derive(Clone)]
-struct SyncPool {
+pub(crate) struct SyncPool {
     shared: Arc<SyncPoolShared>,
 }
 
@@ -759,6 +799,7 @@ impl SyncPool {
         idleMs: u64,
         runtime: tokio::runtime::Handle,
         stopping: watch::Receiver<()>,
+        threadName: &'static str,
     ) -> Self {
         Self {
             shared: Arc::new(SyncPoolShared {
@@ -773,12 +814,13 @@ impl SyncPool {
                 idleMs,
                 runtime,
                 stopping,
+                threadName,
             }),
         }
     }
 
     /// Enqueues one synchronous closure and grows idle OS capacity without exceeding its bound.
-    fn enqueue(&self, name: &str, task: HostRuntimeTask) -> HostResult<()> {
+    pub(crate) fn enqueue(&self, name: &str, task: HostRuntimeTask) -> HostResult<()> {
         let mut state = self.shared.inner.lock().unwrap_or_else(|error| error.into_inner());
         if self.shared.stopping.has_changed().is_err() {
             return Err(HostError::new(format!("Host blocking executor is stopping: {name}")));
@@ -808,7 +850,7 @@ impl SyncPool {
                 shared.stackSize
             };
             match std::thread::Builder::new()
-                .name("operit-b-sync".into())
+                .name(shared.threadName.into())
                 .stack_size(stack)
                 .spawn(move || shared.runWorkerLoop())
             {
@@ -822,11 +864,9 @@ impl SyncPool {
         }
         if let Some(error) = spawnFailure {
             if state.workers == 0 {
-                // No live worker exists to consume the closure: report honest rejection and retract it.
-                let retracted = state.queue.len() == 1;
-                if retracted {
-                    state.queue.pop_back();
-                }
+                // The lock was held from push_back to here with zero workers, so the
+                // back of the queue is exactly the task just pushed by this caller.
+                state.queue.pop_back();
                 return Err(HostError::new(format!(
                     "Host blocking worker spawn failed for {name}: {error}"
                 )));
@@ -916,7 +956,7 @@ impl SyncPoolShared {
             shared.stackSize
         };
         if std::thread::Builder::new()
-            .name("operit-b-sync".into())
+            .name(self.threadName.into())
             .stack_size(stack)
             .spawn(move || shared.runWorkerLoop())
             .is_err()

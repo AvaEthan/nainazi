@@ -129,6 +129,8 @@ class _StreamingStructuredMessageRendererState
   final List<_PartView> _presentations = [];
   Timer? _renderTimer;
   bool _layoutDirty = false;
+  bool _receivingSnapshot = false;
+  Set<String> _snapshotParts = const {};
   bool _done = false;
   Object? _error;
 
@@ -180,6 +182,8 @@ class _StreamingStructuredMessageRendererState
     if (source == null || widget.isComplete) return;
     _subscription?.cancel();
     _source = source;
+    _receivingSnapshot = false;
+    _snapshotParts = const {};
     _done = false;
     _error = null;
     _replaceParts(const []);
@@ -230,6 +234,19 @@ class _StreamingStructuredMessageRendererState
       return;
     }
     switch (transport.eventType) {
+      case 'messageSnapshotStart':
+        _receivingSnapshot = true;
+        return;
+      case 'messageSnapshotEnd':
+        _receivingSnapshot = false;
+        _flushText();
+        _snapshotParts = {for (final part in _parts) part.partId};
+        for (final stream in _markdownStreams.values) {
+          stream.markSnapshotEnd(transport);
+        }
+        _layoutDirty = false;
+        setState(() {});
+        return;
       case 'messageEvent':
         final event = core_proxy.AiResponseEvent.fromJson(
           jsonDecode(transport.value!) as Map<String, Object?>,
@@ -333,6 +350,7 @@ class _StreamingStructuredMessageRendererState
 
   /// Rebuilds layout only for structural changes; text frames notify their own mounted surface.
   void _scheduleFrame() {
+    if (_receivingSnapshot) return;
     _renderTimer ??= Timer(markdownStreamRenderInterval, () {
       _renderTimer = null;
       _flushText();
@@ -607,6 +625,8 @@ class _StreamingStructuredMessageRendererState
   /// Renders every part by kind, matching tool results exclusively by call identity.
   @override
   Widget build(BuildContext context) {
+    // Parent rebuilds must not mount partially replayed parts between batches.
+    if (_receivingSnapshot && !_done) return const SizedBox.shrink();
     _flushText();
     final results = <String, core_proxy.MessagePart>{
       for (final part in _parts)
@@ -775,6 +795,7 @@ class _StreamingStructuredMessageRendererState
           scrollPadding: EdgeInsets.zero,
           nodeRenderer: _renderNodeAt,
           animateNewNodes: _source != null,
+          initiallyVisibleKeys: _snapshotParts,
         ),
       ),
     ];
