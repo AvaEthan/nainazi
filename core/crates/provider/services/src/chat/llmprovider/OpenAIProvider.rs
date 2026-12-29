@@ -2002,7 +2002,7 @@ impl OpenAIProvider {
         }
     }
 
-    fn headers(&self) -> Result<HeaderMap, AiServiceError> {
+    pub(crate) fn headers(&self) -> Result<HeaderMap, AiServiceError> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         for (name, value) in &self.custom_headers {
