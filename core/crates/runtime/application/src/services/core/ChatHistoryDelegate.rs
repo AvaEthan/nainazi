@@ -396,7 +396,8 @@ impl ChatHistoryDelegate {
     fn openedDisplayWindowState(&self, chatId: &str) -> Option<MutableStateFlow<ChatDisplayWindowState>> {
         self
             .displayWindowStateFlowsByChatId
-            .load()
+            .lock()
+            .expect("display-window flow registry mutex must not be poisoned")
             .get(chatId)
             .cloned()
     }
