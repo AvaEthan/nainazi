@@ -9,6 +9,11 @@ use operit_store::CoreNodeIdentityStore::CoreNodeIdentityStore;
 use serde_json::Value;
 use std::sync::Arc;
 
+/// Identifies the automatic binding for one installation of a model revision.
+pub(crate) fn localLlmBindingKey(node: &str, modelBinding: &str) -> String {
+    format!("local-llm:{node}:{modelBinding}")
+}
+
 /// Allocates a stable inference Binding on the device holding these weights.
 pub(crate) fn ensureLocalLlmBinding(
     storage: Arc<dyn RuntimeStorageHost>,
@@ -17,7 +22,7 @@ pub(crate) fn ensureLocalLlmBinding(
     let node = CoreNodeIdentityStore::new(storage.clone())
         .initialize()?
         .nodeId;
-    let key = format!("local-llm:{node}:{modelBinding}");
+    let key = localLlmBindingKey(&node, modelBinding);
     let store = CoreNodeBindingStore::new(storage)?;
     match store.bindingOptional(&key)? {
         Some(binding) if binding.nodeId != node => {
