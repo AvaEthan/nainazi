@@ -5,6 +5,7 @@ import 'dart:ffi';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
 
@@ -71,6 +72,12 @@ class FfiCoreTransport implements CoreByteTransport {
       _opening = null;
       Error.throwWithStackTrace(error, stack);
     });
+  }
+
+  /// Feeds a decoded batch directly into the production receiver for diagnostics tests.
+  @visibleForTesting
+  void debugDeliverForTest(Object? batch) {
+    _attached!._receive(batch);
   }
 
   /// Releases this isolate's connection without destroying the platform runtime.
