@@ -488,8 +488,45 @@ impl RuntimeFileSyncStore {
         }
     }
 
+    /// A chat block manifest is itself the immutable header, not one monolithic blob.
+    pub fn chatBlockReferences(operation: &SyncOperation) -> Result<Option<Vec<RuntimeFileSyncReference>>, String> {
+        crate::Transaction::chat_blocks::references(operation)
+    }
+
+    /// Lease each distinct hash before publication and flush the batch before indexing it.
+    pub(crate) fn storeChatBlocks(&self, blocks: &[Vec<u8>]) -> Result<Vec<RuntimeFileSyncReference>, String> {
+        if blocks.is_empty() { return Ok(Vec::new()); }
+        let refs: Vec<_> = blocks.iter().map(|bytes| RuntimeFileSyncReference {
+            contentHash: contentHash(bytes), size: bytes.len() as i64,
+        }).collect();
+        let mut seen = std::collections::BTreeSet::new();
+        let unique: Vec<_> = refs.iter().zip(blocks).filter(|(r, _)| seen.insert(r.contentHash.as_str())).collect();
+        let hashes = seen.into_iter().collect::<Vec<_>>();
+        self.syncOperationStore.withJournal(|journal| journal.lease_blobs(&hashes)).map_err(|e| e.to_string())?;
+        let paths = self.mapIndependentFiles(&unique, |_, (reference, bytes)| {
+            let path = self.blobPath(&reference.contentHash)?;
+            if !self.storageHost.exists(&path).map_err(|e| e.to_string())? {
+                let mut writer = self.storageHost.openWriteSession(&path).map_err(|e| e.to_string())?
+                    .ok_or("Storage host cannot stream synchronization blobs")?;
+                writer.writeChunk(bytes).map_err(|e| e.to_string())?;
+                writer.commitFile().map_err(|e| e.to_string())?;
+            }
+            Ok(path)
+        })?.into_iter().collect::<Result<Vec<_>, _>>()?;
+        self.storageHost.flushDirectories(&paths.iter().map(String::as_str).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
+        Ok(refs)
+    }
+
     /// Sends large immutable originals through the existing verified blob transport.
     pub fn prepareTransactionForTransport(&self, mut operation: SyncOperation) -> Result<SyncOperation,String> {
+        if crate::Transaction::chat_blocks::is_manifest(&operation) { return Ok(operation); }
+        // Ordinary files can change as soon as the page leaves the exporter. Pin the
+        // verified bytes now; managed files transfer only on subscription demand.
+        if Self::isCompleteState(&operation) && !crate::WorkspaceFileSyncStore::WorkspaceFileSyncStore::owns(&operation) {
+            if let Some(reference) = Self::requiredBlob(&operation)? {
+                self.blobReadPath(&reference.contentHash)?;
+            }
+        }
         if crate::SyncBlobIo::transaction_reference(&operation)?.is_none() {
             operation.payload.sort_all_objects();
             let (hash, size) = crate::Transaction::serialized_digest(&operation)?;
@@ -534,6 +571,9 @@ impl RuntimeFileSyncStore {
 
     /// Return the same validated initialization used for partition export.
     pub fn readSqlInitialization(&self, operation: &SyncOperation) -> Result<Initialization, String> {
+        if crate::Transaction::chat_blocks::is_manifest(operation) {
+            return crate::Transaction::chat_blocks::decode(self.storageHost.clone(), operation);
+        }
         self.readSealedInitialization(operation).map(|(original, _)| original)
     }
 
@@ -634,20 +674,23 @@ impl RuntimeFileSyncStore {
         Ok(format!("{}/partial/{}-{}", self.syncRootPath, reference.contentHash, reference.size))
     }
 
-    /// Select one private upload with a complete prefix, never its final block.
-    pub fn blobCheckpoint(&self, reference: &RuntimeFileSyncReference) -> Result<Option<(i64, String)>, String> {
+    /// Only a live writer can advance beyond a block boundary while a resume is in flight.
+    pub fn blobCheckpoint(&self, reference: &RuntimeFileSyncReference, isLive: impl Fn(&str) -> bool)
+        -> Result<Option<(i64, String)>, String> {
         let directory = self.partialBlobDirectory(reference)?;
         let block = SYNC_BLOB_CHUNK_BYTES as i64;
         if reference.size <= block { return Ok(None); }
         Ok(self.storageHost.list(&directory).map_err(|e| e.to_string())?.into_iter()
             .filter(|entry| !entry.isDirectory && entry.path.ends_with(".part"))
-            .filter(|e| e.size > 0 && e.size < reference.size && e.size % block == 0)
+            .filter(|e| e.size >= block && e.size <= reference.size)
+            // Older receivers could leave a suffix in a .part file. Never round it down to a prefix.
+            .filter(|e| (e.size < reference.size && e.size % block == 0) || isLive(&e.path))
             .map(|e| (e.size, e.path)).max())
     }
 
-    /// Advertise only bytes that can be replayed from a private upload.
+    /// Advertise only complete, non-final blocks.
     pub fn blobResumeOffset(&self, reference: &RuntimeFileSyncReference) -> Result<i64, String> {
-        Ok(self.blobCheckpoint(reference)?.map_or(0, |(offset, _)| offset))
+        Ok(self.blobCheckpoint(reference, |_| false)?.map_or(0, |(size, _)| size))
     }
 
     /// Validate per file and acquire the valid transfer leases in a single journal commit.
@@ -1022,6 +1065,37 @@ mod tests {
         let store = RuntimeFileSyncStore::new(host, RUNTIME_SYNC_DIR_PATH);
         assert!(store.writeBytes(RUNTIME_CLIENT_LOG_PATH, b"log").is_err());
     }
+    /// A large first original must reach blob preparation without poisoning the rest of its batch.
+    #[test]
+    fn journal_export_streams_large_originals_alongside_small_edits() {
+        use crate::SyncOperationStore::readPlannedSyncOperations;
+        let (_directory, host) = storage();
+        let files = RuntimeFileSyncStore::new(host, RUNTIME_SYNC_DIR_PATH);
+        let journal = &files.syncOperationStore;
+        let edit = |sequence, payload| SyncOperation {
+            opId: format!("source:{sequence}"), originDeviceId: "source".into(), sequence,
+            domain: "usage_statistics".into(), entityType: "transaction".into(), entityId: "test".into(),
+            operation: "commit".into(), semantics: SyncOperationSemantics::Transaction,
+            payload, createdAt: sequence, schemaVersion: 1,
+        };
+        let edits = [edit(1, serde_json::json!("大".repeat(3 * 1024 * 1024))), edit(2, serde_json::json!(42))];
+        journal.appendUnobservedOperations(&edits).unwrap();
+        // An active writer must not prevent a large export from reading its committed snapshot.
+        journal.withJournal(|writer| writer.transaction(|_| {
+            let mut reader = crate::Transaction::Journal::open_reader(files.storageHost.as_ref(), RUNTIME_SYNC_DIR_PATH)?;
+            assert_eq!(reader.read_large_original(&edits[0].opId)?.opId, edits[0].opId);
+            Ok(())
+        })).unwrap();
+        let plan = journal.planOperationsSinceWithInventory(&SyncClock::empty(), &[], 2, None).unwrap();
+        let (page, errors) = readPlannedSyncOperations(plan, 2, 4096, |op| files.prepareTransactionForTransport(op)).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[1], edits[1]);
+        let blob = RuntimeFileSyncStore::requiredBlob(&page[0]).unwrap().unwrap();
+        assert!(blob.size > 9 * 1024 * 1024);
+        assert_eq!(files.hydrateTransaction(page[0].clone()).unwrap(), edits[0]);
+    }
+
     /// Blob transport preserves ordinary and initialization identities under corrupt or forged delivery.
     #[test]
     fn large_operations_use_verified_blobs_and_preserve_their_immutable_envelope() {
