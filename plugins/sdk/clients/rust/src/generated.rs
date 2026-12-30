@@ -561,6 +561,8 @@ pub struct SdkToolPkgFunctionHookRuntime {
     pub function: String,
     #[serde(rename = "functionSource")]
     pub functionSource: Option<String>,
+    #[serde(rename = "mode")]
+    pub mode: Option<String>,
 }
 
 /// Generated SDK model for `operit_plugin_sdk::toolpkg::ToolPkgParser::ToolPkgHostEventHookRuntime`.
@@ -658,6 +660,8 @@ pub struct SdkToolPkgRegisteredFunctionHook {
     pub function: String,
     #[serde(rename = "functionSource")]
     pub functionSource: Option<String>,
+    #[serde(rename = "mode")]
+    pub mode: Option<String>,
 }
 
 /// Generated SDK model for `operit_plugin_sdk::toolpkg::ToolPkgParser::ToolPkgRegisteredManifestExtension`.

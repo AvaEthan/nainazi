@@ -977,7 +977,8 @@ fun ToolPkgDesktopWidgetRuntime.toMessagePackValue(): Map<String, Any?> = mapOf(
 data class ToolPkgFunctionHookRuntime(
     val id: String,
     val function: String,
-    val functionSource: String?
+    val functionSource: String?,
+    val mode: String?
 )
 
 fun decodeToolPkgFunctionHookRuntime(value: Any?): ToolPkgFunctionHookRuntime {
@@ -986,6 +987,7 @@ fun decodeToolPkgFunctionHookRuntime(value: Any?): ToolPkgFunctionHookRuntime {
         id = input["id"] as String as String,
         function = input["function"] as String as String,
         functionSource = input["functionSource"]?.let { it as String } as String?,
+        mode = input["mode"]?.let { it as String } as String?,
     )
 }
 
@@ -994,6 +996,7 @@ fun ToolPkgFunctionHookRuntime.toMessagePackValue(): Map<String, Any?> = mapOf(
     "id" to this.id,
     "function" to this.function,
     "functionSource" to this.functionSource?.let { it },
+    "mode" to this.mode?.let { it },
 )
 
 data class ToolPkgHostEventHookRuntime(
@@ -1161,7 +1164,8 @@ fun ToolPkgNavigationEntryRuntime.toMessagePackValue(): Map<String, Any?> = mapO
 data class ToolPkgRegisteredFunctionHook(
     val id: String,
     val function: String,
-    val functionSource: String?
+    val functionSource: String?,
+    val mode: String?
 )
 
 fun decodeToolPkgRegisteredFunctionHook(value: Any?): ToolPkgRegisteredFunctionHook {
@@ -1170,6 +1174,7 @@ fun decodeToolPkgRegisteredFunctionHook(value: Any?): ToolPkgRegisteredFunctionH
         id = input["id"] as String as String,
         function = input["function"] as String as String,
         functionSource = input["functionSource"]?.let { it as String } as String?,
+        mode = input["mode"]?.let { it as String } as String?,
     )
 }
 
@@ -1178,6 +1183,7 @@ fun ToolPkgRegisteredFunctionHook.toMessagePackValue(): Map<String, Any?> = mapO
     "id" to this.id,
     "function" to this.function,
     "functionSource" to this.functionSource?.let { it },
+    "mode" to this.mode?.let { it },
 )
 
 data class ToolPkgRegisteredManifestExtension(

@@ -1233,6 +1233,7 @@ class ToolPkgFunctionHookRuntime {
     required this.id,
     required this.function,
     required this.functionSource,
+    required this.mode,
   });
 
   /// Decodes `operit_plugin_sdk::toolpkg::ToolPkgParser::ToolPkgFunctionHookRuntime` from a MessagePack value map.
@@ -1240,6 +1241,7 @@ class ToolPkgFunctionHookRuntime {
     id: value['id'] as String,
     function: value['function'] as String,
     functionSource: value['functionSource'] == null ? null : value['functionSource'] as String,
+    mode: value['mode'] == null ? null : value['mode'] as String,
   );
 
   /// Encodes this model into a MessagePack-compatible value map.
@@ -1247,11 +1249,13 @@ class ToolPkgFunctionHookRuntime {
     'id': id,
     'function': function,
     'functionSource': functionSource == null ? null : functionSource!,
+    'mode': mode == null ? null : mode!,
   };
 
   final String id;
   final String function;
   final String? functionSource;
+  final String? mode;
 }
 
 /// Generated SDK model for Rust type `operit_plugin_sdk::toolpkg::ToolPkgParser::ToolPkgHostEventHookRuntime`.
@@ -1462,6 +1466,7 @@ class ToolPkgRegisteredFunctionHook {
     required this.id,
     required this.function,
     required this.functionSource,
+    required this.mode,
   });
 
   /// Decodes `operit_plugin_sdk::toolpkg::ToolPkgParser::ToolPkgRegisteredFunctionHook` from a MessagePack value map.
@@ -1469,6 +1474,7 @@ class ToolPkgRegisteredFunctionHook {
     id: value['id'] as String,
     function: value['function'] as String,
     functionSource: value['functionSource'] == null ? null : value['functionSource'] as String,
+    mode: value['mode'] == null ? null : value['mode'] as String,
   );
 
   /// Encodes this model into a MessagePack-compatible value map.
@@ -1476,11 +1482,13 @@ class ToolPkgRegisteredFunctionHook {
     'id': id,
     'function': function,
     'functionSource': functionSource == null ? null : functionSource!,
+    'mode': mode == null ? null : mode!,
   };
 
   final String id;
   final String function;
   final String? functionSource;
+  final String? mode;
 }
 
 /// Generated SDK model for Rust type `operit_plugin_sdk::toolpkg::ToolPkgParser::ToolPkgRegisteredManifestExtension`.

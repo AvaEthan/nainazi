@@ -1006,6 +1006,7 @@ export interface ToolPkgFunctionHookRuntime {
   readonly id: string;
   readonly function: string;
   readonly functionSource: string | null;
+  readonly mode: string | null;
 }
 
 export function decodeToolPkgFunctionHookRuntime(value: unknown): ToolPkgFunctionHookRuntime {
@@ -1014,6 +1015,7 @@ export function decodeToolPkgFunctionHookRuntime(value: unknown): ToolPkgFunctio
     id: input['id'] as string,
     function: input['function'] as string,
     functionSource: input['functionSource'] == null ? null : input['functionSource'] as string | null,
+    mode: input['mode'] == null ? null : input['mode'] as string | null,
   };
 }
 
@@ -1023,6 +1025,7 @@ export function encodeToolPkgFunctionHookRuntime(value: ToolPkgFunctionHookRunti
     'id': value.id,
     'function': value.function,
     'functionSource': value.functionSource === null ? null : value.functionSource,
+    'mode': value.mode === null ? null : value.mode,
   };
 }
 
@@ -1204,6 +1207,7 @@ export interface ToolPkgRegisteredFunctionHook {
   readonly id: string;
   readonly function: string;
   readonly functionSource: string | null;
+  readonly mode: string | null;
 }
 
 export function decodeToolPkgRegisteredFunctionHook(value: unknown): ToolPkgRegisteredFunctionHook {
@@ -1212,6 +1216,7 @@ export function decodeToolPkgRegisteredFunctionHook(value: unknown): ToolPkgRegi
     id: input['id'] as string,
     function: input['function'] as string,
     functionSource: input['functionSource'] == null ? null : input['functionSource'] as string | null,
+    mode: input['mode'] == null ? null : input['mode'] as string | null,
   };
 }
 
@@ -1221,6 +1226,7 @@ export function encodeToolPkgRegisteredFunctionHook(value: ToolPkgRegisteredFunc
     'id': value.id,
     'function': value.function,
     'functionSource': value.functionSource === null ? null : value.functionSource,
+    'mode': value.mode === null ? null : value.mode,
   };
 }
 
