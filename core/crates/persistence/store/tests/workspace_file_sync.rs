@@ -1642,6 +1642,34 @@ fn download_plan_reserves_total_budget_before_fetching_many_small_files() {
     assert!(target._node.ops().iter().all(|op| op.operation != "delete"));
 }
 
+/// The displayed quota and the download decision must agree after visual edits.
+#[test]
+fn workspace_usage_tracks_policy_edits_and_blocked_downloads() {
+    use operit_store::FileSyncPolicy::FileSyncPolicy;
+    let source = Node::new();
+    let target = Node::new();
+    let root = "workspaces/project";
+    source.write("workspaces/project/photo.png", b"image");
+    source.workspace().scan().unwrap();
+    let mut policy = FileSyncPolicy { maxTotalBytes: 10, ..Default::default() };
+    policy.save(target.host.as_ref(), root).unwrap();
+    target.write("workspaces/project/text", b"123456");
+    target.write("workspaces/project/build/tmp", b"excluded");
+    target.workspace().scan().unwrap();
+    source.send(&target);
+    target.workspace().subscribe(&[root.to_string()]).unwrap();
+    let usage = target.workspace().syncUsage(root).unwrap();
+    assert_eq!((usage.usedBytes, usage.blockedFiles), (6, 1));
+    policy.maxTotalBytes = 16;
+    policy.save(target.host.as_ref(), root).unwrap();
+    target.workspace().materializeDeferred().unwrap();
+    let usage = target.workspace().syncUsage(root).unwrap();
+    assert_eq!((usage.usedBytes, usage.policy.maxTotalBytes, usage.blockedFiles), (11, 16, 0));
+    policy.ignoreFiles.push("../outside".into());
+    assert!(policy.save(target.host.as_ref(), root).is_err());
+    assert_eq!(FileSyncPolicy::load(target.host.as_ref(), root).unwrap().ignoreFiles, vec![".gitignore"]);
+}
+
 #[test]
 fn download_fetches_source_policy_before_requesting_file_bodies() {
     let source = Node::new();
