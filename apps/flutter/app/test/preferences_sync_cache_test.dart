@@ -77,7 +77,10 @@ void main() {
         expect(await preferences.loadAppLanguage(), language);
         expect(UserPreferencesManager.appLanguage.value, language);
       }
-      expect(bridge.valuesByFile[_languageFile]!['app_language'], 'fr');
+      expect(
+        bridge.valuesByFile[_languageFile]!['app_language'],
+        AppLanguage.values.last.code,
+      );
       await preferences.saveAppLanguage(AppLanguage.system);
       expect(bridge.valuesByFile[_languageFile]!['app_language'], 'system');
       expect(bridge.valuesByFile[_userFile]!['app_language'], 'fr');
@@ -653,7 +656,10 @@ void main() {
         clients: GeneratedCoreProxyClients(bridge),
       );
       final values = <Set<SidebarDirectory>>[];
-      final subscription = preferences.watchDirectoryPins().listen(values.add);
+      final subscription = preferences
+          .watchDirectories()
+          .map((state) => state.pinned)
+          .listen(values.add);
       addTearDown(subscription.cancel);
       await _drainEvents();
       expect(values.single, isEmpty);
