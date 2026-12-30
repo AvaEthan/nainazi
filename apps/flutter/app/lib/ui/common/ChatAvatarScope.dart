@@ -25,6 +25,31 @@ class ChatAvatarProfile {
   /// Applies compensation only to the exact framed portrait used by this reply.
   double aiSize(double size, String? uri) =>
       framedAiAvatarUris.contains(uri) ? size * 1.25 : size;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ChatAvatarProfile &&
+          other.userName == userName &&
+          other.userAvatarUri == userAvatarUri &&
+          other.userFramed == userFramed &&
+          other.previewAiAvatarUri == previewAiAvatarUri &&
+          _setEquals(other.framedAiAvatarUris, framedAiAvatarUris));
+
+  @override
+  int get hashCode => Object.hash(
+        userName,
+        userAvatarUri,
+        userFramed,
+        previewAiAvatarUri,
+        _setHash(framedAiAvatarUris),
+      );
+
+  static bool _setEquals(Set<String> a, Set<String> b) =>
+      a.length == b.length && a.containsAll(b);
+
+  static int _setHash(Set<String> values) =>
+      Object.hashAllUnordered(values);
 }
 
 /// Updates cached transcript rows and the live theme preview when a profile changes.
