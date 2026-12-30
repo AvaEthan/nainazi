@@ -1146,6 +1146,8 @@ pub struct ToolPkgPromptHookEventPayload {
     pub promptFunctionType: Option<String>,
     /// Requests English prompt text from the host pipeline.
     pub useEnglish: Option<bool>,
+    /// Indicates whether this request allows model tools during composition and finalization, including estimates.
+    pub toolsEnabled: Option<bool>,
     /// Contains user input before prompt processing.
     pub rawInput: Option<String>,
     /// Contains user input after the current processing stage.
@@ -1180,6 +1182,8 @@ pub struct ToolPkgToolPromptHookEventPayload {
     pub promptFunctionType: Option<String>,
     /// Requests English prompt text from the host pipeline.
     pub useEnglish: Option<bool>,
+    /// Indicates whether the request allows model tools.
+    pub toolsEnabled: Option<bool>,
     /// Contains user input before prompt processing.
     pub rawInput: Option<String>,
     /// Contains user input after the current processing stage.
@@ -1539,6 +1543,8 @@ pub struct ToolPkgChatInputEventPayload {
     pub attachmentCount: Option<f64>,
     /// Reports whether the chat is processing a request.
     pub isProcessing: Option<bool>,
+    /// Indicates whether model tools are enabled when submission is requested.
+    pub toolsEnabled: Option<bool>,
     /// Identifies the active chat input mode.
     pub inputStyle: Option<ToolPkgChatInputEventPayloadInputStyle>,
     /// Identifies where this value originated.
