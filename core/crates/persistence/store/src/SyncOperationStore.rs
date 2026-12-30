@@ -581,6 +581,8 @@ struct SyncOperationStoreSharedState {
     exportFloors: Mutex<SyncOperationCachedValue<BTreeMap<String, i64>>>,
     localDeviceId: Mutex<SyncOperationCachedValue<Option<String>>>,
     application: Mutex<()>,
+    #[cfg(feature = "full")]
+    retention: Mutex<()>
 }
 
 struct SyncOperationCachedValue<T> {
@@ -1111,6 +1113,12 @@ impl SyncOperationStore {
             ),
         );
         self.decodeOperationPayload(serde_json::from_reader(reader)?)
+    }
+
+    /// Concurrent clock requests share one maintenance pass without queuing behind file I/O.
+    #[cfg(feature = "full")]
+    pub fn tryRetention(&self) -> Option<MutexGuard<'_, ()>> {
+        self.sharedState.retention.try_lock().ok()
     }
 
     /// Serializes receipt and materialization so concurrent peers cannot replay one transaction.

@@ -1,3 +1,4 @@
+pub use crate::Transaction::chat_blocks::ChatSeal;
 use crate::PluginExtensions::{decodePluginExtensions, encodePluginExtensions};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,7 +33,16 @@ pub const CHAT_SYNC_DOMAIN: &str = "chat";
 /// Wire format for chat operations emitted by this store.
 pub const CHAT_SYNC_OPERATION_SCHEMA_VERSION: i32 = 9;
 
-const EXPORT_OPERATIONS_SQL: &str = "SELECT opId, originDeviceId, sequence, domain, entityType, entityId, operation, semantics, createdAt, schemaVersion FROM sync_sql_operations AS original WHERE domain=?1 AND originDeviceId=?2 AND sequence>=?3 AND (semantics!='entity_state' OR NOT EXISTS (SELECT 1 FROM sync_sql_operations AS newer WHERE newer.originDeviceId=original.originDeviceId AND newer.domain=original.domain AND newer.entityType=original.entityType AND newer.entityId=original.entityId AND newer.semantics='entity_state' AND newer.sequence>original.sequence)) ORDER BY sequence LIMIT ?4";
+const EXPORT_OPERATIONS_SQL: &str = "
+    SELECT opId, originDeviceId, sequence, domain, entityType, entityId, operation, semantics, createdAt, schemaVersion
+    FROM _operit_chat_live AS original
+    WHERE domain=?1 AND originDeviceId=?2 AND sequence>=?3
+      AND (semantics!='entity_state' OR NOT EXISTS (
+          SELECT 1 FROM _operit_chat_live AS newer
+          WHERE newer.originDeviceId=original.originDeviceId AND newer.domain=original.domain
+            AND newer.entityType=original.entityType AND newer.entityId=original.entityId
+            AND newer.semantics='entity_state' AND newer.sequence>original.sequence))
+    ORDER BY sequence LIMIT ?4";
 
 const DELETE_CHAT: &str = "chats";
 const DELETE_MESSAGE: &str = "messages";
@@ -109,7 +119,7 @@ impl SqlChatSyncStore {
         prepareChatSchema(database.store())?;
         database.store().transaction(|tx| {
             if tx.queryOne("SELECT 1 FROM _operit_compaction_progress WHERE version=1",vec![])?.is_none() {
-                for row in tx.queryRows("SELECT * FROM sync_sql_operations ORDER BY createdAt,originDeviceId,sequence",vec![])? {
+                for row in tx.queryRows("SELECT * FROM _operit_chat_live ORDER BY createdAt,originDeviceId,sequence",vec![])? {
                     let operation = mapOperationMetadata(&row)?;
                     if let Ok(payload) = readPayload(&mut |sql,params|tx.queryRows(sql,params),&operation.opId) {
                         compactRecord(tx,&operation,payload,&[])?;
@@ -183,11 +193,18 @@ impl SqlChatSyncStore {
             .map_err(SqlChatSyncStoreError::Message)
     }
 
-    /// Seals expired applied originals on the space's designated SQL archive writer.
-    pub fn sealExpiredTransactions(&self, cutoff: i64) -> Result<bool, String> {
-        self.dataset().seal_expired(cutoff,
-            "SELECT opId,originDeviceId,sequence,createdAt FROM sync_sql_operations WHERE createdAt<=?1",
-            "DELETE FROM sync_sql_operations WHERE createdAt<=?1", |_| Ok(None))
+    /// Build immutable carriers before taking the delivery lock. Publication rechecks the live state.
+    pub fn prepareRetention(&self, cutoff: i64) -> Result<Option<ChatSeal<'_>>, String> {
+        ChatSeal::prepare(self.dataset(), cutoff, &self.files)
+    }
+
+    /// Seal directly when the caller owns an isolated chat database.
+    #[cfg(test)]
+    fn sealExpiredTransactions(&self, cutoff: i64) -> Result<bool, String> {
+        match self.prepareRetention(cutoff)? {
+            Some(seal) => seal.commit(),
+            None => Ok(false),
+        }
     }
 
     /// Reads the current restore lineage without reading any conversation records.
@@ -202,6 +219,7 @@ impl SqlChatSyncStore {
             createdAt, originDeviceId: uuid::Uuid::new_v4().to_string(), sequence: 1,
         };
         self.dataset().rebase(restoration, &["sync_sql_versions", "_operit_compaction_scopes"], |tx| {
+            crate::Transaction::chat_blocks::invalidate_restored_index(tx)?;
             tx.execute("DELETE FROM sync_sql_operations", vec![])?;
             Ok(())
         }).map_err(SqlChatSyncStoreError::Message)?;
@@ -210,7 +228,7 @@ impl SqlChatSyncStore {
     }
 
     fn reconcileInitialization(&self, tx: &mut SqliteTransaction<'_>, snapshot: &crate::Transaction::Snapshot, replay: bool) -> Result<(), SqliteStoreError> {
-        let originals = tx.queryRows("SELECT * FROM sync_sql_operations",vec![])?.iter()
+        let originals = tx.queryRows("SELECT * FROM _operit_chat_live",vec![])?.iter()
             .map(mapOperationMetadata).collect::<Result<Vec<_>,_>>()?;
         let originals = crate::Transaction::ordered(originals, |op| &op.opId, crate::Transaction::Revision::fromOperation)
             .map_err(SqliteStoreError::Message)?;
@@ -498,7 +516,7 @@ impl SqlChatSyncStore {
         let mut floors = BTreeMap::new();
         let mut ids = BTreeSet::new();
         for row in self.store.queryRows(
-            "SELECT opId,originDeviceId,sequence FROM sync_sql_operations WHERE domain=?1",
+            "SELECT opId,originDeviceId,sequence FROM _operit_chat_live WHERE domain=?1",
             sqliteParams![CHAT_SYNC_DOMAIN],
         )? {
             let origin: String = row.get(1)?;
@@ -558,7 +576,7 @@ impl SqlChatSyncStore {
         self.dataset().prepare_chat_export(clock).map_err(SqlChatSyncStoreError::Message)?;
         let mut operations = Vec::new();
         for originRow in self.store.queryRows(
-            "SELECT DISTINCT originDeviceId FROM sync_sql_operations WHERE domain=?1",
+            "SELECT DISTINCT originDeviceId FROM _operit_chat_live WHERE domain=?1",
             sqliteParams![CHAT_SYNC_DOMAIN],
         )? {
             let origin: String = originRow.get(0)?;
@@ -675,7 +693,7 @@ impl SqlChatSyncStore {
     ) -> Result<bool, SqliteStoreError> {
         if crate::Transaction::compaction::retired(transaction.raw(),operation)? { return Ok(false); }
         if let Some(row) = transaction.queryOne(
-            "SELECT * FROM sync_sql_operations WHERE opId = ?1", sqliteParams![operation.opId],
+            "SELECT * FROM _operit_chat_live WHERE opId = ?1", sqliteParams![operation.opId],
         )? {
             let mut existing = mapOperationMetadata(&row)?;
             if let Some(reference) = crate::SyncBlobIo::transaction_reference(operation).map_err(SqliteStoreError::Message)? {
@@ -1228,7 +1246,8 @@ pub(crate) fn compactHistoricalDeletions(tx: &mut SqliteTransaction<'_>) -> Resu
         return Ok(());
     }
     for row in tx.queryRows("SELECT o.* FROM (SELECT DISTINCT opId FROM sync_sql_deletions) d
-        JOIN sync_sql_operations o ON o.opId=d.opId WHERE o.semantics='transaction'", vec![])? {
+        JOIN sync_sql_operations o ON o.opId=d.opId WHERE o.semantics='transaction'
+        AND NOT EXISTS(SELECT 1 FROM _operit_compacted WHERE id=o.opId AND retired=1)", vec![])? {
         let operation = mapOperationMetadata(&row)?;
         let deletions = readDeletions(&mut |sql,params|tx.queryRows(sql,params), &operation.opId)?;
         compactDeletions(tx, &operation, &deletions)?;
