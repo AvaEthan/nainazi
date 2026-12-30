@@ -1,0 +1,46 @@
+name: Sync Lock & Offload Tests
+
+on:
+  push:
+    branches:
+      - fix/host-pool-and-sync-lock
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-lock-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN_VERSION: 1.95.0
+
+jobs:
+  rust-tests:
+    name: Scheduler, codegen and proxy sync-offload tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+          shared-key: sync-lock-tests-core
+      - name: Prepare bundled models.dev catalog
+        run: python3 tools/build_scripts/models_dev_bundle.py
+      - name: Host native scheduler tests
+        run: |
+          cargo test --target-dir /tmp/cargo-scheduler --manifest-path hosts/common/operit-host-native-scheduler/Cargo.toml --lib -- --test-threads=1
+      - name: Proxy rust-codegen tests
+        run: |
+          RUSTFLAGS="-Awarnings" cargo test --locked --target-dir /tmp/cargo-codegen --manifest-path core/Cargo.toml -p operit-proxy-rust-codegen
+      - name: LocalCoreProxy sync offload regression test
+        run: |
+          RUSTFLAGS="-Awarnings" cargo test --locked --target-dir /tmp/cargo-proxy --manifest-path core/Cargo.toml -p operit-proxy-local --test sync_dispatch_offload_test -- --nocapture

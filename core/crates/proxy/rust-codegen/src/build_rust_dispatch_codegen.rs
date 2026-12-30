@@ -257,7 +257,8 @@ pub(crate) fn render_core_proxy_dispatch(objects: &[SourceObject]) -> String {
     output.push_str(
         "        operit_host_api::HostRuntimeTaskSchedulerHost::scheduleHostRuntimeAsyncTask(\n",
     );
-    output.push_str("            operit_host_api::HostManager::defaultHostRuntimeTaskSchedulerHost().as_ref(),\n");
+    output.push_str("            proxy.hostManager().hostRuntimeTaskSchedulerHost.as_deref()
+                .unwrap_or_else(|| operit_host_api::HostManager::defaultHostRuntimeTaskSchedulerHost().as_ref()),\n");
     output.push_str("            \"core-proxy-command\",\n");
     output.push_str("            Box::new(move || Box::pin(async move {\n");
     output.push_str("                let mut application = operit_host_api::tracked_lock!(\"application\", application).sharedCoreCommandRuntime();\n");
@@ -276,10 +277,12 @@ pub(crate) fn render_core_proxy_dispatch(objects: &[SourceObject]) -> String {
         .iter()
         .find(|object| object.access == ObjectAccess::Application && object.has_call_dispatch())
     {
-        // Sync reads use shared services. Never hold the application lock while waiting
-        // for the chat database or preparing an outgoing transaction page.
+        // Heavy synchronous sync reads and maintenance share live services instead of
+        // taking the global application lock, and execute on the host's dedicated
+        // synchronous thread pool rather than blocking an async LocalSet worker.
         output.push_str(&format!(
-            "    if request.target == {:?} && matches!(request.methodName.as_str(), \"syncClockDigest\" | \"syncOperationsSince\" | \"syncBlobExists\" | \"syncBlobOffsets\") {{\n        let mut storage = proxy.applicationServices.sharedCoreCommandRuntime();\n        return {};\n    }}\n",
+            "    #[cfg(not(target_arch = \"wasm32\"))]\n    if request.target == {:?} && matches!(request.methodName.as_str(), \"syncClock\" | \"syncClockDigest\" | \"syncOperationsSince\" | \"syncBlobExists\" | \"syncBlobOffsets\" | \"syncReadBlobChunk\") {{\n        let __core_application = proxy.applicationServices.clone();\n        let (__core_sender, __core_receiver) = tokio::sync::oneshot::channel();\n        if let Err(error) = operit_host_api::HostRuntimeTaskSchedulerHost::scheduleHostRuntimeTask(\n            proxy.hostManager().hostRuntimeTaskSchedulerHost.as_deref()
+                .unwrap_or_else(|| operit_host_api::HostManager::defaultHostRuntimeTaskSchedulerHost().as_ref()),\n            \"core-proxy-sync-storage\",\n            Box::new(move || {{\n                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\n                    let mut storage = __core_application.sharedCoreCommandRuntime();\n                    {}\n                }})).unwrap_or_else(|_| Err(operit_link::CoreLinkError::internal(\"Sync storage dispatch panicked\".to_string())));\n                let _ = __core_sender.send(result);\n            }}),\n        ) {{\n            return Err(operit_link::CoreLinkError::internal(error.to_string()));\n        }}\n        return __core_receiver.await.map_err(|error| operit_link::CoreLinkError::internal(format!(\"Sync storage task stopped: {{error}}\")))?;\n    }}\n",
             application.object_id,
             render_shared_sync_call_expression(application, "&mut storage")
         ));

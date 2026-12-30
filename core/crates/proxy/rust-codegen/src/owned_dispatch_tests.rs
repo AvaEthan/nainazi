@@ -176,3 +176,47 @@ fn generated_capture_releases_lock_and_owns_operation_lifetime() {
     assert_eq!(resolved.parent(), Some(temp.as_path()));
     std::fs::remove_dir_all(resolved).unwrap();
 }
+
+/// Heavy synchronous sync methods bypass the application lock and offload to the host sync pool.
+#[test]
+fn sync_storage_methods_bypass_application_lock_and_offload() {
+    let mut application = fixture_object();
+    application.access = ObjectAccess::Application;
+    application.schema_key = "application".into();
+    application.dispatch_name = "application".into();
+    application.object_id = "core/application".into();
+    for (name, method_type) in [
+        ("syncClock", false),
+        ("syncClockDigest", false),
+        ("syncOperationsSince", false),
+        ("syncBlobExists", false),
+        ("syncBlobOffsets", false),
+        ("syncReadBlobChunk", false),
+        ("syncApplyOperations", true),
+    ] {
+        application.methods.push(SourceMethod {
+            name: name.into(),
+            sdk_exposed: false,
+            args: vec![],
+            rust_return_type: "Result<String, String>".into(),
+            is_async: false,
+            returns_owned_future: false,
+            cfg_attrs: vec![],
+            doc_lines: vec![],
+            protocol: MethodProtocol::Call(if method_type {
+                CallProtocol::ResultUnit { error_type: "String".into() }
+            } else {
+                CallProtocol::ResultValue { value_type: "serde_json::Value".into(), error_type: "String".into() }
+            }),
+        });
+    }
+    let source = render_core_proxy_dispatch(&[application]);
+    assert!(source.contains("\"syncClock\" | \"syncClockDigest\" | \"syncOperationsSince\" | \"syncBlobExists\" | \"syncBlobOffsets\" | \"syncReadBlobChunk\""));
+    assert!(source.contains("let __core_application = proxy.applicationServices.clone();"));
+    assert!(source.contains("\"core-proxy-sync-storage\""));
+    assert!(source.contains("scheduleHostRuntimeTask("));
+    assert!(source.contains("generated_dispatch_application_call_sync(&mut storage, request)"));
+    let heavy = source.split("\"core-proxy-sync-storage\"").next().unwrap().rsplit("if request.target").next().unwrap();
+    assert!(!heavy.contains("tracked_lock!(\"application\", proxy.application)"), "offloaded sync storage branch must not take proxy.application: {heavy}");
+    assert!(source.contains("let mut application = operit_host_api::tracked_lock!(\"application\", proxy.application);"));
+}

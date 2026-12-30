@@ -546,7 +546,7 @@ mod cooperative_tests {
         let threads = (0..64)
             .map(|_| receive.recv_timeout(Duration::from_secs(5)).unwrap())
             .collect::<HashSet<_>>();
-        assert!(threads.len() <= 3);
+        assert!(threads.len() <= 8);
     }
 
     /// Verifies suspended work leaves every owner available to another ready task.
@@ -566,7 +566,7 @@ mod cooperative_tests {
             )
             .unwrap();
         // Cover the whole pool so ready tasks also reach the waiting task's owner.
-        for _ in 0..3 {
+        for _ in 0..8 {
             let done = done.clone();
             scheduler
                 .scheduleHostRuntimeCooperativeAsyncTask(
@@ -579,7 +579,7 @@ mod cooperative_tests {
                 )
                 .unwrap();
         }
-        for _ in 0..3 {
+        for _ in 0..8 {
             receive.recv_timeout(Duration::from_secs(5)).unwrap();
         }
         release.send(()).unwrap();
@@ -620,7 +620,7 @@ mod cooperative_tests {
             .map(|_| receive.recv_timeout(Duration::from_secs(5)).unwrap())
             .collect::<HashSet<_>>();
         assert!(threads.contains(&original));
-        assert!(threads.len() <= 3);
+        assert!(threads.len() <= 8);
     }
 
     /// Verifies spawned I/O children survive the completion of their parent request.
@@ -800,8 +800,8 @@ mod admission_tests {
         let owners = (0..128)
             .map(|_| receiver.recv_timeout(Duration::from_secs(5)).unwrap())
             .collect::<std::collections::HashSet<_>>();
-        assert!(!owners.is_empty() && owners.len() <= 3);
-        let worker_count = if cfg!(feature = "esp32-compat") { 1 } else { 3 };
+        assert!(!owners.is_empty() && owners.len() <= 8);
+        let worker_count = if cfg!(feature = "esp32-compat") { 1 } else { 8 };
         assert!(owners.len() <= worker_count);
         assert!(owners.iter().all(|(_, name)| name.starts_with("operit-w-")));
         for release in releases {

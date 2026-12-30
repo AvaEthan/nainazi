@@ -12,7 +12,7 @@ use std::{
 use tokio::sync::{watch, Notify};
 
 pub(crate) const MAX_HOST_WORKERS: usize = 36;
-pub(crate) const MAX_BLOCKING_HELPERS: usize = 2;
+pub(crate) const MAX_BLOCKING_HELPERS: usize = 8;
 const TASK_CAPACITY: usize = 4096;
 const IDLE_WORKER_MS: u64 = 30_000;
 
@@ -31,7 +31,7 @@ impl ExecutionClass {
     /// Reserves dependency progress inside the single global thread ceiling.
     fn limit(self) -> usize {
         match self {
-            Self::Cooperative => 3,
+            Self::Cooperative => 8,
             Self::Blocking => 8,
             Self::Affine | Self::Dependency => 4,
             Self::Service => 16,
