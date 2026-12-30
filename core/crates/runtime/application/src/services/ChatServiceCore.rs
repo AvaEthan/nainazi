@@ -4275,7 +4275,7 @@ mod pending_queue_attachment_tests {
         hosts.runtimeSqliteHost = Some(storage);
         let app = OperitApplication::newWithContext(hosts);
         ToolPkgChatInputHookBridge::register(app.toolPkgBridgeRuntime.clone());
-        let readiness = app.packageManager().load_full().packageRegistryReadiness();
+        let readiness = app.packageManager().lock().unwrap().packageRegistryReadiness();
         assert!(readiness.claim_initial_load().unwrap());
         let mut holder = app.chatRuntimeHolder.lock().await;
         let core = holder.getCore(ChatRuntimeSlot::MAIN);
