@@ -1,7 +1,7 @@
 #![allow(non_snake_case)]
 
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -1311,27 +1311,46 @@ impl Stream for RuntimeHostInteractionEventStream {
                 broker.systemCollectors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 SystemCollector(&broker.systemCollectors)
             });
-            let mut delivered = BTreeSet::<String>::new();
+            let mut delivered = BTreeMap::<String, bool>::new();
             loop {
-                // Register before scanning: notify_waiters does not retain a
-                // notification emitted between the scan and the first poll.
+                // Register before scanning so an intervening withdrawal wakes this collector.
                 let mut changed = Box::pin(broker.asyncChanged.notified());
                 changed.as_mut().enable();
-                let next = broker
-                    .state
-                    .lock()
-                    .expect("host interaction mutex poisoned")
-                    .pending
-                    .values()
-                    .filter(|pending| {
-                        !delivered.contains(&pending.request.requestId)
-                            && self.matchesPending(pending)
-                    })
-                    .min_by_key(|pending| pending.sequence)
-                    .map(|pending| pending.request.clone());
+                let mut dismissals = Vec::new();
+                let next = {
+                    let state = broker
+                        .state
+                        .lock()
+                        .expect("host interaction mutex poisoned");
+                    delivered.retain(|id, is_input| {
+                        if state.pending.contains_key(id) {
+                            return true;
+                        }
+                        // A dismissal ends the original request and needs no separate reply.
+                        if *is_input {
+                            dismissals.push(id.clone());
+                        }
+                        false
+                    });
+                    state.pending.values()
+                        .filter(|p| !delivered.contains_key(&p.request.requestId) && self.matchesPending(p))
+                        .min_by_key(|p| p.sequence)
+                        .map(|pending| pending.request.clone())
+                };
+                for id in dismissals {
+                    let mut dismissal = RuntimeHostInteractionRequest::systemOperation(
+                        RuntimeHostInteractionSystemOperationPayload {
+                            operation: "dismiss_input".into(), paramsJson: "{}".into(),
+                        },
+                    );
+                    dismissal.requestId = id;
+                    collector(dismissal);
+                }
                 match next {
                     Some(request) => {
-                        delivered.insert(request.requestId.clone());
+                        let isInput = request.systemOperation.as_ref()
+                            .is_some_and(|payload| payload.operation == "request_input");
+                        delivered.insert(request.requestId.clone(), isInput);
                         collector(request);
                     }
                     None => changed.await,
@@ -1925,6 +1944,33 @@ mod tests {
         response.systemOperation = Some(RuntimeHostInteractionSystemOperationResponse { resultJson: "{\"success\":true}".into() });
         first.respond(&id, response).unwrap();
         assert_eq!(waiting.await.unwrap().systemOperation.unwrap().resultJson, "{\"success\":true}");
+    }
+
+    /// A dropped tool must dismiss its own prompt without creating another pending request.
+    #[tokio::test]
+    async fn withdrawnInputDismissesOnlyItsOwnDialog() {
+        let broker = Arc::new(RuntimeHostInteractionBroker::default());
+        let mut stream = RuntimeHostInteractionEventStream {
+            broker: broker.clone(), kinds: vec![RuntimeHostInteractionKind::SystemOperation],
+        };
+        let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut collect = |event| send.send(event).unwrap();
+        let mut listening = stream.collect(&mut collect);
+        let request = RuntimeHostInteractionRequest::systemOperation(
+            RuntimeHostInteractionSystemOperationPayload {
+                operation: "request_input".into(), paramsJson: "{}".into(),
+            },
+        );
+        let requestId = request.requestId.clone();
+        broker.publish(RuntimeHostInteractionTarget::OwnerHost, request);
+        assert!(futures_util::poll!(listening.as_mut()).is_pending());
+        assert_eq!(events.try_recv().unwrap().requestId, requestId);
+        drop(PendingAsyncInteraction { broker: &broker, requestId: requestId.clone() });
+        assert!(futures_util::poll!(listening.as_mut()).is_pending());
+        let dismissal = events.try_recv().unwrap();
+        assert_eq!(dismissal.requestId, requestId);
+        assert_eq!(dismissal.systemOperation.unwrap().operation, "dismiss_input");
+        assert!(broker.state.lock().unwrap().pending.is_empty());
     }
 
     /// A held owner reply leaves the same executor free to complete another request.
