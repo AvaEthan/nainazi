@@ -2331,7 +2331,7 @@ impl ModelConfigManager {
 mod tests {
     use super::{FunctionalConfigManager, ModelConfigError, ModelConfigManager};
     use operit_host_api::{HostError, HostResult, RuntimeStorageEntry, RuntimeStorageHost};
-    use operit_model::ModelConfigData::{ApiProviderType, ModelConfigDefaults};
+    use operit_model::ModelConfigData::{ApiProviderType, ModelConfigDefaults, ProviderProfile};
     use operit_store::RuntimeStorageHost::setDefaultRuntimeStorageHost;
     use operit_util::RuntimeStorageLayout::WORKSPACE_DIR_PATH;
 

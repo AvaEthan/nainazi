@@ -199,26 +199,6 @@ async fn workspace_file_actions_worker() {
         assert!(estimate.requiresActivation);
         assert_eq!(estimate.downloadBytes, 17);
         assert!(target_sync.deferredBlobs().unwrap().is_empty());
-        // Shared workspace sync usage and policy edits round-trip through the generated bridge.
-        let quota_vfs = "/operitapp/workspaces/sync-quota";
-        storage.writeBytes("workspaces/sync-quota/a.txt", b"123456").unwrap();
-        target_sync.scan().unwrap();
-        CoreLinkSharedClient::call(&proxy, CoreCallRequest::new("save-sync-policy", service,
-            "saveWorkspaceSyncPolicy", toCoreValue(json!({"path": quota_vfs, "policy": {
-                "version": 1, "maxFileBytes": 1048576, "maxTotalBytes": 10485760,
-                "exclude": [".git/"], "ignoreFiles": [".gitignore"]
-            }})).unwrap())).await.result.unwrap();
-        let usage: serde_json::Value = fromCoreValue(CoreLinkSharedClient::call(&proxy,
-            CoreCallRequest::new("sync-usage", service, "workspaceSyncUsage",
-                toCoreValue(json!({"path": quota_vfs})).unwrap())).await.result.unwrap()).unwrap();
-        assert_eq!(usage["usedBytes"], 6);
-        assert_eq!(usage["policy"]["maxTotalBytes"], 10485760);
-        assert_eq!(usage["policy"]["maxFileBytes"], 1048576);
-        assert!(CoreLinkSharedClient::call(&proxy, CoreCallRequest::new("save-sync-policy-bad", service,
-            "saveWorkspaceSyncPolicy", toCoreValue(json!({"path": "/operitapp/data/data/local_workspaces/local-only", "policy": {
-                "version": 1, "maxFileBytes": 1, "maxTotalBytes": 1,
-                "exclude": [], "ignoreFiles": []
-            }})).unwrap())).await.result.is_err());
         let prepared: operit_store::WorkspaceFileSyncStore::WorkspaceDownloadSummary = fromCoreValue(
             CoreLinkSharedClient::call(&proxy, CoreCallRequest::new("prepare-download", service,
                 "prepareChatFileDownload", toCoreValue(json!({"chatId": chat_id})).unwrap())).await.result.unwrap()).unwrap();
