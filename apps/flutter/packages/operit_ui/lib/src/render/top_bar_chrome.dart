@@ -84,6 +84,12 @@ class ThemeTopBarChrome extends StatelessWidget {
   /// Shared vertical geometry for the app bar and desktop sidebar headers.
   static const double toolbarHeight = 64;
 
+  /// Keeps adjacent workspace and plugin actions evenly sized.
+  static const Size actionSize = Size(36, 48);
+
+  /// Insets the last icon by 4 dp without shrinking its tap target.
+  static const trailingIconPadding = EdgeInsetsDirectional.only(end: 8);
+
   final Widget title;
   final IconData? navigationIcon;
   final String? navigationTooltip;
@@ -148,8 +154,10 @@ class ThemeWorkspaceTopBarButton extends StatelessWidget {
     required this.hasBoundWorkspace,
     required this.onPressed,
     required this.tooltip,
+    this.iconPadding = EdgeInsets.zero,
   });
 
+  final EdgeInsetsGeometry iconPadding;
   final bool open;
   final bool hasBoundWorkspace;
   final VoidCallback onPressed;
@@ -178,6 +186,7 @@ class ThemeWorkspaceTopBarButton extends StatelessWidget {
         width: 48,
         height: 48,
         child: IconButton(
+          padding: iconPadding,
           onPressed: onPressed,
           icon: SvgPicture.string(
             open ? _workspaceOpenSvg : _workspaceClosedSvg,
