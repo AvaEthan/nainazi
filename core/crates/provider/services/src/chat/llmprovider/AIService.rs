@@ -112,8 +112,8 @@ pub enum AiServiceError {
     ProviderNotImplemented(String),
     #[error("request cancelled")]
     RequestCancelled,
-    #[error("AI first output timed out after 120 seconds")]
-    FirstOutputTimeout,
+    #[error("AI first output timed out after {seconds} seconds")]
+    FirstOutputTimeout { seconds: u32 },
     #[error("model response stalled without data")]
     StreamStalled,
     #[error("connection failed: {0}")]
@@ -202,8 +202,8 @@ pub fn ensure_response_completed(stream: &dyn AiResponseStream) -> Result<(), Ai
 
 /// Converts provider errors into user-facing retry status text.
 pub fn retry_error_text(error: &AiServiceError) -> String {
-    if matches!(error, AiServiceError::FirstOutputTimeout) {
-        return "AI 首字等待超过 120 秒".to_string();
+    if let AiServiceError::FirstOutputTimeout { seconds } = error {
+        return format!("AI 首字等待超过 {seconds} 秒");
     }
     if matches!(error, AiServiceError::StreamStalled) {
         return "连接停滞（长时间无数据），可能已中断".to_string();
@@ -255,6 +255,9 @@ pub fn retry_message(error_text: &str, retry_number: i32) -> String {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 pub trait AIService: Send + Sync {
+    /// Configures built-in HTTP providers; local and plugin services own their transport.
+    fn set_http_options(&mut self, _options: operit_model::ModelConfigData::ProviderHttpOptions) {}
+
     /// Returns only provider-reported usage for this request, independently of live estimates.
     fn reported_token_usage(&self) -> Option<ProviderUsageSnapshot> {
         None

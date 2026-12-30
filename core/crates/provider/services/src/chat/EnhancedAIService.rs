@@ -3754,6 +3754,7 @@ mod model_identity_tests {
             currentKeyIndex: 0,
             keyRotationMode: "ROUND_ROBIN".into(),
             customHeaders: "{}".into(),
+            httpOptions: Default::default(),
             requestLimitPerMinute: 0,
             maxConcurrentRequests: 0,
             pricing: None,

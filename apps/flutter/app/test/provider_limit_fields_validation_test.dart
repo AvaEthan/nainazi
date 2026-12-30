@@ -270,6 +270,15 @@ void main() {
           l10n.settingsModelMaxConcurrent,
         ),
       );
+      final firstOutputTimeoutField = find.widgetWithText(
+        TextFormField,
+        l10n.settingsModelFirstOutputTimeout,
+      );
+      expect(firstOutputTimeoutField, findsOneWidget);
+      expect(
+        tester.widget<TextFormField>(firstOutputTimeoutField).controller!.text,
+        isEmpty,
+      );
       final saveButton = find.descendant(
         of: dialog,
         matching: find.text(l10n.save),
@@ -278,6 +287,7 @@ void main() {
       // Hardware-keyboard text must not reach int.parse in the save callback.
       await tester.enterText(limitField, 'abc');
       await tester.enterText(concurrentField, '1.5');
+      await tester.enterText(firstOutputTimeoutField, '-1');
       await tester.ensureVisible(saveButton);
       await tester.tap(saveButton);
       await tester.pump();
@@ -286,7 +296,7 @@ void main() {
       expect(dialog, findsOneWidget);
       expect(
         find.text(l10n.settingsModelProviderInvalidNumber),
-        findsNWidgets(2),
+        findsNWidgets(3),
       );
       expect(
         tester.widget<TextFormField>(concurrentField).controller!.text,
@@ -307,6 +317,7 @@ void main() {
       // A valid draft reaches Core with integer fields and can also be saved.
       await tester.enterText(limitField, '12');
       await tester.enterText(concurrentField, '3');
+      await tester.enterText(firstOutputTimeoutField, '240');
       FocusManager.instance.primaryFocus?.unfocus();
       await tester.pumpAndSettle();
       await tester.ensureVisible(testButton);
@@ -323,9 +334,15 @@ void main() {
       expect(bridge.savedProvider, isNotNull);
       expect(bridge.savedProvider!.requestLimitPerMinute, 12);
       expect(bridge.savedProvider!.maxConcurrentRequests, 3);
+      for (final profile in [bridge.testedProvider!, bridge.savedProvider!]) {
+        expect(profile.httpOptions.firstOutputTimeoutSeconds, 240);
+      }
     },
   );
+
+
 }
+
 
 class _ProviderLimitBridge extends OperitRuntimeBridge {
   core.ProviderProfile? savedProvider;
@@ -426,6 +443,7 @@ class _ProviderLimitBridge extends OperitRuntimeBridge {
     currentKeyIndex: 0,
     keyRotationMode: 'ROUND_ROBIN',
     customHeaders: '{}',
+    httpOptions: const core.ProviderHttpOptions(),
     requestLimitPerMinute: 0,
     maxConcurrentRequests: 1,
 
@@ -447,6 +465,7 @@ class _ProviderLimitBridge extends OperitRuntimeBridge {
     currentKeyIndex: 0,
     keyRotationMode: provider.keyRotationMode,
     customHeaders: '{}',
+    httpOptions: const core.ProviderHttpOptions(),
     requestLimitPerMinute: 0,
     maxConcurrentRequests: 1,
 

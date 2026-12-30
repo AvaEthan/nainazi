@@ -250,6 +250,7 @@ fn factory_forwards_one_hour_setting_for_official_and_generic_claude() {
             currentKeyIndex: 0,
             keyRotationMode: "ROUND_ROBIN".into(),
             customHeaders: "{}".into(),
+            httpOptions: Default::default(),
             requestLimitPerMinute: 0,
             maxConcurrentRequests: 0,
             pricing: None,

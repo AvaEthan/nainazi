@@ -1032,7 +1032,7 @@ impl MessageCoordinationDelegate {
             AiServiceError::ContextLimit(_) => error.to_string(),
             AiServiceError::EmptySummary(model) => format!("chat.summary.empty:{model}"),
             AiServiceError::ConnectionFailed(_) => "chat.summary.connection".into(),
-            AiServiceError::FirstOutputTimeout => "chat.summary.timeout".into(),
+            AiServiceError::FirstOutputTimeout { .. } => "chat.summary.timeout".into(),
             AiServiceError::RequestCancelled => "chat.summary.cancelled".into(),
             _ => "chat.summary.failed".into(),
         }

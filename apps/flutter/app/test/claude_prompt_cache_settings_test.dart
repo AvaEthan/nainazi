@@ -243,6 +243,7 @@ class _ClaudeSettingsBridge extends OperitRuntimeBridge {
     currentKeyIndex: 0,
     keyRotationMode: 'ROUND_ROBIN',
     customHeaders: '{}',
+    httpOptions: const core.ProviderHttpOptions(),
     requestLimitPerMinute: 0,
     maxConcurrentRequests: 1,
 
@@ -264,6 +265,7 @@ class _ClaudeSettingsBridge extends OperitRuntimeBridge {
     currentKeyIndex: 0,
     keyRotationMode: provider.keyRotationMode,
     customHeaders: '{}',
+    httpOptions: const core.ProviderHttpOptions(),
     requestLimitPerMinute: 0,
     maxConcurrentRequests: 1,
 

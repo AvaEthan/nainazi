@@ -104,6 +104,7 @@ impl RequestTokenInput {
 pub struct OpenAIProvider {
     pub api_endpoint: String,
     pub key_getter: KeyGetter,
+    pub http_options: operit_model::ModelConfigData::ProviderHttpOptions,
 
     pub model_name: String,
     pub provider_type: String,
@@ -262,6 +263,7 @@ impl OpenAIProvider {
         Self {
             api_endpoint,
             key_getter,
+            http_options: Default::default(),
             model_name,
             provider_type,
             supports_vision: false,
@@ -320,6 +322,7 @@ impl OpenAIProvider {
         Self {
             api_endpoint,
             key_getter,
+            http_options: Default::default(),
             model_name,
             provider_type,
             supports_vision,
@@ -422,10 +425,15 @@ impl OpenAIProvider {
         state.reportedUsage = Some(reported);
     }
 
-    /// Every protocol shares the first-output deadline; a byte-level watchdog
-    /// after the headers keeps buffering relays and slow models safe from it.
+    /// Local default keeps every protocol on the 120s first-output deadline with the
+    /// byte-level watchdog after headers. An explicit profile value overrides the
+    /// wait (`Some(0)` disables the first-output timer; `None` keeps the local default).
     fn first_output_deadline(&self) -> FirstOutputDeadline {
-        FirstOutputDeadline::default()
+        match self.http_options.firstOutputTimeoutSeconds {
+            Some(0) => FirstOutputDeadline::new(None),
+            Some(seconds) => FirstOutputDeadline::new(Some(seconds)),
+            None => FirstOutputDeadline::default(),
+        }
     }
 
     /// Preserves the previous attempt's measurements before the provider retry loop continues.
@@ -2025,6 +2033,11 @@ impl OpenAIProvider {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl AIService for OpenAIProvider {
+    /// Applies the profile HTTP settings to model requests.
+    fn set_http_options(&mut self, options: operit_model::ModelConfigData::ProviderHttpOptions) {
+        self.http_options = options;
+    }
+
     /// Includes reported failed attempts while identifying sends whose usage is unknown.
     fn reported_token_usage(&self) -> Option<ProviderUsageSnapshot> {
         let state = self.state.lock().expect("OpenAIProvider state mutex poisoned");

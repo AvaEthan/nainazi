@@ -33,6 +33,7 @@ use operit_util::TokenCacheManager::TokenCacheManager;
 pub struct ClaudeProvider {
     pub api_endpoint: String,
     pub key_getter: KeyGetter,
+    http_options: operit_model::ModelConfigData::ProviderHttpOptions,
 
     pub model_name: String,
     pub provider_type: String,
@@ -166,6 +167,7 @@ impl ClaudeProvider {
         Self {
             api_endpoint,
             key_getter,
+            http_options: Default::default(),
             model_name,
             provider_type,
             enable_tool_call,
@@ -678,6 +680,11 @@ impl ClaudeProvider {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl AIService for ClaudeProvider {
+    /// Applies the profile HTTP settings to model requests.
+    fn set_http_options(&mut self, options: operit_model::ModelConfigData::ProviderHttpOptions) {
+        self.http_options = options;
+    }
+
     /// Returns the accumulated server report, with missing fields left unknown.
     fn reported_token_usage(&self) -> Option<operit_model::ProviderUsageSnapshot::ProviderUsageSnapshot> {
         self.state.lock().expect("ClaudeProvider state mutex poisoned").reportedUsage.clone()
@@ -788,7 +795,7 @@ impl ClaudeProvider {
         loop {
             self.reset_token_counts();
             let request_body = self.create_request_body(&request)?;
-            let first_output = FirstOutputDeadline::default();
+            let first_output = FirstOutputDeadline::new(self.first_output_seconds());
             let result = first_output
                 .run(async {
                     let response = self
@@ -844,7 +851,7 @@ impl ClaudeProvider {
         let mut retryCount = 0;
         loop {
             let request_body = self.create_request_body(&request)?;
-            let first_output = FirstOutputDeadline::default();
+            let first_output = FirstOutputDeadline::new(self.first_output_seconds());
             let result = first_output
                 .run(async {
                     let response = self
@@ -891,6 +898,15 @@ impl ClaudeProvider {
             };
             let _ = token_counts;
             return Ok(response_stream_from_events(self.parse_anthropic_non_streaming(&json_response)?));
+        }
+    }
+
+    /// Resolves the first-output timeout: explicit positive seconds override, `Some(0)` disables it.
+    fn first_output_seconds(&self) -> Option<u32> {
+        match self.http_options.firstOutputTimeoutSeconds {
+            Some(0) => None,
+            Some(seconds) => Some(seconds),
+            None => Some(FirstOutputDeadline::DEFAULT_SECONDS),
         }
     }
 

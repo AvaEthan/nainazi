@@ -1411,6 +1411,7 @@ impl ModelConfigManager {
             "apiKeyPool": keys,
             "keyRotationMode": provider.keyRotationMode,
             "customHeaders": provider.customHeaders,
+            "httpOptions": provider.httpOptions,
             "requestLimitPerMinute": provider.requestLimitPerMinute,
             "maxConcurrentRequests": provider.maxConcurrentRequests,
             "modelId": model.id,
@@ -1677,6 +1678,7 @@ impl ModelConfigManager {
             currentKeyIndex: provider.currentKeyIndex,
             keyRotationMode: provider.keyRotationMode.clone(),
             customHeaders: provider.customHeaders.clone(),
+            httpOptions: provider.httpOptions.clone(),
             requestLimitPerMinute: provider.requestLimitPerMinute,
             maxConcurrentRequests: provider.maxConcurrentRequests,
             pricing,
@@ -2892,6 +2894,66 @@ mod tests {
             let providers = manager.getProviderProfiles().expect("provider profiles");
             assert!(providers.iter().any(|provider| provider.id == provider_id));
         });
+        fs::remove_dir_all(root).expect("remove model config test root");
+    }
+
+    /// Customization regression: `firstOutputTimeoutSeconds` must never be accompanied
+    /// by the upstream concurrency reset migration (`maxConcurrentRequests` 1 -> 0).
+    #[test]
+    fn first_output_timeout_preserves_provider_concurrency_and_legacy_profiles() {
+        let legacy: ProviderProfile = serde_json::from_value(serde_json::json!({
+            "id": "legacy",
+            "name": "Legacy",
+            "providerTypeId": "OPENAI_GENERIC",
+            "providerType": "OPENAI_GENERIC",
+            "endpoint": "https://example.test/v1",
+            "apiKey": "",
+            "useMultipleApiKeys": false,
+            "apiKeyPool": [],
+            "currentKeyIndex": 0,
+            "keyRotationMode": "STICKY_FAILOVER",
+            "customHeaders": "{}",
+            "requestLimitPerMinute": 0,
+            "maxConcurrentRequests": 1,
+            "anthropicPromptCachePolicy": "FiveMinutes",
+            "models": []
+        })).expect("legacy provider without httpOptions deserializes");
+        assert_eq!(legacy.maxConcurrentRequests, 1);
+        assert_eq!(legacy.httpOptions.firstOutputTimeoutSeconds, None);
+
+        let mut configured = legacy.clone();
+        configured.httpOptions.firstOutputTimeoutSeconds = Some(45);
+        let roundtrip: ProviderProfile = serde_json::from_value(
+            serde_json::to_value(&configured).unwrap()
+        ).unwrap();
+        assert_eq!(roundtrip.httpOptions.firstOutputTimeoutSeconds, Some(45));
+        assert_eq!(roundtrip.maxConcurrentRequests, 1);
+
+        let root = unique_test_root("first_output_timeout_no_concurrency_reset");
+        setup_test_runtime(root.clone());
+        {
+            let storage = operit_store::RuntimeStorageHost::defaultRuntimeStorageHost();
+            let manager = ModelConfigManager::withStorage(storage.clone());
+            let mut draft = ProviderProfile::new(
+                "concurrency-guard".into(),
+                "Guard".into(),
+                ApiProviderType::OPENAI_GENERIC,
+                "https://example.test/v1".into(),
+            );
+            draft.maxConcurrentRequests = 1;
+            draft.httpOptions.firstOutputTimeoutSeconds = Some(33);
+            let created = manager.createProviderProfile(draft).expect("create provider");
+            assert_eq!(created.maxConcurrentRequests, 1);
+            let mut updated = created.clone();
+            updated.maxConcurrentRequests = 1;
+            updated.httpOptions.firstOutputTimeoutSeconds = Some(77);
+            manager.updateProviderProfile(updated).expect("update provider");
+            // Re-opening the manager must not run any concurrency reset migration.
+            let reloaded = ModelConfigManager::withStorage(storage)
+                .getProviderProfile(&created.id).expect("reload provider");
+            assert_eq!(reloaded.maxConcurrentRequests, 1);
+            assert_eq!(reloaded.httpOptions.firstOutputTimeoutSeconds, Some(77));
+        }
         fs::remove_dir_all(root).expect("remove model config test root");
     }
 

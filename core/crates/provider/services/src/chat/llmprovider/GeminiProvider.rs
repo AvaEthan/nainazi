@@ -36,6 +36,7 @@ use operit_util::ChatMarkupRegex::{attr_value, tag_ranges, ChatMarkupRegex};
 pub struct GeminiProvider {
     pub api_endpoint: String,
     pub key_getter: KeyGetter,
+    http_options: operit_model::ModelConfigData::ProviderHttpOptions,
 
     pub model_name: String,
     pub provider_type: String,
@@ -99,6 +100,7 @@ impl GeminiProvider {
         Self {
             api_endpoint,
             key_getter,
+            http_options: Default::default(),
             model_name,
             provider_type,
             custom_headers,
@@ -502,7 +504,7 @@ impl GeminiProvider {
         let mut retryCount = 0;
         loop {
             let request_body = self.create_request_body(&request)?;
-            let first_output = FirstOutputDeadline::default();
+            let first_output = FirstOutputDeadline::new(self.first_output_seconds());
             let result = first_output
                 .run(async {
                     let response = self
@@ -560,7 +562,7 @@ impl GeminiProvider {
         loop {
             self.reset_token_counts();
             let request_body = self.create_request_body(&request)?;
-            let first_output = FirstOutputDeadline::default();
+            let first_output = FirstOutputDeadline::new(self.first_output_seconds());
             let result = first_output
                 .run(async {
                     let response = self
@@ -604,6 +606,15 @@ impl GeminiProvider {
                     self.delayRetryOrCancel(retry_count).await?;
                 }
             }
+        }
+    }
+
+    /// Resolves the first-output timeout: explicit positive seconds override, `Some(0)` disables it.
+    fn first_output_seconds(&self) -> Option<u32> {
+        match self.http_options.firstOutputTimeoutSeconds {
+            Some(0) => None,
+            Some(seconds) => Some(seconds),
+            None => Some(FirstOutputDeadline::DEFAULT_SECONDS),
         }
     }
 
@@ -740,6 +751,11 @@ impl GeminiProvider {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl AIService for GeminiProvider {
+    /// Applies the profile HTTP settings to model requests.
+    fn set_http_options(&mut self, options: operit_model::ModelConfigData::ProviderHttpOptions) {
+        self.http_options = options;
+    }
+
     /// Returns cumulative server metadata independently of locally estimated counters.
     fn reported_token_usage(&self) -> Option<operit_model::ProviderUsageSnapshot::ProviderUsageSnapshot> {
         self.state.lock().expect("GeminiProvider state mutex poisoned").reportedUsage.clone()
