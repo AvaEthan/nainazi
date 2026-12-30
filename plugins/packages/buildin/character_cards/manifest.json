@@ -7,11 +7,13 @@
   "public_api": "src/api.ts",
   "display_name": {
     "zh": "角色卡",
-    "en": "Characters", "ru": "Персонажи"
+    "en": "Characters",
+    "ru": "Персонажи"
   },
   "description": {
     "zh": "创建和编辑 AI 角色，或让多个角色一起群聊；每个角色都有自己的记忆库。",
-    "en": "Create AI characters or put several in a group chat; each keeps its own memory library.", "ru": "Создавайте персонажей ИИ и объединяйте их в групповой чат. У каждого персонажа своя база памяти."
+    "en": "Create AI characters or put several in a group chat; each keeps its own memory library.",
+    "ru": "Создавайте персонажей ИИ и объединяйте их в групповой чат. У каждого персонажа своя база памяти."
   },
   "logo": "package_logo",
   "enabled_by_default": false,
@@ -36,6 +38,31 @@
       "key": "character_default_avatar",
       "path": "resources/operit-avatar.png",
       "mime": "image/png"
+    },
+    {
+      "key": "avatar_frame_moon",
+      "path": "resources/frames/moon.webp",
+      "mime": "image/webp"
+    },
+    {
+      "key": "avatar_frame_sakura",
+      "path": "resources/frames/sakura.webp",
+      "mime": "image/webp"
+    },
+    {
+      "key": "avatar_frame_koi",
+      "path": "resources/frames/koi.webp",
+      "mime": "image/webp"
+    },
+    {
+      "key": "avatar_frame_forest",
+      "path": "resources/frames/forest.webp",
+      "mime": "image/webp"
+    },
+    {
+      "key": "avatar_frame_pulse",
+      "path": "resources/frames/pulse.webp",
+      "mime": "image/webp"
     }
   ],
   "wasm_modules": [
@@ -60,6 +87,17 @@
         "index_destroy",
         "index_search_filtered",
         "index_score_keys"
+      ]
+    },
+    {
+      "id": "avatar",
+      "path": "resources/avatar.wasm",
+      "source_language": "rust",
+      "abi": "memory",
+      "exports": [
+        "allocate",
+        "compose",
+        "output"
       ]
     }
   ]

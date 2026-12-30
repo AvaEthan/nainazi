@@ -1,15 +1,23 @@
 import type { Card, Group, TagValues } from "./model";
 
+export const defaultFrameTransform = { scale: 100, offsetX: 0, offsetY: 0 } as const;
+
 /** Orders cards by manual position, creation time and identity for deterministic ties. */
 export function compareCardsByOrder(left: Card, right: Card): number {
   return left.sortOrder - right.sortOrder || left.createdAt - right.createdAt || left.id.localeCompare(right.id);
+}
+
+/** Gives each portrait its own editable frame transform. */
+function createAvatarDraft(): Card["userAvatar"] {
+  return { avatarUri: null, avatarSourceUri: null, avatarFrameUri: null, avatarFrameTransform: { ...defaultFrameTransform } };
 }
 
 /** Initializes an explicit new-character form using the canonical schema's creation values. */
 export function createCharacterDraft(): Card {
   return {
     id: "", name: "", description: "", characterSetting: "", openingStatement: "",
-    otherContentChat: "", otherContentVoice: "", avatarUri: null, attachedTagIds: [],
+    otherContentChat: "", otherContentVoice: "", ...createAvatarDraft(), attachedTagIds: [],
+    userName: "", userAvatar: createAvatarDraft(),
     advancedCustomPrompt: "", marks: "", chatModelBindingMode: "FOLLOW_GLOBAL", chatModelId: null, chatProviderId: null,
     ttsConfigId: null, themeConfigId: null, memoryBindingMode: "CHARACTER", sharedMemoryId: null, sharedMemoryMounts: [],
     memoryRecallEnabled: true,
@@ -39,6 +47,30 @@ export function readCharacter(value: unknown, id = ""): Card {
       : Array.isArray(fallback) ? Array.isArray(supplied)
       : supplied !== null && typeof supplied === typeof fallback;
     Object.assign(card, { [field]: valid ? supplied : fallback });
+  }
+  const mergeTransform = (value: unknown) => {
+    const source = value !== null && typeof value === "object" ? value as Record<string, unknown> : {};
+    return {
+      scale: typeof source.scale === "number" ? source.scale : defaultFrameTransform.scale,
+      offsetX: typeof source.offsetX === "number" ? source.offsetX : defaultFrameTransform.offsetX,
+      offsetY: typeof source.offsetY === "number" ? source.offsetY : defaultFrameTransform.offsetY,
+    };
+  };
+  const userSource = source.userAvatar !== null && typeof source.userAvatar === "object"
+    ? source.userAvatar as Record<string, unknown> : {};
+  const userString = (key: string): string | null => {
+    const value = userSource[key];
+    return typeof value === "string" && value.trim() !== "" ? value : null;
+  };
+  card.userAvatar = {
+    avatarUri: userString("avatarUri"), avatarSourceUri: userString("avatarSourceUri"),
+    avatarFrameUri: userString("avatarFrameUri"), avatarFrameTransform: mergeTransform(userSource.avatarFrameTransform),
+  };
+  card.avatarFrameTransform = mergeTransform(card.avatarFrameTransform);
+  for (const { scale, offsetX, offsetY } of [card.avatarFrameTransform, card.userAvatar.avatarFrameTransform]) {
+    if (!Number.isInteger(scale) || scale < 50 || scale > 200
+      || !Number.isInteger(offsetX) || Math.abs(offsetX) > 50 || !Number.isInteger(offsetY) || Math.abs(offsetY) > 50)
+      throw new Error("头像框缩放或偏移超出范围");
   }
   card.id = typeof source.id === "string" ? source.id : id;
   if (card.themeConfigId?.trim() === "") card.themeConfigId = null;
