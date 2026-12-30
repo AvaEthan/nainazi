@@ -728,6 +728,7 @@ mod tests {
             currentKeyIndex: 0,
             keyRotationMode: String::new(),
             customHeaders: String::new(),
+            httpOptions: Default::default(),
             requestLimitPerMinute: 0,
             maxConcurrentRequests: 1,
             pricing: Some(ModelPricing::token(0.15, Some(0.003), 0.6, PricingCurrency::USD)),

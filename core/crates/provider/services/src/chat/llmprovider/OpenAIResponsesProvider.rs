@@ -32,6 +32,7 @@ pub(crate) const RESPONSES_OUTPUT_ITEM_META_PROVIDER: &str = "responsesOutputIte
 pub struct OpenAIResponsesProvider {
     pub responsesApiEndpoint: String,
     pub key_getter: KeyGetter,
+    http_options: operit_model::ModelConfigData::ProviderHttpOptions,
 
     pub modelName: String,
     pub responsesProviderType: String,
@@ -95,6 +96,7 @@ impl OpenAIResponsesProvider {
         Self {
             responsesApiEndpoint,
             key_getter,
+            http_options: Default::default(),
             modelName,
             responsesProviderType,
             supportsVision,
@@ -221,6 +223,7 @@ impl OpenAIResponsesProvider {
         )
 
         .with_responses_api(true);
+        parent.set_http_options(self.http_options.clone());
         if let Some(binding) = &self.gatewayBinding {
             parent = parent.with_gateway_binding(binding.clone());
         }
@@ -950,6 +953,11 @@ fn responses_content_is_not_empty(content: &Value) -> bool {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl AIService for OpenAIResponsesProvider {
+    /// Applies the profile HTTP settings to model requests.
+    fn set_http_options(&mut self, options: operit_model::ModelConfigData::ProviderHttpOptions) {
+        self.http_options = options;
+    }
+
     /// Reads the active transport's report and retains it after transport settlement.
     fn reported_token_usage(&self) -> Option<operit_model::ProviderUsageSnapshot::ProviderUsageSnapshot> {
         let state = self.state.lock().expect("OpenAIResponsesProvider state mutex poisoned");
@@ -1083,38 +1091,44 @@ impl AIService for OpenAIResponsesProvider {
             return Ok(Box::new(operit_model::AiResponseStream::ColdAiResponseStream::new(cold_stream, terminalFailure)));
         }
 
-        let response = super::ProviderHttp::post(&self.responsesApiEndpoint)
-            .gateway_binding(self.gatewayBinding.clone())
-            .key_getter(self.key_getter.clone(), KeyAuthentication::Bearer)
-            .headers(parent.headers()?)
-            .json(&requestBody)
-            .send()
-            .await?;
+        let timeout = match self.http_options.firstOutputTimeoutSeconds {
+            Some(0) => None,
+            Some(seconds) => Some(seconds),
+            None => Some(super::FirstOutputDeadline::FirstOutputDeadline::DEFAULT_SECONDS),
+        };
+        let first_output = super::FirstOutputDeadline::FirstOutputDeadline::new(timeout);
+        first_output
+            .run(async {
+                let response = super::ProviderHttp::post(&self.responsesApiEndpoint)
+                    .gateway_binding(self.gatewayBinding.clone())
+                    .key_getter(self.key_getter.clone(), KeyAuthentication::Bearer)
+                    .headers(parent.headers()?)
+                    .json(&requestBody)
+                    .send()
+                    .await?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let message = response
-                .text()
-                .await?;
-            return Err(AiServiceError::RequestFailed(format!(
-                "{status}: {message}"
-            )));
-        }
+                let status = response.status();
+                if !status.is_success() {
+                    let message = response.text().await?;
+                    return Err(AiServiceError::RequestFailed(format!(
+                        "{status}: {message}"
+                    )));
+                }
 
-        let jsonResponse: Value = response
-            .json()
-            .await?;
-        let parsed = OpenAIResponsesPayloadAdapter::parse_non_streaming_response(&jsonResponse)?;
-        if let Some(usage) = parsed.usage {
-            self.apply_usage_counts(&usage);
-        }
-        if let Some(usageValue) = jsonResponse.get("usage") {
-            self.state.lock().expect("OpenAIResponsesProvider state mutex poisoned").reportedUsage =
-                super::ProviderUsageNormalizer::openai(usageValue);
-            self.apply_extended_usage_counts(&parse_extended_usage_counts(usageValue));
-        }
-
-        Ok(response_stream_from_events(parsed.events))
+                let jsonResponse: Value = response.json().await?;
+                let parsed = OpenAIResponsesPayloadAdapter::parse_non_streaming_response(&jsonResponse)?;
+                if let Some(usage) = parsed.usage {
+                    self.apply_usage_counts(&usage);
+                }
+                if let Some(usageValue) = jsonResponse.get("usage") {
+                    self.state.lock().expect("OpenAIResponsesProvider state mutex poisoned").reportedUsage =
+                        super::ProviderUsageNormalizer::openai(usageValue);
+                    self.apply_extended_usage_counts(&parse_extended_usage_counts(usageValue));
+                }
+                Ok(parsed.events)
+            })
+            .await
+            .map(response_stream_from_events)
     }
 }
 

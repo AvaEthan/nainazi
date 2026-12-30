@@ -110,6 +110,7 @@ fn config(provider_id: &str, model: &str, endpoint: &str) -> ResolvedModelConfig
         customHeaders:
             r#"{"user-agent":"wrong-agent","X-OPENCODE-SESSION":"wrong-session","X-Custom":"keep"}"#
                 .into(),
+        httpOptions: Default::default(),
         requestLimitPerMinute: 0,
         maxConcurrentRequests: 0,
         pricing: None,

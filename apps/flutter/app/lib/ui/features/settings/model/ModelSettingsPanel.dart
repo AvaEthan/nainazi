@@ -218,6 +218,7 @@ class ModelSettingsPanelState extends State<ModelSettingsPanel>
           currentKeyIndex: 0,
           keyRotationMode: 'STICKY_FAILOVER',
           customHeaders: result.customHeaders,
+          httpOptions: result.httpOptions,
           requestLimitPerMinute: result.requestLimitPerMinute,
           maxConcurrentRequests: result.maxConcurrentRequests,
           priceRate: result.priceRate,
@@ -507,6 +508,7 @@ mixin _ModelSettingsActions<T extends StatefulWidget> on State<T> {
           currentKeyIndex: provider.currentKeyIndex,
           keyRotationMode: provider.keyRotationMode,
           customHeaders: saveResult.customHeaders,
+          httpOptions: saveResult.httpOptions,
           requestLimitPerMinute: saveResult.requestLimitPerMinute,
           maxConcurrentRequests: saveResult.maxConcurrentRequests,
           priceRate: saveResult.priceRate,
@@ -872,6 +874,7 @@ class _ProviderEditSaveResult extends _ProviderEditResult {
     required this.useMultipleApiKeys,
     required this.apiKeyPool,
     required this.customHeaders,
+    required this.httpOptions,
     required this.requestLimitPerMinute,
     required this.maxConcurrentRequests,
     required this.priceRate,
@@ -890,6 +893,7 @@ class _ProviderEditSaveResult extends _ProviderEditResult {
   final bool useMultipleApiKeys;
   final List<core_proxy.ApiKeyInfo> apiKeyPool;
   final String customHeaders;
+  final core_proxy.ProviderHttpOptions httpOptions;
   final int requestLimitPerMinute;
   final int maxConcurrentRequests;
   final double? priceRate;
@@ -954,6 +958,7 @@ class _ProviderEditorDialogState extends State<_ProviderEditorDialog> {
   late final TextEditingController _endpointController;
   late final TextEditingController _apiKeyController;
   late final TextEditingController _customHeadersController;
+  late final TextEditingController _firstOutputTimeoutController;
   late final TextEditingController _requestLimitController;
   late final TextEditingController _maxConcurrentController;
   late final TextEditingController _priceRateController;
@@ -1006,6 +1011,9 @@ class _ProviderEditorDialogState extends State<_ProviderEditorDialog> {
     _apiKeyController = TextEditingController(text: provider?.apiKey ?? '');
     _customHeadersController = TextEditingController(
       text: provider?.customHeaders ?? '{}',
+    );
+    _firstOutputTimeoutController = TextEditingController(
+      text: provider?.httpOptions.firstOutputTimeoutSeconds?.toString() ?? '',
     );
     _requestLimitController = TextEditingController(
       text: (provider?.requestLimitPerMinute ?? 0).toString(),
@@ -1080,6 +1088,7 @@ class _ProviderEditorDialogState extends State<_ProviderEditorDialog> {
     _endpointController.dispose();
     _apiKeyController.dispose();
     _customHeadersController.dispose();
+    _firstOutputTimeoutController.dispose();
     _requestLimitController.dispose();
     _maxConcurrentController.dispose();
     _priceRateController.dispose();
@@ -1683,6 +1692,26 @@ class _ProviderEditorDialogState extends State<_ProviderEditorDialog> {
     );
   }
 
+  /// Accepts blank (provider default) or a non-negative integer (0 disables the timeout).
+  String? _validateFirstOutputTimeout(String? text) {
+    if (text == null || text.trim().isEmpty) return null;
+    final seconds = int.tryParse(text.trim(), radix: 10);
+    return seconds != null && seconds >= 0 && seconds <= 0x7fffffff ~/ 1000
+        ? null
+        : context.l10n.settingsModelProviderInvalidNumber;
+  }
+
+  /// Collects the HTTP timeout settings for credential tests and saved profiles.
+  core_proxy.ProviderHttpOptions get _httpOptions =>
+      core_proxy.ProviderHttpOptions(
+        firstOutputTimeoutSeconds: _validateFirstOutputTimeout(
+                  _firstOutputTimeoutController.text,
+                ) !=
+                null
+            ? null
+            : int.tryParse(_firstOutputTimeoutController.text.trim(), radix: 10),
+      );
+
   core_proxy.ProviderProfile _buildDraftProfile({
     required String id,
     required List<core_proxy.ModelProfile> models,
@@ -1721,6 +1750,7 @@ class _ProviderEditorDialogState extends State<_ProviderEditorDialog> {
       currentKeyIndex: 0,
       keyRotationMode: keyRotationMode,
       customHeaders: _customHeadersController.text,
+      httpOptions: _httpOptions,
       requestLimitPerMinute: reqLimit,
       maxConcurrentRequests: maxConc,
       priceRate: parseProviderPriceRate(_priceRateController.text),
@@ -1806,6 +1836,7 @@ class _ProviderEditorDialogState extends State<_ProviderEditorDialog> {
             ? _keyPool
             : const <core_proxy.ApiKeyInfo>[],
         customHeaders: _customHeadersController.text,
+        httpOptions: _httpOptions,
         requestLimitPerMinute: int.parse(
           _requestLimitController.text,
           radix: 10,
@@ -2625,6 +2656,19 @@ class _ProviderEditorDialogState extends State<_ProviderEditorDialog> {
                                         ),
                                       ],
                                     ),
+                                    const SizedBox(height: 4),
+                                    if (!_isLocalProvider &&
+                                        selectedCatalog.pluginPackageName ==
+                                            null)
+                                      _DialogTextField(
+                                        controller: _firstOutputTimeoutController,
+                                        label:
+                                            l10n.settingsModelFirstOutputTimeout,
+                                        helperText:
+                                            l10n.settingsModelFirstOutputTimeoutDefault,
+                                        keyboardType: TextInputType.number,
+                                        validator: _validateFirstOutputTimeout,
+                                      ),
                                   ],
                                 ),
                               ),
@@ -4526,6 +4570,7 @@ class _ProviderDetailScreenState extends State<_ProviderDetailScreen>
           currentKeyIndex: 0,
           keyRotationMode: 'STICKY_FAILOVER',
           customHeaders: result.customHeaders,
+          httpOptions: result.httpOptions,
           requestLimitPerMinute: result.requestLimitPerMinute,
           maxConcurrentRequests: result.maxConcurrentRequests,
           priceRate: result.priceRate,
@@ -9902,6 +9947,7 @@ class _DialogTextField extends StatelessWidget {
     this.numberOnly = false,
     this.readOnly = false,
     this.keyboardType,
+    this.helperText,
     this.inputFormatters,
     this.suffixIcon,
     this.validator,
@@ -9914,6 +9960,7 @@ class _DialogTextField extends StatelessWidget {
   final bool numberOnly;
   final bool readOnly;
   final TextInputType? keyboardType;
+  final String? helperText;
   final List<TextInputFormatter>? inputFormatters;
   final Widget? suffixIcon;
   final String? Function(String? value)? validator;
@@ -9941,6 +9988,8 @@ class _DialogTextField extends StatelessWidget {
           context,
           label: label,
           suffixIcon: suffixIcon,
+          helperText: helperText,
+          helperMaxLines: 2,
         ),
         validator: (value) {
           final text = value?.trim() ?? '';

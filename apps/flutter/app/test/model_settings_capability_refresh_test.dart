@@ -766,6 +766,7 @@ void main() {
         expect(bridge.createdProvider?.endpoint, 'https://another.example/v1');
         expect(bridge.createdProvider?.apiKey, 'another-account');
         expect(bridge.createdProvider?.name, 'OpenAI');
+        expect(bridge.createdProvider?.maxConcurrentRequests, 1);
         expect(tester.takeException(), isNull);
       },
     );
@@ -1609,6 +1610,7 @@ class _ModelSettingsBridge extends OperitRuntimeBridge {
         currentKeyIndex: 0,
         keyRotationMode: 'ROUND_ROBIN',
         customHeaders: '{}',
+        httpOptions: const core.ProviderHttpOptions(),
         requestLimitPerMinute: 0,
         maxConcurrentRequests: 1,
 
@@ -1630,6 +1632,7 @@ class _ModelSettingsBridge extends OperitRuntimeBridge {
     currentKeyIndex: 0,
     keyRotationMode: provider.keyRotationMode,
     customHeaders: '{}',
+    httpOptions: const core.ProviderHttpOptions(),
     requestLimitPerMinute: 0,
     maxConcurrentRequests: 1,
 
