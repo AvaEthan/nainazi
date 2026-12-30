@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use operit_model::AttachmentInfo::AttachmentInfo;
 use operit_tools::tools::packTool::RuntimePackageManager::RuntimePackageManager;
+use operit_tools::tools::ToolPermissionSystem::AiPermissionMode;
 use crate::data::preferences::ApiPreferences::ApiPreferences;
 
 use crate::plugins::toolpkg::ToolPkgHookBridgeSupport::ToolPkgBridgeRuntime;
@@ -86,21 +87,23 @@ impl ToolPkgChatInputHookBridge {
         if activeHooks.is_empty() {
             return Ok(None);
         }
-        let budget = match context.eventName.as_str() {
+        let (budget, toolsEnabled) = match context.eventName.as_str() {
             CHAT_INPUT_EVENT_SUBMIT_REQUESTED => {
                 let seconds = ApiPreferences::withStorage(manager.storageHost())
                     .getToolPkgPreHookTimeoutSeconds()
                     .map_err(|error| {
                         format!("Chat input timeout preference read failed: {error}")
                     })?;
-                Some(ToolPkgPreHookTimeout::fromSeconds(seconds))
+                let mode = runtime.tool_handler().getToolPermissionSystem()
+                    .getAiPermissionMode().map_err(|error| error.to_string())?;
+                (Some(ToolPkgPreHookTimeout::fromSeconds(seconds)), Some(mode != AiPermissionMode::Disabled))
             }
-            _ => None,
+            _ => (None, None),
         };
         let mut current = context;
         let mut finalDecision = None;
         for hook in activeHooks {
-            let payload = buildChatInputEventPayload(&current);
+            let payload = buildChatInputEventPayload(&current, toolsEnabled);
             let raw = ToolPkgPreHookTimeout::runHook(
                 budget.as_ref(), &manager, &hook.containerPackageName, &hook.functionName,
                 TOOLPKG_EVENT_CHAT_INPUT, &current.eventName, &hook.hookId,
@@ -155,8 +158,8 @@ impl ToolPkgChatInputHookBridge {
 
 /// Emits the real attachments and reply target separately from count-only input notification data.
 #[allow(non_snake_case)]
-fn buildChatInputEventPayload(context: &ChatInputHookContext) -> Value {
-    serde_json::json!({
+fn buildChatInputEventPayload(context: &ChatInputHookContext, toolsEnabled: Option<bool>) -> Value {
+    let mut payload = serde_json::json!({
         "chatId": context.chatId,
         "runtime": context.runtime,
         "notifyReply": context.notifyReply,
@@ -171,7 +174,11 @@ fn buildChatInputEventPayload(context: &ChatInputHookContext) -> Value {
         "inputStyle": context.inputStyle,
         "source": context.source,
         "submitSource": context.submitSource,
-    })
+    });
+    if let Some(enabled) = toolsEnabled {
+        payload["toolsEnabled"] = Value::Bool(enabled);
+    }
+    payload
 }
 
 /// Rejects count mismatches and missing actual attachments on the authoritative submit path.
@@ -258,7 +265,8 @@ mod tests {
     fn submit_payload_preserves_complete_original_data() {
         let context = submit();
         validateChatInputContext(&context).unwrap();
-        let payload = buildChatInputEventPayload(&context);
+        let payload = buildChatInputEventPayload(&context, Some(false));
+        assert_eq!(payload["toolsEnabled"], false);
         assert_eq!(payload["attachments"], serde_json::to_value(&context.attachments).unwrap());
         assert_eq!(payload["attachments"][0]["nodeId"], "node-origin");
         assert_eq!(payload["attachments"][0]["content"], "opaque-inline-content");
@@ -276,7 +284,7 @@ mod tests {
         assert!(validateChatInputContext(&context).is_err());
         context.eventName = CHAT_INPUT_EVENT_INPUT_CHANGED.into();
         validateChatInputContext(&context).unwrap();
-        assert_eq!(buildChatInputEventPayload(&context)["attachments"], Value::Null);
+        assert_eq!(buildChatInputEventPayload(&context, None)["attachments"], Value::Null);
         context.attachments = Some(Vec::new());
         assert!(validateChatInputContext(&context).is_err());
     }
