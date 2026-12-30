@@ -12,6 +12,12 @@ export interface Card {
   otherContentChat: string;
   otherContentVoice: string;
   avatarUri: string | null;
+  /** Keeps the original portrait separately while avatarUri points to a rendered frame. */
+  avatarSourceUri: string | null;
+  avatarFrameUri: string | null;
+  avatarFrameTransform: import("./api").CharacterRecord["avatarFrameTransform"];
+  userName: string;
+  userAvatar: Pick<Card, "avatarUri" | "avatarSourceUri" | "avatarFrameUri" | "avatarFrameTransform">;
   attachedTagIds: string[];
   advancedCustomPrompt: string;
   marks: string;
