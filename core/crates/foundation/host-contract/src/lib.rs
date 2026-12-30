@@ -2955,19 +2955,6 @@ pub trait HostRuntimeTaskSchedulerHost: Send + Sync {
     /// Reports only confirmed absence. An inaccessible process may still own files.
     fn processHasExited(&self, _pid: u32) -> bool { false }
 
-    /// Returns counters for this runtime process and optionally its live threads.
-    fn performanceSample(&self, _threads: bool) -> HostResult<HostProcessSample> {
-        Err(HostError::new("Process counters unavailable on this host"))
-    }
-
-    /// Supplies the same thread identifier as the host's thread snapshot.
-    fn performanceThreadId(&self) -> Option<u64> { None }
-
-    /// Measures short operations on the scheduler clock.
-    fn performanceMicros(&self) -> HostResult<u64> {
-        self.monotonicTimeMillis().map(|ms| ms * 1000)
-    }
-
     /// Reads monotonic milliseconds from this Host's timer clock, independent of wall-clock changes.
     /// Readings must remain comparable across tasks using the same scheduler instance.
     fn monotonicTimeMillis(&self) -> HostResult<u64>;
