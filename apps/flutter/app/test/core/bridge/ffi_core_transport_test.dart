@@ -1358,7 +1358,7 @@ void main() {
           contains('FormatException: $expectedMessage'),
           reason: label,
         );
-        expect(logs, contains('diagnostics=ffi-v1-safe'), reason: label);
+        expect(logs, contains('diagnostics=ffi-v2'), reason: label);
         expect(logs, isNot(contains('TypeError')), reason: label);
       }
     },

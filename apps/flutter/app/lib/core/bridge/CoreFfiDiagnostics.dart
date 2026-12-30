@@ -98,7 +98,7 @@ String diagnosticFailureContextSafe({
   String lifecycle = 'unavailable',
 }) {
   final context = StringBuffer(
-    'diagnostics=ffi-v2 diagnostics=ffi-v1-safe nativePort=$nativePort '
+    'diagnostics=ffi-v2 nativePort=$nativePort '
     'batchType=${safeDiagnosticTypeLabel(message)} batchIndex=$index '
     'receiveBatch=$receiveBatches receivedFrames=$receivedFrames '
     'stage=$receiveStage failingSlot=$receiveSlot '

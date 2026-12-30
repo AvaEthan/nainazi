@@ -19,7 +19,8 @@ class RuntimeInputDialog extends StatefulWidget {
   /// Removes the specific route even if another request is on top of it.
   static void dismiss(String requestId) {
     final route = _dialogs.remove(requestId);
-    if (route != null && route.isActive) route.navigator!.removeRoute(route);
+    final navigator = route?.navigator;
+    if (route != null && navigator != null) navigator.removeRoute(route);
   }
 
   /// Closes the previous owner's prompts before a new subscription starts.
