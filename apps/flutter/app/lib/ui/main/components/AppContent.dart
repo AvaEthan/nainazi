@@ -7,12 +7,14 @@ import 'package:flutter/material.dart';
 import 'package:operit_ui/operit_ui.dart';
 
 import '../../common/components/RetainedPage.dart';
+import '../../features/chat/components/workspace/WorkspaceTopBarButton.dart';
 import '../MainLayoutController.dart';
 import '../../theme/OperitTheme.dart';
 import '../TopBarController.dart';
 import '../navigation/AppNavigationModels.dart';
 import '../layout/DrawerMotionScope.dart';
 import '../screens/OperitScreens.dart';
+import 'TopBarPluginAction.dart';
 import 'TopBarTitleText.dart';
 
 class AppContent extends StatefulWidget {
@@ -289,7 +291,27 @@ class _AppContentState extends State<AppContent> {
                     animation: widget.topBarController,
                     builder: (context, _) {
                       final titleContent = widget.topBarController.titleContent;
-                      final actions = widget.topBarController.actions;
+                      final actions = <Widget>[
+                        ...?widget.topBarController.actions?.call(context),
+                      ];
+                      final last = actions.lastOrNull;
+                      final workspace = widget.appBarEntries.isNotEmpty &&
+                              last is WorkspaceTopBarButton
+                          ? last
+                          : null;
+                      if (workspace != null) actions.removeLast();
+                      actions.add(
+                        TopBarPluginAction(
+                          entries: widget.appBarEntries,
+                          onSelected: widget.onAppBarEntrySelected,
+                          iconPadding: workspace == null
+                              ? ThemeTopBarChrome.trailingIconPadding
+                              : EdgeInsets.zero,
+                        ),
+                      );
+                      if (workspace != null) {
+                        actions.add(workspace.asTrailingAction());
+                      }
                       final navigationIcon = widget.canGoBack
                           ? Icons.arrow_back
                           : widget.useTabletLayout
@@ -329,16 +351,7 @@ class _AppContentState extends State<AppContent> {
                         contentForeground: appBarContentColor,
                         topPadding: topPadding,
                         flipNavigationIcon: shouldFlipNavigationIcon,
-                        actions: <Widget>[
-                          if (actions != null) ...actions(context),
-                          for (final entry in widget.appBarEntries)
-                            IconButton(
-                              tooltip: entry.title,
-                              onPressed: () =>
-                                  widget.onAppBarEntrySelected(entry),
-                              icon: Icon(entry.icon, color: appBarContentColor),
-                            ),
-                        ],
+                        actions: actions,
                       );
                     },
                   ),

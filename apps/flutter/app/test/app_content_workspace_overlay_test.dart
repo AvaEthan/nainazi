@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:operit2/data/preferences/UserPreferencesManager.dart';
 import 'package:operit2/l10n/AppLocalization.dart';
 import 'package:operit2/ui/common/components/AdaptiveSidePanel.dart';
@@ -61,6 +62,13 @@ void main() {
       final entry = RouteEntry(instanceId: 'chat', routeId: 'ai_chat');
       final router = AppRouterState(entry);
       final open = ValueNotifier<bool>(false);
+      topBar.setActions((_) => [
+        WorkspaceTopBarButton(
+          open: false,
+          hasBoundWorkspace: true,
+          onPressed: () => open.value = true,
+        ),
+      ]);
       addTearDown(layout.dispose);
       addTearDown(topBar.dispose);
       addTearDown(router.dispose);
@@ -86,7 +94,16 @@ void main() {
                 enableNavigationAnimation: false,
                 isNavigatingBack: false,
                 topBarController: topBar,
-                appBarEntries: const [],
+                appBarEntries: [
+                  for (var i = 0; i < (width >= 600 ? 2 : 1); i++)
+                    NavigationEntrySpec(
+                      entryId: 'plugin.$i',
+                      routeId: 'route.$i',
+                      surface: NavigationSurface.appBar,
+                      title: 'Plugin $i',
+                      icon: Icons.mic,
+                    ),
+                ],
                 onGoBack: () {},
                 onNavigationButtonPressed: () {},
                 onAppBarEntrySelected: (_) {},
@@ -128,6 +145,18 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(tester.state(find.byType(TextField)), same(chat));
+      final workspaceButton = find.byType(WorkspaceTopBarButton);
+      final workspaceIcon = find.descendant(
+        of: workspaceButton,
+        matching: find.byType(SvgPicture),
+      );
+      final pluginIcon = find.byIcon(
+        width >= 600 ? Icons.extension_outlined : Icons.mic,
+      );
+      // Local chrome uses 48 dp workspace slots; plugin actions precede it.
+      final centerDistance =
+          tester.getCenter(workspaceIcon).dx - tester.getCenter(pluginIcon).dx;
+      expect(centerDistance, 38);
       for (var cycle = 0; cycle < 2; cycle++) {
         open.value = true;
         await tester.pumpAndSettle();
