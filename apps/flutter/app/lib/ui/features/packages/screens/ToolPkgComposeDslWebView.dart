@@ -652,9 +652,10 @@ class _ComposeDslWebViewState extends State<ComposeDslWebView> {
   @override
   void initState() {
     super.initState();
+    final descriptor = _controllerDescriptor(widget.props);
     _request = _ComposeDslWebViewRequest.build(
       widget.props,
-      allowBlank: _controllerDescriptor(widget.props) != null,
+      allowBlank: descriptor != null,
     );
     _currentUrl = _request.url ?? _request.baseUrl ?? 'about:blank';
     _controller = _createWebViewController()
@@ -704,6 +705,9 @@ class _ComposeDslWebViewState extends State<ComposeDslWebView> {
           composeDslWebViewBridgeChannelName,
           onMessageReceived: _handleBridgeMessage,
         ),
+      if (_supportsJavaScriptDialogCallbacks ||
+          descriptor?.synchronousInterfaces == true)
+        _controller.setOnJavaScriptTextInputDialog(_handleTextInputDialog),
     ]);
     if (supportsPageHooks) {
       _controller.setOnConsoleMessage(_handleConsoleMessage);
@@ -711,10 +715,7 @@ class _ComposeDslWebViewState extends State<ComposeDslWebView> {
     if (_supportsJavaScriptDialogCallbacks) {
       _controller
         ..setOnJavaScriptAlertDialog((request) async {})
-        ..setOnJavaScriptConfirmDialog((request) async => true)
-        ..setOnJavaScriptTextInputDialog(
-          (request) async => request.defaultText ?? '',
-        );
+        ..setOnJavaScriptConfirmDialog((request) async => true);
     }
     _updateBrowserSettings();
     _applyControllerSettingsIfNeeded(force: true);
@@ -1156,6 +1157,11 @@ class _ComposeDslWebViewState extends State<ComposeDslWebView> {
         (_callbackIds.onInterceptRequest != null && widget.hostContext != null);
   }
 
+  /// A page can receive a direct result only when the host can finish a dialog asynchronously.
+  bool get _synchronousInterfaces =>
+      _boundControllerDescriptor?.synchronousInterfaces == true &&
+      _controller.platform.supportsAsynchronousJavaScriptDialogs;
+
   /// Snapshots registered methods without delaying page startup on a host message.
   Map<String, List<String>> get _javascriptInterfaces =>
       ComposeDslWebViewHostRegistry.listJavascriptInterfaces(
@@ -1170,6 +1176,7 @@ class _ComposeDslWebViewState extends State<ComposeDslWebView> {
       if (!mounted || !_supportsComposeDslPageHooks) return;
       final source = buildComposeDslWebViewBridgeRuntimeScript(
         javascriptInterfaces: _javascriptInterfaces,
+        synchronousInterfaces: _synchronousInterfaces,
         scrollChaining: _scrollChaining,
       );
       if (source == _bridgeUserScriptSource) return;
@@ -1292,6 +1299,7 @@ class _ComposeDslWebViewState extends State<ComposeDslWebView> {
     html = injectComposeDslWebViewBridgeRuntimeIntoHtml(
       html,
       javascriptInterfaces: _javascriptInterfaces,
+      synchronousInterfaces: _synchronousInterfaces,
       scrollChaining: _scrollChaining,
     );
     if (ComposeDslWebViewResourceLoader.hasLocalHtmlResources(html, baseUrl)) {
@@ -1551,6 +1559,35 @@ class _ComposeDslWebViewState extends State<ComposeDslWebView> {
       ),
       onInterceptRequest: _actionId(widget.props['onInterceptRequest']),
     );
+  }
+
+  /// Reserves only the V1 interface prompt and preserves ordinary prompt defaults.
+  Future<String> _handleTextInputDialog(
+    JavaScriptTextInputDialogRequest request,
+  ) {
+    final text = request.defaultText ?? '';
+    if (!_synchronousInterfaces ||
+        request.message != composeDslWebViewInternalBridgeName) {
+      return SynchronousFuture(text);
+    }
+    return _invokePageInterface(text);
+  }
+
+  /// Replies through the dialog itself because the calling page cannot run another script yet.
+  Future<String> _invokePageInterface(String text) async {
+    final delivered = widget.hostContext?.onActionResultDelivered;
+    try {
+      final data = await _handleBridgeRequest(
+        type: 'invoke',
+        payload: jsonDecode(text),
+      );
+      final response = _bridgeSuccess(data);
+      // Hand the reply to the WebView before a presentation owner can close it.
+      if (delivered != null) Timer.run(() => delivered(data));
+      return response;
+    } catch (error) {
+      return _bridgeError(error.toString());
+    }
   }
 
   /// Responds to the requesting document before notifying presentation owners.
@@ -1828,12 +1865,14 @@ class _ComposeDslWebViewControllerDescriptor {
     required this.routeInstanceId,
     required this.executionContextKey,
     required this.stateActionId,
+    required this.synchronousInterfaces,
   });
 
   final String key;
   final String? routeInstanceId;
   final String? executionContextKey;
   final String? stateActionId;
+  final bool synchronousInterfaces;
 }
 
 class _ComposeDslWebViewRequest {
@@ -1969,6 +2008,7 @@ _ComposeDslWebViewControllerDescriptor? _controllerDescriptor(
   return _ComposeDslWebViewControllerDescriptor(
     key: key,
     stateActionId: _actionId(rawController['onStateSnapshot']),
+    synchronousInterfaces: rawController['synchronousInterfaces'] == true,
     routeInstanceId: _string(
       rawController['routeInstanceId'],
     ).trim().ifNotEmpty,

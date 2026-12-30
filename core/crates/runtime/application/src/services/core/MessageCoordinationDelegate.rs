@@ -1,4 +1,4 @@
-use futures_util::future::{AbortHandle, Abortable, BoxFuture, Shared};
+use futures_util::future::{AbortHandle, AbortRegistration, Abortable, BoxFuture, Shared};
 use futures_util::FutureExt;
 use operit_store::ChatExecutionLease::ChatExecutionLease;
 use operit_store::repository::ChatHistoryManager::summarySnapshotStillCurrent;
@@ -58,6 +58,20 @@ struct ConversationSummaryRequest {
     chatModelIdOverride: Option<String>,
     autoContinue: bool,
     trigger: Option<SummaryTriggerContext>,
+}
+
+/// Releases a manually inserted summary even when its caller drops the request.
+struct SummaryInsertionGuard {
+    processing: MessageProcessingDelegate,
+    chatId: String,
+    taskId: Arc<()>,
+}
+
+impl Drop for SummaryInsertionGuard {
+    /// Clears only this insertion's processing state and cancellation handle.
+    fn drop(&mut self) {
+        self.processing.finishSummaryTask(&self.chatId, &self.taskId);
+    }
 }
 
 fn summaryExecutionStillRequired(trigger: SummaryTriggerContext, currentTokens: i64) -> bool {
@@ -1038,14 +1052,8 @@ impl MessageCoordinationDelegate {
         }
     }
 
-    /// Schedules one cancellable summary through the host and shares its actual completion.
-    fn launchSummary(
-        &self,
-        enhancedAiService: &EnhancedAIService,
-        messages: Vec<ChatMessage>,
-        request: ConversationSummaryRequest,
-    ) -> Result<Shared<BoxFuture<'static, Result<(), String>>>, String> {
-        let chatId = request.chatId.clone();
+    /// Creates the shared completion and cancellation handles for one summary.
+    fn newSummaryTask() -> (ChatSummaryTask, AbortRegistration, oneshot::Sender<Result<(), String>>) {
         let (abortHandle, registration) = AbortHandle::new_pair();
         let (sender, receiver) = oneshot::channel();
         let completion = receiver
@@ -1054,12 +1062,34 @@ impl MessageCoordinationDelegate {
             })
             .boxed()
             .shared();
-        let taskId = Arc::new(());
-        let task = ChatSummaryTask {
-            taskId: taskId.clone(),
-            abortHandle,
-            completion: completion.clone(),
-        };
+        let task = ChatSummaryTask { taskId: Arc::new(()), abortHandle, completion };
+        (task, registration, sender)
+    }
+
+    /// Stops the originating chat's provider after the summary future has been dropped.
+    async fn cancelSummaryStream(service: &mut EnhancedAIService) {
+        match service.multi_service_manager.getServiceForFunction(FunctionType::SUMMARY) {
+            Ok(summaryService) => summaryService.lock().await.cancel_streaming(),
+            Err(error) => {
+                AppLogger::w(
+                    "MessageCoordinationDelegate",
+                    &format!("Failed to cancel summary stream: {error}"),
+                );
+            }
+        }
+    }
+
+    /// Schedules one cancellable summary through the host and shares its actual completion.
+    fn launchSummary(
+        &self,
+        enhancedAiService: &EnhancedAIService,
+        messages: Vec<ChatMessage>,
+        request: ConversationSummaryRequest,
+    ) -> Result<Shared<BoxFuture<'static, Result<(), String>>>, String> {
+        let chatId = request.chatId.clone();
+        let (task, registration, sender) = Self::newSummaryTask();
+        let taskId = task.taskId.clone();
+        let completion = task.completion.clone();
         if request.trigger.is_some() {
             if let Err(existing) = self.messageProcessingDelegate
                 .registerSummaryTaskOrGet(chatId.clone(), task)
@@ -1119,20 +1149,7 @@ impl MessageCoordinationDelegate {
                             result
                         }
                         Err(_) => {
-                            match service
-                                .multi_service_manager
-                                .getServiceForFunction(FunctionType::SUMMARY)
-                            {
-                                Ok(summaryService) => {
-                                    summaryService.lock().await.cancel_streaming()
-                                }
-                                Err(error) => {
-                                    AppLogger::w(
-                                        "MessageCoordinationDelegate",
-                                        &format!("Failed to cancel summary stream: {error}"),
-                                    );
-                                }
-                            }
+                            Self::cancelSummaryStream(&mut service).await;
                             Err("chat.summary.cancelled".to_string())
                         }
                     };
@@ -1161,6 +1178,137 @@ impl MessageCoordinationDelegate {
             return Err(error);
         }
         Ok(completion)
+    }
+
+    /// Manual summary generation must never hang the insert request forever.
+    const MANUAL_SUMMARY_TIMEOUT_MS: u64 = 180_000;
+
+    /// Inserts a summary using captured shared delegates without borrowing the runtime holder.
+    #[allow(non_snake_case)]
+    pub(crate) async fn insertSummary(
+        &mut self,
+        message: ChatMessage,
+        currentChatId: Option<String>,
+        service: Option<EnhancedAIService>,
+    ) -> bool {
+        match self.tryInsertSummary(message, currentChatId, service).await {
+            Ok(()) => true,
+            Err(error) => {
+                if error != "chat.summary.cancelled" {
+                    Self::reportSummaryFailure(&mut self.messageProcessingDelegate, &error);
+                }
+                false
+            }
+        }
+    }
+
+    /// Registers the insertion before exposing the cancel action and commits only a live result.
+    async fn tryInsertSummary(
+        &mut self,
+        message: ChatMessage,
+        currentChatId: Option<String>,
+        service: Option<EnhancedAIService>,
+    ) -> Result<(), String> {
+        let (beforeTimestamp, afterTimestamp) = match message.sender.as_str() {
+            "ai" => (Some(message.timestamp), None),
+            "user" => (None, Some(message.timestamp)),
+            _ => return Err("chat.summary.position".into()),
+        };
+        let chatId = currentChatId.ok_or("chat.summary.unavailable")?;
+        let mut service = service.ok_or("chat.summary.unavailable")?;
+        let _executionLease = crate::services::ChatModelBindingService::ChatModelBindingService::beginExecution(
+            &self.chatHistoryDelegate.chatHistoryManager, &chatId,
+        )?;
+        let (task, registration, sender) = Self::newSummaryTask();
+        let abort = task.abortHandle.clone();
+        let taskId = task.taskId.clone();
+        self.messageProcessingDelegate.registerSummaryTask(chatId.clone(), task)?;
+        let guard = SummaryInsertionGuard {
+            processing: self.messageProcessingDelegate.clone_for_core(), chatId: chatId.clone(), taskId,
+        };
+        self.messageProcessingDelegate.setInputProcessingStateForChat(
+            chatId.clone(), InputProcessingState::Summarizing { message: String::new() },
+        );
+        let mut preview = None;
+        let generate = Box::pin(async {
+            let messages = self.chatHistoryDelegate
+                .loadMessagesForSummaryInsertion(chatId.clone(), afterTimestamp, beforeTimestamp)
+                .into_iter()
+                .filter(|message| matches!(message.sender.as_str(), "user" | "ai" | "switch"))
+                .collect::<Vec<_>>();
+            if messages.is_empty() { return Err("chat.summary.position".to_string()); }
+            let configuration = service.resolveChatConfigurationForOptions(&SendMessageOptions {
+                chatId: Some(chatId.clone()), ..SendMessageOptions::new()
+            }).await.map_err(|error| error.to_string())?;
+            let chat = self.chatHistoryDelegate.chatHistoryManager.loadChatHistory(chatId.clone())
+                .map_err(|error| error.to_string())?.ok_or("chat.summary.unavailable")?;
+            let options = self.chatHistoryDelegate.summaryOptionsForChat(&chat, PromptFunctionType::CHAT)?;
+            let summaryToast = self.messageProcessingDelegate.toastEventFlow.clone();
+            let stream = preview.insert(self.chatHistoryDelegate.beginSummaryPreview(
+                chatId.clone(), beforeTimestamp, afterTimestamp,
+            )).stream.clone();
+            let cancellation = abort.clone();
+            AIMessageManager::summarizeMemory(
+                &mut service, messages, false, chatId.clone(), &configuration, options, Some(stream), None,
+                Arc::new(move |error| {
+                    if cancellation.is_aborted() { return; }
+                    AppLogger::w("ChatSummary", &format!("Summary retry: {error}"));
+                    summaryToast.set_value(Some("chat.summary.retry".into()));
+                }),
+            ).await
+                .map_err(Self::summaryErrorMessage)?
+                .ok_or_else(|| "chat.summary.noContent".to_string())
+        });
+        enum InsertOutcome {
+            Completed(Result<ChatMessage, String>),
+            Aborted,
+            TimedOut,
+        }
+        let outcome = {
+            let generate = Box::pin(generate);
+            tokio::pin!(generate);
+            tokio::select! {
+                biased;
+                result = Abortable::new(&mut generate, registration) => {
+                    match result { Ok(r) => InsertOutcome::Completed(r), Err(_) => InsertOutcome::Aborted }
+                }
+                _ = defaultHostRuntimeTaskSchedulerHost().waitForHostRuntimeDelay(Self::MANUAL_SUMMARY_TIMEOUT_MS) => {
+                    InsertOutcome::TimedOut
+                }
+            }
+        };
+        let result = match outcome {
+            InsertOutcome::Completed(Ok(summaryMessage)) if !abort.is_aborted() => {
+                self.chatHistoryDelegate.addSummaryMessage(
+                    summaryMessage, beforeTimestamp, afterTimestamp, chatId.clone(), None,
+                ).map(|opt| opt.map(|_| ())).and_then(|opt| opt.ok_or_else(|| "chat.summary.position".to_string()))
+            }
+            InsertOutcome::Completed(Err(error)) => Err(error),
+            InsertOutcome::Completed(Ok(_)) => {
+                abort.abort();
+                if preview.take().is_some() { Self::cancelSummaryStream(&mut service).await; }
+                Err("chat.summary.cancelled".into())
+            }
+            InsertOutcome::Aborted => {
+                abort.abort();
+                if preview.take().is_some() { Self::cancelSummaryStream(&mut service).await; }
+                Err("chat.summary.cancelled".into())
+            }
+            InsertOutcome::TimedOut => {
+                abort.abort();
+                if preview.take().is_some() { Self::cancelSummaryStream(&mut service).await; }
+                Err("chat.summary.timeout".into())
+            }
+        };
+        drop(preview);
+        if result.is_ok() {
+            let _ = self.refreshStableContextWindow(
+                &mut service, Some(chatId), None, None, None, None,
+            ).await;
+        }
+        drop(guard);
+        let _ = sender.send(result.clone());
+        result
     }
 
     /// Summarizes the captured history and persists it between its original timestamp anchors.
@@ -1251,146 +1399,6 @@ impl MessageCoordinationDelegate {
             ),
         }
         Ok(())
-    }
-
-    /// Inserts a summary using captured shared delegates without borrowing the runtime holder.
-    #[allow(non_snake_case)]
-    pub(crate) async fn insertSummary(
-        &mut self,
-        message: ChatMessage,
-        currentChatId: Option<String>,
-        service: Option<EnhancedAIService>,
-    ) -> bool {
-        if message.sender != "user" && message.sender != "ai" {
-            return self.summaryInsertionFailed(None, "chat.summary.position".to_string());
-        }
-        let Some(currentChatId) = currentChatId else {
-            return self.summaryInsertionFailed(None, "chat.summary.unavailable".to_string());
-        };
-        let Some(mut enhancedAiService) = service else {
-            return self.summaryInsertionFailed(Some(currentChatId), "chat.summary.unavailable".to_string());
-        };
-        let _executionLease = match crate::services::ChatModelBindingService::ChatModelBindingService::beginExecution(
-            &self.chatHistoryDelegate.chatHistoryManager, &currentChatId,
-        ) {
-            Ok(lease) => lease,
-            Err(error) => return self.summaryInsertionFailed(None, error),
-        };
-        self.messageProcessingDelegate
-            .setInputProcessingStateForChat(
-                currentChatId.clone(),
-                InputProcessingState::Summarizing {
-                    message: String::new(),
-                },
-            );
-        let beforeTimestamp = if message.sender == "ai" {
-            Some(message.timestamp)
-        } else {
-            None
-        };
-        let afterTimestamp = if message.sender == "user" {
-            Some(message.timestamp)
-        } else {
-            None
-        };
-        let messagesToSummarize = self
-            .chatHistoryDelegate
-            .loadMessagesForSummaryInsertion(currentChatId.clone(), afterTimestamp, beforeTimestamp)
-            .into_iter()
-            .filter(|message| matches!(message.sender.as_str(), "user" | "ai" | "switch"))
-            .collect::<Vec<_>>();
-        if messagesToSummarize.is_empty() {
-            return self.summaryInsertionFailed(Some(currentChatId), "chat.summary.position".to_string());
-        }
-        let configuration = match enhancedAiService.resolveChatConfigurationForOptions(
-            &operit_providers::chat::EnhancedAIService::SendMessageOptions {
-                chatId: Some(currentChatId.clone()),
-                ..operit_providers::chat::EnhancedAIService::SendMessageOptions::new()
-            },
-        ).await {
-            Ok(configuration) => configuration,
-            Err(error) => {
-                return self.summaryInsertionFailed(Some(currentChatId), error.to_string());
-            }
-        };
-        // Generation must not persist a summary boundary before valid content exists.
-        let chat = match self.chatHistoryDelegate.chatHistoryManager.loadChatHistory(currentChatId.clone()) {
-            Ok(Some(chat)) => chat,
-            Ok(None) => return self.summaryInsertionFailed(Some(currentChatId), "chat.summary.unavailable".into()),
-            Err(error) => return self.summaryInsertionFailed(Some(currentChatId), error.to_string()),
-        };
-        let summaryOptions = match self.chatHistoryDelegate.summaryOptionsForChat(&chat, PromptFunctionType::CHAT) {
-            Ok(options) => options,
-            Err(error) => return self.summaryInsertionFailed(Some(currentChatId), error),
-        };
-        let summaryToast = self.messageProcessingDelegate.toastEventFlow.clone();
-        let preview = self.chatHistoryDelegate.beginSummaryPreview(currentChatId.clone(), beforeTimestamp, afterTimestamp);
-        let summaryMessage = match AIMessageManager::summarizeMemory(
-            &mut enhancedAiService,
-            messagesToSummarize,
-            false,
-            currentChatId.clone(),
-            &configuration,
-            summaryOptions,
-            Some(preview.stream.clone()),
-            None,
-            std::sync::Arc::new(move |error| {
-                AppLogger::w("ChatSummary", &format!("Summary retry: {error}"));
-                summaryToast.set_value(Some("chat.summary.retry".into()));
-            }),
-        )
-        .await
-        .map_err(MessageCoordinationDelegate::summaryErrorMessage)
-        .and_then(|summary| summary.ok_or_else(|| "No valid conversation summary was generated".to_string()))
-        {
-            Ok(summaryMessage) => summaryMessage,
-            Err(error) => {
-                AppLogger::e("ChatSummary", &format!("Summary insertion failed for {currentChatId}: {error}"));
-                return self.summaryInsertionFailed(Some(currentChatId), error);
-            }
-        };
-
-        match self.chatHistoryDelegate.addSummaryMessage(
-            summaryMessage,
-            beforeTimestamp,
-            afterTimestamp,
-            currentChatId.clone(),
-            None,
-        ) {
-            Ok(Some(_)) => {},
-            Ok(None) => return self.summaryInsertionFailed(Some(currentChatId), "chat.summary.position".to_string()),
-            Err(error) => return self.summaryInsertionFailed(Some(currentChatId), error),
-        }
-        drop(preview);
-        let _ = self.refreshStableContextWindow(
-            &mut enhancedAiService,
-            Some(currentChatId.clone()),
-            None,
-            None,
-            None,
-            None,
-        ).await;
-        self.messageProcessingDelegate
-            .setInputProcessingStateForChat(currentChatId, InputProcessingState::Idle);
-        true
-    }
-
-    /// Reports manual-summary failures through the application's notice surface.
-    #[allow(non_snake_case)]
-    fn summaryInsertionFailed(&mut self, chatId: Option<String>, reason: String) -> bool {
-        if let Some(chatId) = chatId {
-            self.messageProcessingDelegate
-                .setInputProcessingStateForChat(chatId, InputProcessingState::Idle);
-        }
-        AppLogger::e("ChatSummary", &format!("Summary insertion failed: {reason}"));
-        self.messageProcessingDelegate.showToast(
-            if reason.starts_with("chat.summary.") || reason.starts_with("chat.context.limit:") {
-                reason
-            } else {
-                "chat.summary.failed".into()
-            },
-        );
-        false
     }
 
     /// Starts a user-requested summary for one explicit chat and waits for its host-owned task.
@@ -1631,6 +1639,66 @@ mod summary_send_policy_tests {
                 true,
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod summary_insertion_guard_tests {
+    use super::*;
+
+    /// Builds a minimal coordinator without provider runtime roots for state-only guard checks.
+    fn test_coordinator() -> MessageCoordinationDelegate {
+        // Construct delegates via a real lightweight application context.
+        use crate::core::application::OperitApplication::OperitApplication;
+        use crate::core::chat::ChatRuntimeSlot::ChatRuntimeSlot;
+        use operit_host_api::HostManager::HostManager;
+        let root = std::env::temp_dir().join(format!("operit-summary-guard-{}", uuid::Uuid::new_v4()));
+        let storage = Arc::new(operit_host_native_storage::NativeRuntimeStorageHost::new(
+            root.join("runtime"), root.join("workspaces"),
+        ));
+        let mut host = HostManager::withFileSystemHost(Arc::new(operit_host_native_filesystem::PosixFileSystemHost::new()))
+            .withRuntimeStorageHost(storage.clone());
+        host.runtimeSqliteHost = Some(storage);
+        host.hostJavaScriptRuntimeHost = Some(Arc::new(operit_host_native_scheduler::NativeHostJavaScriptRuntimeHost::new()));
+        host.hostRuntimeTaskSchedulerHost = Some(Arc::new(operit_host_native_scheduler::NativeHostRuntimeTaskSchedulerHost::new()));
+        let app = OperitApplication::newWithContext(host);
+        let mut holder = app.chatRuntimeHolder.blocking_lock();
+        let core = holder.getCore(ChatRuntimeSlot::MAIN);
+        MessageCoordinationDelegate::forBackgroundWork(
+            core.chatHistoryDelegate.clone_for_core(),
+            core.messageProcessingDelegate.clone_for_core(),
+        )
+    }
+
+    #[test]
+    fn insertion_guard_releases_task_and_idle_state_on_drop() {
+        let mut coordinator = test_coordinator();
+        let chat_id = "guard-chat";
+        let (task, _registration, sender) = MessageCoordinationDelegate::newSummaryTask();
+        let task_id = task.taskId.clone();
+        coordinator.messageProcessingDelegate.registerSummaryTask(chat_id.into(), task).unwrap();
+        coordinator.messageProcessingDelegate.setInputProcessingStateForChat(
+            chat_id.into(), InputProcessingState::Summarizing { message: String::new() },
+        );
+        {
+            let _guard = SummaryInsertionGuard {
+                processing: coordinator.messageProcessingDelegate.clone_for_core(),
+                chatId: chat_id.into(),
+                taskId: task_id.clone(),
+            };
+            assert!(coordinator.messageProcessingDelegate.summaryTaskForChat(chat_id).is_some());
+        }
+        assert!(coordinator.messageProcessingDelegate.summaryTaskForChat(chat_id).is_none());
+        assert!(matches!(
+            coordinator.messageProcessingDelegate.executionStateByChatIdFlow().value().get(chat_id).map(|s| &s.inputProcessingState),
+            Some(InputProcessingState::Idle)
+        ));
+        drop(sender);
+    }
+
+    #[test]
+    fn summary_insertion_timeout_matches_local_180s_guard() {
+        assert_eq!(MessageCoordinationDelegate::MANUAL_SUMMARY_TIMEOUT_MS, 180_000);
     }
 }
 
