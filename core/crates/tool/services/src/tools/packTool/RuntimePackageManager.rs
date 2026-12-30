@@ -58,7 +58,7 @@ use operit_plugin_sdk::javascript::{
 };
 use operit_plugin_sdk::package::{LocalizedText, PublishablePackageSource, ToolPackage};
 use operit_plugin_sdk::toolpkg::ToolPkgHooks::{ToolPkgHookDispatcher, ToolPkgHookInvocation};
-use operit_plugin_sdk::toolpkg::ToolPkgLoader::ToolPkgLoader;
+use operit_plugin_sdk::toolpkg::ToolPkgLoader::IndexedToolPkg;
 use operit_plugin_sdk::toolpkg::ToolPkgManager::{
     ToolPkgAssetSource, ToolPkgExecutionEngineFactory, ToolPkgManager, ToolPkgRuntimeChangeListener,
 };
@@ -272,7 +272,7 @@ struct LocalToolPkgUpdateTarget {
 
 /// Carries verified declarations across the asynchronous registration and synchronous publication boundary.
 struct PreparedToolPkgImport {
-    bytes: Vec<u8>,
+    archive: Arc<IndexedToolPkg<'static>>,
     scope: ToolPkgConfigScope,
     loaded: ToolPkgLoadResult,
     issues: Vec<ToolPkgLoadIssue>,
@@ -281,7 +281,7 @@ struct PreparedToolPkgImport {
 impl PreparedToolPkgImport {
     /// Relocates verified metadata only after checking the exact bytes and installation scope.
     fn atPath(&self, filesystem: &VisualFileSystem, file: &Path, scope: ToolPkgConfigScope) -> Result<(ToolPkgLoadResult, Vec<ToolPkgLoadIssue>), String> {
-        if scope != self.scope || filesystem.readFileBytes(&vfsPathString(file))? != self.bytes {
+        if scope != self.scope || filesystem.readFileBytes(&vfsPathString(file))? != self.archive.bytes() {
             return Err("ToolPkg archive or installation scope changed during registration".into());
         }
         let mut loaded = self.loaded.clone();
@@ -427,7 +427,7 @@ pub struct RuntimePackageManager {
     bundledExternalPackageScanCache: Arc<BTreeMap<String, ExternalPackageScanCacheEntry>>,
     toolPkgLoadIssues: Arc<Vec<ToolPkgLoadIssue>>,
     manualToolPkgLoadIssues: Arc<Vec<ToolPkgLoadIssue>>,
-    toolPkgCacheLock: Arc<Mutex<()>>,
+    toolPkgArchiveCache: Arc<resource_reader::ToolPkgArchiveCache>,
     toolPkgTextResourceCache: Arc<ToolPkgTextResourceCache>,
     packageRegistryReadiness: PackageRegistryReadiness,
     registryScanSerial: Arc<tokio::sync::Mutex<()>>,
@@ -540,7 +540,7 @@ impl RuntimePackageManager {
             bundledExternalPackageScanCache: Arc::new(BTreeMap::new()),
             toolPkgLoadIssues: Arc::new(Vec::new()),
             manualToolPkgLoadIssues: Arc::new(Vec::new()),
-            toolPkgCacheLock: Arc::new(Mutex::new(())),
+            toolPkgArchiveCache: Arc::new(resource_reader::ToolPkgArchiveCache::default()),
             toolPkgTextResourceCache: Arc::new(ToolPkgTextResourceCache::default()),
             packageRegistryReadiness: PackageRegistryReadiness::new(),
             registryScanSerial: Arc::new(tokio::sync::Mutex::new(())),
@@ -1053,10 +1053,11 @@ impl RuntimePackageManager {
     /// Captures only the capabilities and shared caches needed for resource I/O.
     fn resourceReader(&self) -> resource_reader::ToolPkgResourceReader {
         resource_reader::ToolPkgResourceReader {
+            scheduler: self.context.hostRuntimeTaskSchedulerHost.clone().expect("Package resources require a runtime scheduler"),
             storePaths: self.storePaths.clone(),
             filesystem: self.filesystem.clone(),
             runtimeSupport: self.toolHandler.runtimeSupport(),
-            toolPkgCacheLock: self.toolPkgCacheLock.clone(),
+            toolPkgArchiveCache: self.toolPkgArchiveCache.clone(),
             toolPkgTextResourceCache: self.toolPkgTextResourceCache.clone(),
         }
     }
@@ -2870,7 +2871,6 @@ impl RuntimePackageManager {
                     self.toolHandler.getOrCreatePackageManager(), self.toolHandler.clone(),
                 )), Arc::new(self.toolHandler.clone()),
             ),
-            resources: self.resourceReader(),
             dataStore: self.dataStore.clone(),
             filesystem: self.filesystem.clone(), storePaths: self.storePaths.clone(),
             externalPackageScanCache: self.externalPackageScanCache.clone(),
@@ -2898,12 +2898,13 @@ impl RuntimePackageManager {
     pub async fn reloadRegistry(manager: Arc<Mutex<Self>>) -> Result<(), String> {
         let serial = manager.lock().map_err(|e| e.to_string())?.registryScanSerial.clone();
         let _loading = serial.lock().await;
-        let (scanner, readiness, generation) = {
+        let (scanner, readiness, generation, initial) = {
             let mut owner = manager.lock().map_err(|e| e.to_string())?;
             owner.registryScanGeneration += 1;
             let readiness = owner.packageRegistryReadiness();
+            let initial = readiness.state() != PackageRegistryLoadState::Ready;
             readiness.begin_scan();
-            (owner.registryScanner(), readiness, owner.registryScanGeneration)
+            (owner.registryScanner(), readiness, owner.registryScanGeneration, initial)
         };
         let prepared = scanner.scan().await;
         let prepared = match prepared {
@@ -2926,6 +2927,10 @@ impl RuntimePackageManager {
             retired
         };
         drop(_loading);
+        if initial {
+            let reader = manager.lock().map_err(|e| e.to_string())?.resourceReader();
+            reader.scheduleRevisionCleanup();
+        }
         for engine in retired { engine.destroy(); }
         operit_store::ExtensionStore::notifyCatalogChanged();
         Ok(())
@@ -3577,18 +3582,14 @@ impl RuntimePackageManager {
 
         if isToolPkg {
             let prepared = prepared.ok_or("ToolPkg registration was not prepared")?;
-            let bytes = self
-                .filesystem
-                .readFileBytes(&vfsPathString(&file))
-                .map_err(|error| error.to_string())?;
+            let preview = prepared.archive.preview();
             if importSource == PackageFileImportSource::Local {
-                let preview = Self::readToolPkgImportManifest(&bytes)?;
-                if let Some(target) = self.localToolPkgUpdateTarget(&preview)? {
+                if let Some(target) = self.localToolPkgUpdateTarget(preview)? {
                     prepared.atPath(self.filesystem.as_ref(), &file, target.scope)?;
-                    return self.replaceLocalToolPkgFile(&bytes, target, prepared);
+                    return self.replaceLocalToolPkgFile(prepared.archive.bytes(), target, prepared);
                 }
             }
-            let scope = self.importedToolPkgScope(&bytes)?;
+            let scope = self.importedToolPkgScope(preview)?;
             let (loadResult, loadIssues) = prepared
                 .atPath(self.filesystem.as_ref(), &file, scope)
                 .map_err(|error| format!("Error importing package: {error}"))?;
@@ -4132,8 +4133,7 @@ impl RuntimePackageManager {
     }
 
     /// Resolves an archive's installation scope before executing registration code.
-    fn importedToolPkgScope(&self, bytes: &[u8]) -> Result<ToolPkgConfigScope, String> {
-        let preview = Self::readToolPkgImportManifest(bytes)?;
+    fn importedToolPkgScope(&self, preview: &ToolPkgManifestPreview) -> Result<ToolPkgConfigScope, String> {
         if let Some(runtime) = self.getToolPkgContainerRuntime(&preview.manifest.toolpkgId) {
             if matches!(runtime.sourceType, ToolPkgSourceType::MARKET | ToolPkgSourceType::EXTERNAL) {
                 return self.installedPackageConfigScope(Path::new(&runtime.sourcePath));
@@ -4466,7 +4466,7 @@ impl RuntimePackageManager {
             if prepared.loaded.containerRuntime.sourceType != ToolPkgSourceType::MARKET {
                 return Err("Market ToolPkg archive is missing marketplace authentication".into());
             }
-            let scope = self.importedToolPkgScope(&prepared.bytes)?;
+            let scope = self.importedToolPkgScope(prepared.archive.preview())?;
             if scope != prepared.scope { return Err("ToolPkg installation scope changed during registration".into()); }
             Ok(scope)
         })();
@@ -4506,7 +4506,7 @@ impl RuntimePackageManager {
         let mut destinationStored = false;
         let outcome = (|| -> Result<String, String> {
             self.filesystem
-                .writeFileBytes(&vfsPathString(&stagingFile), &prepared.bytes)
+                .writeFileBytes(&vfsPathString(&stagingFile), prepared.archive.bytes())
                 .map_err(|error| error.to_string())?;
             if !self.isInstalledMarketToolPkg(&stagingFile)? {
                 return Err("ToolPkg market installation authentication failed".to_string());
@@ -5286,30 +5286,28 @@ impl RuntimePackageManager {
                 ToolPkgProtection::validateMarketToolPkgArchive(&raw)?;
                 ToolPkgProtection::attachMarketInstallSeal(&raw, &marketToolPkgInstallationId(&self.dataStore)?)?
             } else { downloaded };
-            if expectedSha256.is_none() {
-                self.localToolPkgUpdateTarget(&Self::readToolPkgImportManifest(&bytes)?)?;
-            }
-            let scope = self.importedToolPkgScope(&bytes)?;
-            if ToolPkgArchiveParser::readInstallationScope(&bytes)?.is_some_and(|required| required != scope) {
+            let archive = Arc::new(IndexedToolPkg::open(bytes.into())?);
+            let preview = archive.preview();
+            if expectedSha256.is_none() { self.localToolPkgUpdateTarget(preview)?; }
+            let scope = self.importedToolPkgScope(preview)?;
+            if preview.manifest.installationScope.is_some_and(|required| required != scope) {
                 return Err(format!("ToolPkg installation scope differs from {}", scope.as_str()));
             }
-            ToolPkgArchiveParser::readThemeTemplates(&bytes)?;
-            Ok(Some((self.registryScanner(), sourcePath, bytes, scope, market)))
+            Ok(Some((self.registryScanner().registrationExecutor, sourcePath, archive, scope, market)))
         })();
         async move {
-            let Some((scanner, sourcePath, bytes, scope, market)) = input? else { return Ok(None); };
+            let Some((executor, sourcePath, archive, scope, market)) = input? else { return Ok(None); };
             let issues = RefCell::new(Vec::new());
             let sourceType = if market { ToolPkgSourceType::MARKET } else { ToolPkgSourceType::EXTERNAL };
-            let catalog = ToolPkgArchiveParser::readToolPkgCatalog(&bytes, sourceType.clone(), &sourcePath, false)?;
-            let resources = scanner.resources.registrationResources(&catalog.containerRuntime, &bytes)?;
-            let loaded = ToolPkgLoader::loadToolPkgFromArchiveBytes(
-                &bytes, sourceType, &sourcePath, false, scope, scanner.registrationExecutor.as_ref(), resources,
+            archive.catalog(sourceType.clone(), &sourcePath, false)?;
+            let loaded = archive.load(
+                sourceType, &sourcePath, false, scope, executor.as_ref(), archive.clone(),
                 |packageName, error| issues.borrow_mut().push(newToolPkgLoadIssue(
                     sourcePath.clone(), nonEmptyString(packageName), packageName.into(),
                     "toolpkg_registration", error.into(), packageLoadIssueKind(&sourcePath, true, market),
                 )),
             ).await?;
-            Ok(Some(PreparedToolPkgImport { bytes, scope, loaded, issues: issues.into_inner() }))
+            Ok(Some(PreparedToolPkgImport { archive, scope, loaded, issues: issues.into_inner() }))
         }
     }
 

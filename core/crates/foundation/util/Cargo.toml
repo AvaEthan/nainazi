@@ -18,7 +18,9 @@ full = ["dep:lopdf", "dep:regex", "dep:zip"]
 [dependencies]
 operit-vfs = { version = "0.1.0", path = "../vfs" }
 operit-host-api = { version = "0.1.0", path = "../host-api" }
+arc-swap = "1.9.5"
 base64.workspace = true
+im = "15.1"
 chrono.workspace = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-util.workspace = true
